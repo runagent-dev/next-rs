@@ -699,6 +699,7 @@ name = "next-rs-router"
 version = "0.0.0"
 dependencies = [
  "http",
+ "percent-encoding",
  "regress",
  "serde",
  "serde_json",

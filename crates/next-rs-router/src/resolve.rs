@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
 
 use crate::conditions::{check_has, check_missing};
@@ -118,7 +119,7 @@ impl Router {
             self.normalize_data(&mut state.url);
         }
         for rules in [&self.before_middleware, &self.before_files] {
-            if let Flow::Done(resolution) = Self::apply_rules(rules, &mut state, &request) {
+            if let Flow::Done(resolution) = self.apply_rules(rules, &mut state, &request) {
                 return *resolution;
             }
         }
@@ -145,7 +146,7 @@ impl Router {
     }
 
     /// `processRoutes`
-    fn apply_rules(rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
+    fn apply_rules(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
             let Some(matched) = match_route(rule, &state.url, request.headers) else {
                 continue;
@@ -156,7 +157,7 @@ impl Router {
             state.status = rule.route.status.or(state.status);
             if destination::is_redirect(rule.route.status, &matched.headers) {
                 if let Some(to) = &matched.destination {
-                    return Self::redirect(state, to);
+                    return self.redirect(state, to);
                 }
                 let location = matched
                     .headers
@@ -169,7 +170,7 @@ impl Router {
                 return state.finish(|_| {});
             }
             if let Some(to) = &matched.destination
-                && let Some(done) = Self::rewrite(state, to, request)
+                && let Some(done) = self.rewrite(state, to, request)
             {
                 return done;
             }
@@ -177,23 +178,23 @@ impl Router {
         Flow::Continue
     }
 
-    fn redirect(state: &mut State, to: &str) -> Flow {
+    fn redirect(&self, state: &mut State, to: &str) -> Flow {
         let url = if is_external(to) {
             Url::parse(to).ok()
         } else {
-            Some(destination::apply(&state.url, to))
+            Some(destination::apply(&state.url, to, self.like_next_start))
         };
         let status = state.status.unwrap_or(307);
         state.finish(|r| r.redirect = url.map(|url| (url, status)))
     }
 
     /// Rewrites the URL. Returns the end of routing when the destination is another site.
-    fn rewrite(state: &mut State, to: &str, request: &Request<'_>) -> Option<Flow> {
+    fn rewrite(&self, state: &mut State, to: &str, request: &Request<'_>) -> Option<Flow> {
         if is_external(to) {
             let url = Url::parse(to).ok();
             return Some(state.finish(|r| r.external_rewrite = url));
         }
-        state.url = destination::apply(&state.url, to);
+        state.url = destination::apply(&state.url, to, self.like_next_start);
         if state.url.origin() != request.origin {
             let url = state.url.clone();
             return Some(state.finish(|r| r.external_rewrite = Some(url)));
@@ -215,9 +216,9 @@ impl Router {
                 continue;
             };
             if destination::is_redirect(rule.route.status, &matched.headers) {
-                return Self::redirect(state, to);
+                return self.redirect(state, to);
             }
-            if let Some(done) = Self::rewrite(state, to, request) {
+            if let Some(done) = self.rewrite(state, to, request) {
                 return done;
             }
             if let Some(target) = self.rewritten(&state.url, request) {
@@ -233,7 +234,7 @@ impl Router {
         if request.is_data {
             self.denormalize_data(&mut checked);
         }
-        let exact = self.pathnames.get(checked.path()).cloned();
+        let exact = self.output_named(checked.path()).cloned();
         let required = exact.as_deref().filter(|p| !is_template(p));
         self.dynamic(&checked, request, required).or_else(|| {
             exact.map(|pathname| Target {
@@ -265,10 +266,23 @@ impl Router {
         })
     }
 
+    /// The output that a path of a request names.
+    fn output_named(&self, path: &str) -> Option<&String> {
+        let exact = self.pathnames.get(path);
+        if exact.is_some() || !self.like_next_start {
+            return exact;
+        }
+        let (named, encoded) = other_encodings(path)?;
+        // The name of a dynamic route is not a path that a request can ask for.
+        let is_path = |name: &&String| !is_template(name);
+        let find = |name: &str| self.pathnames.get(name).filter(is_path);
+        find(&named).or_else(|| find(&encoded))
+    }
+
     /// The URL names an output. A dynamic route that leads to the same output adds its matches.
     fn exact(&self, state: &State, request: &Request<'_>) -> Option<Target> {
         let url = &state.url;
-        let exact = self.pathnames.get(url.path())?;
+        let exact = self.output_named(url.path())?;
         let from_dynamic = self.dynamic_matches(url, request).find_map(|matched| {
             let pathname = destination_path(&matched, url).to_owned();
             if self.pathnames.contains(&pathname) {
@@ -299,6 +313,64 @@ impl Router {
     }
 }
 
+/// The same path as the build names a prerender (`escapePathDelimiters(segment, true)`), and as the
+/// adapter names a public file. `None` when the path is not UTF-8.
+fn other_encodings(path: &str) -> Option<(String, String)> {
+    /// What `encodeURI` leaves as it is, without `?` and `#`.
+    const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b';')
+        .remove(b',')
+        .remove(b'/')
+        .remove(b':')
+        .remove(b'@')
+        .remove(b'&')
+        .remove(b'=')
+        .remove(b'+')
+        .remove(b'$')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    let mut named = String::with_capacity(path.len());
+    let mut encoded = String::with_capacity(path.len());
+    for (i, segment) in path.split('/').enumerate() {
+        if i > 0 {
+            named.push('/');
+            encoded.push('/');
+        }
+        let segment = percent_decode_str(segment).decode_utf8().ok()?;
+        for (at, c) in segment.char_indices() {
+            let escaped = matches!(c, '/' | '?' | '#' | '\\')
+                || (c == '%'
+                    && segment.get(at + 1..at + 3).is_some_and(|hex| {
+                        ["2f", "23", "3f", "5c"]
+                            .iter()
+                            .any(|code| hex.eq_ignore_ascii_case(code))
+                    }));
+            if escaped {
+                named.extend(utf8_percent_encode(
+                    c.encode_utf8(&mut [0; 4]),
+                    NON_ALPHANUMERIC,
+                ));
+            } else {
+                named.push(c);
+            }
+        }
+        // A `/` that was encoded does not separate segments.
+        encoded.push_str(
+            &utf8_percent_encode(&segment, ENCODE)
+                .to_string()
+                .replace('/', "%2F"),
+        );
+    }
+    Some((named, encoded))
+}
+
 fn destination_path<'a>(matched: &'a Matched, url: &'a Url) -> &'a str {
     match &matched.destination {
         Some(to) => to.split('?').next().unwrap_or_default(),
@@ -309,7 +381,7 @@ fn destination_path<'a>(matched: &'a Matched, url: &'a Url) -> &'a str {
 fn target(url: &Url, matched: &Matched, pathname: String) -> Target {
     let mut resolved = url.clone();
     if let Some(to) = &matched.destination {
-        destination::merge_query(&mut resolved, to);
+        destination::merge_query(&mut resolved, to, false);
     }
     let numbered = matched.groups.numbered.iter().zip(1..);
     let numbered = numbered.filter_map(|(g, n)| Some((n.to_string(), g.clone()?)));
@@ -325,7 +397,25 @@ fn target(url: &Url, matched: &Matched, pathname: String) -> Target {
 
 #[cfg(test)]
 mod tests {
-    use super::is_template;
+    use super::{is_template, other_encodings};
+
+    /// The names are from `escapePathDelimiters(value, true)` and `encodeURI` of Node.
+    #[test]
+    fn rte_1_other_encodings_of_a_path() {
+        for (path, named, encoded) in [
+            ("/a/caf%C3%A9", "/a/café", "/a/caf%C3%A9"),
+            ("/a%20b", "/a b", "/a%20b"),
+            ("/a%2fb", "/a%2Fb", "/a%2Fb"),
+            ("/a%252fb", "/a%252fb", "/a%252fb"),
+            ("/100%25", "/100%", "/100%25"),
+            ("/%5Bx%5D", "/[x]", "/%5Bx%5D"),
+            ("/[x].txt", "/[x].txt", "/%5Bx%5D.txt"),
+        ] {
+            let expected = Some((named.to_owned(), encoded.to_owned()));
+            assert_eq!(other_encodings(path), expected, "{path}");
+        }
+        assert_eq!(other_encodings("/%ff"), None);
+    }
 
     #[test]
     fn rte_1_template_pathnames_need_a_name_in_brackets() {

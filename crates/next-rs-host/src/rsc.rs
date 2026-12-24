@@ -1,6 +1,6 @@
 //! Requests of the App Router client for RSC data instead of HTML.
 
-use http::HeaderMap;
+use http::{HeaderMap, Method};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
@@ -14,6 +14,16 @@ const PARAM: &str = "_rsc";
 
 pub fn is_rsc(headers: &HeaderMap) -> bool {
     text(headers, "rsc") == Some("1")
+}
+
+/// `getIsPossibleServerAction` (`server/lib/server-action-request-meta.ts`): such a request reaches
+/// the page, whatever its method.
+pub fn may_be_action(method: &Method, headers: &HeaderMap) -> bool {
+    let content_type = text(headers, "content-type").unwrap_or_default();
+    method == Method::POST
+        && (headers.contains_key("next-action")
+            || content_type == "application/x-www-form-urlencoded"
+            || content_type.starts_with("multipart/form-data"))
 }
 
 /// The output that holds the RSC data of the prerendered page `pathname`, or `None` when only the

@@ -79,6 +79,14 @@ pub struct RouterConfig {
     /// The pathname of every output of the build.
     pub pathnames: BTreeSet<String>,
     pub routes: Routing,
+    /// Do as `next start` does where `@next/routing` differs from it. The goldens of
+    /// `@next/routing` leave it off.
+    ///
+    /// - An output is also found by another encoding of its path (`getItem` in
+    ///   `server/lib/router-utils/filesystem.ts`): the build names prerenders `/blog/café`.
+    /// - A rewrite can give a query parameter several values (`prepareDestination`).
+    #[serde(default)]
+    pub like_next_start: bool,
 }
 
 /// Why a build's routing cannot be used.
@@ -148,6 +156,7 @@ pub struct Router {
     build_id: String,
     base_path: String,
     pathnames: BTreeSet<String>,
+    like_next_start: bool,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
     before_files: Vec<Compiled>,
@@ -208,6 +217,7 @@ impl Router {
             build_id: config.build_id,
             base_path: config.base_path,
             pathnames: config.pathnames,
+            like_next_start: config.like_next_start,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware)?,
             before_files: compile(routes.before_files)?,

@@ -35,6 +35,12 @@ export function unsupported({ outputs, config, routing }) {
 /** The path as a browser sends it: each segment percent-encoded as `new URL()` does. */
 const encodePath = (path) => new URL(path.split('/').map((s) => encodeURI(s).replace(/[?#]/g, encodeURIComponent)).join('/'), 'http://a').pathname;
 
+/** The path of `assetPrefix`, which can be a whole URL. */
+function assetPath(prefix = '') {
+  const path = URL.canParse(prefix) ? new URL(prefix).pathname : prefix;
+  return path.replace(/\/+$/, '');
+}
+
 const posix = (path) => path.split(sep).join('/');
 
 function walk(dir, prefix = '') {
@@ -95,15 +101,31 @@ function write(ctx, out) {
     result[encodePath(`${config.basePath}/${file}`)] = { type: 'static', file: add(path), contentType: contentType(path), immutable: false };
   }
   const etagOf = (file) => generateETag(readFileSync(file, 'utf8'));
+  const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
+  // The error page of the app itself. The build also makes one for apps without it, which
+  // `next start` never uses.
+  const ownErrorPage = '/500' in (existsSync(join(distDir, 'server/pages-manifest.json')) ? readJson(join(distDir, 'server/pages-manifest.json')) : {});
+  const errorPath = `${config.basePath}/500`;
   for (const o of outputs.staticFiles) {
+    if (o.pathname === errorPath && !ownErrorPage) continue;
     if (/\.html$/.test(o.filePath) && !o.pathname.startsWith(`${config.basePath}/_next/`)) {
       // A page without data: `next start` sends it as a page, not as a file.
       const headers = { 'content-type': ['text/html; charset=utf-8'] };
-      const status = o.pathname === `${config.basePath}/404` ? 404 : 200;
-      result[pagePath(o.pathname)] = { type: 'prerender', kind: 'pages', bypassFor: [], page: { file: add(o.filePath), status, headers, etag: etagOf(o.filePath) } };
+      const status = { [`${config.basePath}/404`]: 404, [errorPath]: 500 }[o.pathname] ?? 200;
+      result[pagePath(o.pathname)] = { type: 'prerender', kind: 'pages', readOnly: true, bypassFor: [], page: { file: add(o.filePath), status, headers, etag: etagOf(o.filePath) } };
+    } else if (o.filePath.endsWith('.body') && existsSync(o.filePath.replace(/body$/, 'meta'))) {
+      // A file of the app folder, such as favicon.ico: `next start` sends it from its cache, as the
+      // answer of a route handler. It never changes, so its cache tags mean nothing.
+      const { status = 200, headers } = readJson(o.filePath.replace(/body$/, 'meta'));
+      const kept = Object.entries(headers).filter(([k]) => k !== 'x-next-cache-tags').map(([k, v]) => [k, [v].flat()]);
+      const page = { file: add(o.filePath), status, headers: { ...Object.fromEntries(kept), vary: [routing.rsc.varyHeader], 'x-nextjs-cache': ['HIT'] } };
+      result[o.pathname] = { type: 'prerender', kind: 'appRoute', readOnly: true, bypassFor: [], page };
     } else {
-      const immutable = o.pathname.startsWith(`${config.basePath}/_next/static/`);
-      result[o.pathname] = { type: 'static', file: add(o.filePath), contentType: contentType(o.filePath), immutable };
+      // The name of a service worker has no hash (`server/lib/router-server.ts`).
+      const isWorker = o.pathname.startsWith(`${config.basePath}/_next/static/service-worker/`);
+      const immutable = !isWorker && o.pathname.startsWith(`${config.basePath}/_next/static/`);
+      const headers = { 'cache-control': ['public, max-age=0, must-revalidate'], 'service-worker-allowed': [config.basePath || '/'] };
+      result[o.pathname] = { type: 'static', file: add(o.filePath), contentType: contentType(o.filePath), immutable, ...(isWorker && { headers }) };
     }
   }
   for (const o of outputs.prerenders) {
@@ -128,6 +150,9 @@ function write(ctx, out) {
       type: 'prerender',
       kind: parent.kind,
       run: parent.run,
+      // `base-server.ts` answers 405 to other methods, except for the pages of a dynamic App Router
+      // route: it looks up their pattern, which is not a prerendered path.
+      readOnly: parent.kind === 'pages' || (parent.kind === 'appPage' && !/\[[^/]+\]/.test(parent.pathname)),
       bypassFor: o.config.bypassFor ?? [],
       ...(isStatic && {
         page: {
@@ -143,12 +168,18 @@ function write(ctx, out) {
   }
   // The output for "not found". An App Router app has a function for it, and `/404` is its prerender
   // only when the build could make one.
-  const prerendered = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8')).routes;
+  const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
   const [appNotFound, page404, error] = ['/_not-found', '/404', '/_error'].map((p) => config.basePath + p);
   let notFound = result[appNotFound] ?? result[page404] ?? result[error];
   if (result[appNotFound] && '/_not-found' in prerendered && result[page404]?.page) {
     const headers = { ...result[page404].page.headers, vary: [routing.rsc.varyHeader], 'x-nextjs-prerender': ['1'] };
-    notFound = { ...notFound, type: 'prerender', bypassFor: [], page: { ...result[page404].page, headers } };
+    notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page: { ...result[page404].page, headers } };
+  }
+  if (!notFound) throw new Error('next-rs: the app has no routes');
+  // The caches that the build filled. Without them the first request for a page with a timer renders
+  // it again, and values that the build cached are lost (`file-system-cache.ts`).
+  for (const cache of ['server/route-cache', 'cache/fetch-cache']) {
+    for (const file of walk(join(distDir, cache))) add(join(distDir, cache, file));
   }
   // As `output: 'standalone'` does: the environment files, without the `.local` ones.
   for (const name of ['.env', '.env.production']) {
@@ -170,6 +201,10 @@ function write(ctx, out) {
     // experimental.validateRSCRequestHeaders, on by default.
     validateRsc: config.experimental?.validateRSCRequestHeaders !== false,
     notFound,
+    // For the worker, when a page throws: `_error`, and the app's own page for 500.
+    error: { run: result[error]?.run, own: result[errorPath] },
+    // Its path only: a request never has the host of a CDN.
+    assetPrefix: assetPath(config.assetPrefix),
     // `next start` applies its own rules, such as the one for a trailing slash, before the app's.
     routing: { ...routing, beforeMiddleware: routing.beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)) },
     outputs: result,

@@ -48,9 +48,9 @@ test('BLD-1 an unmodified app gives a manifest with every kind of output', { ski
   // A prerender keeps the function that renders it again.
   assert.match(outputs['/docs/a'].run, /docs\/\[slug\]\/page\.js$/);
   // Rendered on the first request: nothing to send without a worker.
-  assert.deepEqual(Object.keys(outputs['/old/[id]']), ['type', 'kind', 'run', 'bypassFor']);
+  assert.deepEqual(Object.keys(outputs['/old/[id]']), ['type', 'kind', 'run', 'readOnly', 'bypassFor']);
   // A page without data has no function.
-  assert.deepEqual(Object.keys(outputs['/plain']), ['type', 'kind', 'bypassFor', 'page']);
+  assert.deepEqual(Object.keys(outputs['/plain']), ['type', 'kind', 'readOnly', 'bypassFor', 'page']);
   // The app's own not-found page, already rendered.
   assert.match(m.notFound.run, /_not-found\/page\.js$/);
   assert.equal(m.notFound.page.status, 404);

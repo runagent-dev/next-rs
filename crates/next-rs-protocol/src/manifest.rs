@@ -25,6 +25,9 @@ pub struct Manifest {
     pub validate_rsc: bool,
     /// The output for "not found".
     pub not_found: Output,
+    /// The path in front of `/_next` in the addresses of assets, when it is not the base path.
+    #[serde(default)]
+    pub asset_prefix: String,
     pub routing: Routing,
     /// By URL pathname, percent-encoded as in a request.
     pub outputs: BTreeMap<String, Output>,
@@ -46,12 +49,6 @@ impl Kind {
     pub fn is_app(self) -> bool {
         matches!(self, Self::AppPage | Self::AppRoute)
     }
-
-    /// Shows a page, so without a Server Action it can only be read.
-    #[must_use]
-    pub fn is_page(self) -> bool {
-        matches!(self, Self::AppPage | Self::Pages)
-    }
 }
 
 /// One output. Files are relative to `<build>/files`.
@@ -69,11 +66,16 @@ pub enum Output {
         content_type: String,
         /// The name holds a hash of the content, so browsers may keep it forever.
         immutable: bool,
+        /// Headers that `next start` adds unless next.config sets `Cache-Control`.
+        #[serde(default)]
+        headers: BTreeMap<String, Vec<String>>,
     },
     Prerender {
         kind: Kind,
         /// The handler that renders it. A page without data has none.
         run: Option<PathBuf>,
+        /// Answers only GET and HEAD, and what could be a Server Action.
+        read_only: bool,
         /// Requests that must reach the handler: Server Actions, for example.
         bypass_for: Vec<Condition>,
         /// Present when the server may send it without a worker.
@@ -213,6 +215,7 @@ impl Manifest {
             base_path: self.base_path.clone(),
             pathnames,
             routes: self.routing.clone(),
+            like_next_start: true,
         }
     }
 }

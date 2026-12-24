@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 http = "1"
+percent-encoding = "2"
 regress = "0.12"
 serde = { version = "1", features = ["derive"] }
 url = "2"

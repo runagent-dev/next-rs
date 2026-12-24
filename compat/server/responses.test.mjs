@@ -5,6 +5,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
+import { assertSame, compare } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
 
 let dir;
@@ -20,51 +21,6 @@ after(async () => {
   await cleanup();
 });
 
-/** Reviewed differences. Each has a reason; anything else must be equal. */
-const IGNORED_HEADERS = new Set([
-  'date', // The time.
-  'connection', 'keep-alive', 'transfer-encoding', // About one connection, not the response.
-  'content-length', // We send it where next start sends chunks.
-]);
-
-function normalize(response) {
-  const headers = {};
-  for (const [name, values] of Object.entries(response.headers)) {
-    if (IGNORED_HEADERS.has(name)) continue;
-    // One list or several lines, repeated names: the same meaning (RFC 9110, 5.3). `next start`
-    // sends x-nextjs-prerender twice.
-    const list = name === 'set-cookie' ? values : values.flatMap((v) => (['vary', 'allow', 'x-nextjs-prerender'].includes(name) ? v.split(/,\s*/) : [v]));
-    const set = [...new Set(list)];
-    if (set.length > 0) headers[name] = set.sort();
-  }
-  // A random id for each render (`metadata.tsx`).
-  const body = response.body.replace(/"[\w-]{21}([vm]\\*")/g, '"id$1');
-  return { status: response.status, headers, body };
-}
-
-/** Equal, with a short message: a diff of two whole pages takes seconds and helps nobody. */
-function assertSame(ours, theirs, name) {
-  const [a, b] = [normalize(theirs), normalize(ours)];
-  for (const header of IGNORED_FOR[name] ?? []) for (const r of [a, b]) delete r.headers[header];
-  const lines = ({ status, headers }) => [`status: ${status}`, ...Object.entries(headers).map(([k, v]) => `${k}: ${v.join(', ')}`)];
-  const [want, got] = [lines(a), lines(b)];
-  const wrong = [...want.filter((l) => !got.includes(l)).map((l) => `- ${l}`), ...got.filter((l) => !want.includes(l)).map((l) => `+ ${l}`)];
-  if (wrong.length > 0) assert.fail(`${name ?? ''} differs from next start (-):\n${wrong.join('\n')}`);
-  if (a.body === b.body) return;
-  let at = 0;
-  while (a.body[at] === b.body[at]) at++;
-  const near = (text) => JSON.stringify(text.slice(Math.max(0, at - 60), at + 100));
-  assert.fail(`the bodies differ at ${at}:\nnext start: ${near(a.body)}\nnext-rs:    ${near(b.body)}`);
-}
-
-/** Reviewed differences of one request, by its method and path. */
-const IGNORED_FOR = {
-  // The router reads the stale time only from RSC data, and that comes from the function.
-  ...Object.fromEntries(['GET /nope', 'HEAD /nope', 'GET /old/none', 'GET /500', 'GET /_error', 'GET /%2e%2e/%2e%2e/etc/passwd', 'GET /..%2f..%2fetc/passwd'].map((k) => [k, ['x-nextjs-stale-time']])),
-  // An address that nobody uses. We send it as any other missing page.
-  'GET /_not-found': ['x-nextjs-stale-time', 'cache-control'],
-};
-
 const RSC = { rsc: '1' };
 const same = [
   // Tier 0: files and prerenders.
@@ -73,61 +29,41 @@ const same = [
   ['GET', '/hi.txt', { range: 'bytes=1-2' }],
   ['GET', '/?_rsc', RSC], ['GET', '/docs/a?_rsc', RSC], ['GET', '/', RSC], ['GET', '/?_rsc=x&a=%20b', { ...RSC, 'next-router-prefetch': '1' }],
   ['GET', '/?_rsc=_i_aeImnuN6u1u1r', { ...RSC, 'next-router-prefetch': '1', 'next-router-segment-prefetch': '/_tree' }],
+  // A build's version of a page that a timer revalidates.
+  ['GET', '/isr'], ['GET', '/isr?_rsc', RSC], ['GET', '/cached'],
+  // Names that need encoding, in the spelling of the browser and in others.
+  ...['caf%C3%A9', 'caf%c3%a9', 'a%20b', '100%25', 'x%2Fy', 'x%2fy', 'none', 'x/y'].map((word) => ['GET', `/words/${word}`]),
+  ['GET', '/words/a%20b?_rsc', RSC],
+  // Files of the app folder.
+  ['GET', '/favicon.ico'], ['GET', '/icon.svg'], ['GET', '/robots.txt'], ['HEAD', '/robots.txt'],
+  // A client that comes from another page says so, and the hash covers it.
+  ['GET', '/docs/a?_rsc=NEXT_URL_HASH', { ...RSC, 'next-url': '/' }], ['GET', '/dash?_rsc=NEXT_URL_HASH', { ...RSC, 'next-url': '/' }],
+  ['GET', '/docs/a?_rsc=wrong', { ...RSC, 'next-url': '/' }],
   // Functions.
   ['GET', '/dash'], ['GET', '/dash', { cookie: 'user=ann', 'x-test': 'yes' }], ['HEAD', '/dash'], ['GET', '/dash?_rsc', RSC],
   ['GET', '/blog/a?x=1&x=2&y=%20z'], ['GET', '/blog/caf%C3%A9'], ['GET', '/blog/a%2Fb'], ['GET', '/docs/new'], ['GET', '/slow'],
   ['GET', '/missing'], ['POST', '/'],
+  // What could be a Server Action reaches the page.
+  ...['/docs/a', '/old/1', '/plain'].flatMap((path) => [
+    ['POST', path, { 'content-type': 'application/x-www-form-urlencoded' }, 'a=1'],
+    ['POST', path, { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }, 'a=1'],
+  ]),
+  ['POST', '/api/throws'], ['GET', '/throws'], ['GET', '/boom'], ['GET', '/_next/data/BUILD/boom.json'],
   ['GET', '/api/item/7?a=b'], ['GET', '/api/echo'], ['POST', '/api/echo', { 'content-type': 'text/plain' }, 'héllo'], ['PUT', '/api/echo?q=1', {}, 'x'], ['DELETE', '/api/echo'],
   // Pages Router.
   ['GET', '/legacy?a=1'], ['GET', '/old/2'], ['GET', '/old/none'], ['GET', '/api/hello?a=1'], ['POST', '/api/hello', { 'content-type': 'application/json' }, '{"a":[1]}'],
   ['GET', '/_next/data/BUILD/legacy.json?a=1'], ['GET', '/_next/data/BUILD/old/1.json'], ['GET', '/_next/data/BUILD/old/3.json'],
   // next.config.
-  ['GET', '/go/5?a=1'], ['GET', '/r/9?a=1'], ['GET', '/start'],
+  ['GET', '/go/5?a=1'], ['GET', '/r/9?a=1'], ['GET', '/start'], ['GET', '/many?a=0&c=4'],
   // Not found, and paths to clean.
   ['GET', '/nope'], ['HEAD', '/nope'], ['GET', '/404'], ['GET', '/500'], ['GET', '/_error'], ['GET', '/_not-found'],
   ['GET', '/_next/static/nope.js'], ['GET', '/nope.png', { 'sec-fetch-dest': 'image' }],
+  ['GET', '/blog/%ff'], ['GET', '/old/%ff'],
   ['GET', '/dash/'], ['GET', '/dash/?a=1'], ['GET', '//dash?x=1'], ['GET', '/blog//a'], ['GET', '/%2e%2e/%2e%2e/etc/passwd'], ['GET', '/..%2f..%2fetc/passwd'],
 ];
 
-/** The same for a Pages Router app with a base path and trailing slashes. */
-const samePagesBase = [
-  '/base/', '/base', '/', '/base/?a=1', '/base/about/', '/base/about', '/base/about/?x=1', '/base/post/a/b/', '/base/post/none/', '/base/home/ann/', '/base/home/ann/?a=1',
-  '/base/old/', '/base/old', '/base/nope/', '/base/nope', '/nope', '/about/', '/base/404/', '/base/x.txt', '/x.txt', '/base/api/url/?q=1', '/base/api/url',
-  '/base/_next/data/BUILD/index.json?a=1', '/base/_next/data/BUILD/post/a.json', '/base/_next/data/BUILD/nope.json', '/base/index/', '/base//about/',
-].map((path) => ['GET', path]);
-
-async function compare(t, app, [a, b], requests) {
-  const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
-  await Promise.all(requests.map(([method, path, headers = {}, body]) => {
-    const name = `${method} ${path} ${Object.entries(headers).map((h) => h.join('=')).join(' ')}`.trim();
-    return t.test(name, async () => {
-      const target = path.replace('BUILD', buildId);
-      const [wanted, got] = await Promise.all([a, b].map((s) => fetchRaw(s, target, { method, headers, body })));
-      // The echo shows the port of each server.
-      got.body = got.body.replaceAll(String(b.port), String(a.port));
-      // Our connection to the worker is another one.
-      wanted.body = wanted.body.replace('"connection":"close",', '');
-      assertSame(got, wanted, `${method} ${path}`);
-    });
-  }));
-}
-
 test('RTE-1 RTE-2 RTE-3 responses equal those of next start', { skip, concurrency: 8 }, async (t) => {
   await compare(t, dir, [theirs, ours], same);
-});
-
-test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip, concurrency: 8 }, async (t) => {
-  const app = await build('fixtures/apps/pages-base');
-  await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), samePagesBase);
-});
-
-test('BLD-1 RTE-3 an app of static pages, built by its own build script, equals next start', { skip, concurrency: 8 }, async (t) => {
-  const app = await build('fixtures/apps/pages-static');
-  // `/made` exists only when the script of the app ran, not just `next build`.
-  const paths = ['/', '/?a=1', '/made', '/index', '/nope'];
-  const servers = await Promise.all([nextStart(app), nextRs(app)]);
-  await compare(t, app, servers, paths.map((path) => ['GET', path]));
-  assert.match((await fetchRaw(servers[1], '/made')).body, /made by the build script/);
 });
 
 test('RTE-2 a missing page as RSC data is the not-found page', { skip }, async () => {

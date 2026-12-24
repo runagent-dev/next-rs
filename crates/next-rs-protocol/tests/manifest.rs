@@ -14,7 +14,7 @@ fn build(name: &str, version: u32, file: &str) -> PathBuf {
     let manifest = format!(
         r#"{{"schemaVersion":{version},"nextVersion":"16.5.3","buildId":"b","basePath":"","poweredByHeader":true,"compress":true,"validateRsc":true,"notFound":{{"type":"function","kind":"pages","run":"a.txt"}},
         "routing":{{}},"outputs":{{"/a":{{"type":"static","file":"{file}","contentType":"text/plain","immutable":false}},
-        "/p":{{"type":"prerender","kind":"pages","bypassFor":[],"run":"a.txt"}}}}}}"#
+        "/p":{{"type":"prerender","kind":"pages","readOnly":true,"bypassFor":[],"run":"a.txt"}}}}}}"#
     );
     fs::write(dir.join("next-rs-manifest.json"), manifest).expect("manifest");
     dir

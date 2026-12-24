@@ -80,32 +80,36 @@ pub fn is_external(destination: &str) -> bool {
 }
 
 /// `applyDestination`, for a destination on this site: sets the path and merges the query.
-pub fn apply(url: &Url, destination: &str) -> Url {
+pub fn apply(url: &Url, destination: &str, repeat: bool) -> Url {
     let mut out = url.clone();
     out.set_path(destination.split('?').next().unwrap_or_default());
-    merge_query(&mut out, destination);
+    merge_query(&mut out, destination, repeat);
     out
 }
 
-/// `mergeDestinationQueryIntoUrl`: `searchParams.set` for each parameter of the destination.
-pub fn merge_query(url: &mut Url, destination: &str) {
+/// `mergeDestinationQueryIntoUrl`: `searchParams.set` for each parameter of the destination, so the
+/// last value of a name wins. With `repeat` a name keeps all its values, as with `Object.assign` of
+/// parsed queries in `next start` (`server/lib/router-utils/resolve-routes.ts`).
+pub fn merge_query(url: &mut Url, destination: &str, repeat: bool) {
     // `destination.split('?')[1]`: text after a second `?` is dropped.
     let Some(search) = destination.split('?').nth(1).filter(|s| !s.is_empty()) else {
         return;
     };
-    for (key, value) in form_urlencoded::parse(search.as_bytes()) {
-        let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        // `set` replaces the first pair of that name in place and removes the others.
-        if let Some(first) = pairs.iter().position(|(k, _)| *k == key) {
-            pairs[first].1 = value.clone().into_owned();
-            let mut index = 0;
-            pairs.retain(|(k, _)| {
-                index += 1;
-                *k != key || index - 1 == first
-            });
-        } else {
-            pairs.push((key.into_owned(), value.into_owned()));
+    let mut own: Vec<(String, Vec<String>)> = vec![];
+    for (key, value) in form_urlencoded::parse(search.as_bytes()).into_owned() {
+        match own.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, values)) if repeat => values.push(value),
+            Some((_, values)) => *values = vec![value],
+            None => own.push((key, vec![value])),
         }
+    }
+    for (key, values) in own {
+        let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        // The first pair of that name keeps its place, and the others go.
+        let first = pairs.iter().position(|(k, _)| *k == key);
+        pairs.retain(|(k, _)| *k != key);
+        let at = first.unwrap_or(pairs.len());
+        pairs.splice(at..at, values.into_iter().map(|v| (key.clone(), v)));
         url.query_pairs_mut().clear().extend_pairs(pairs);
     }
 }

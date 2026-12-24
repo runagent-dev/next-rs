@@ -61,6 +61,15 @@ function waitUntil(promise) {
   background.add(done);
 }
 
+/** Sends a page that the build rendered. */
+function sendPage(res, { run, page }) {
+  for (const [name, value] of Object.entries(page.headers)) res.setHeader(name, value);
+  if (run) res.setHeader('x-nextjs-cache', 'HIT');
+  if (manifest.poweredByHeader) res.setHeader('x-powered-by', 'Next.js');
+  if (page.etag) res.setHeader('etag', page.etag);
+  res.end(readFileSync(join(files, page.file)));
+}
+
 /** The page for "not found", for handlers that ask for it (`notFound: true`). */
 async function render404(req, res) {
   const { run, page } = manifest.notFound;
@@ -68,11 +77,35 @@ async function render404(req, res) {
   // The client router wants the RSC data of the page, which only the handler makes.
   if (run && (!page || req.headers.rsc === '1')) return invoke(run, req, res, {});
   if (!page) return res.end('This page could not be found');
-  for (const [name, value] of Object.entries(page.headers)) res.setHeader(name, value);
-  if (run) res.setHeader('x-nextjs-cache', 'HIT');
-  if (manifest.poweredByHeader) res.setHeader('x-powered-by', 'Next.js');
-  res.setHeader('etag', page.etag);
-  res.end(readFileSync(join(files, page.file)));
+  sendPage(res, manifest.notFound);
+}
+
+const NO_STORE = 'private, no-cache, no-store, max-age=0, must-revalidate';
+
+function isReadable(url) {
+  try {
+    decodeURIComponent(url.split('?', 1)[0]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The page for an error that a handler threw (`renderToResponseImpl` in server/base-server.ts). */
+async function renderError(error, req, res) {
+  const { run, own } = manifest.error;
+  // A path that is not UTF-8 is an error of the client (`DecodeError`), whatever page it names.
+  const isOurs = isReadable(req.url);
+  res.statusCode = isOurs ? 500 : 400;
+  if (!isOurs) res.removeHeader('vary');
+  res.setHeader('cache-control', NO_STORE);
+  const useOwn = own && isOurs;
+  // `_error` runs also when it is not shown: its getInitialProps may report the error.
+  if (useOwn && run) await invoke(run, req, res, { invokeError: error, customErrorRender: true });
+  if (useOwn && own.page) return sendPage(res, own);
+  const handler = (useOwn && own.run) || run;
+  if (!handler) return res.end('Internal Server Error');
+  await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });
 }
 
 /** As `url.parse(url, true).query`: a repeated name gives a list. */
@@ -82,9 +115,12 @@ function toQuery(pairs) {
   return query;
 }
 
+/** What the server says about each request. A second handler, for an error page, needs it too. */
+const metas = new WeakMap();
+
 async function invoke(file, req, res, meta) {
   const handler = await load(file);
-  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, ...meta } });
+  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, ...metas.get(req), ...meta } });
 }
 
 const server = createServer(async (req, res) => {
@@ -97,14 +133,19 @@ const server = createServer(async (req, res) => {
     // What the server of Next.js passes to a handler (`handleRequest` in server/base-server.ts).
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
     const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}` };
-    if (query) meta.query = toQuery(query);
-    await invoke(run, req, res, meta);
+    metas.set(req, meta);
+    await invoke(run, req, res, query ? { query: toQuery(query) } : {});
   } catch (error) {
-    // The handlers report errors of user code themselves; this is a last resort.
     console.error(error);
     if (res.headersSent) return res.destroy();
-    res.statusCode = 500;
-    res.end('Internal Server Error');
+    try {
+      await renderError(error, req, res);
+    } catch (second) {
+      console.error(second);
+      if (res.headersSent) return res.destroy();
+      res.statusCode = 500;
+      res.end('Internal Server Error');
+    }
   }
 });
 // The server keeps its connections open and closes them itself. A timeout here could close one just

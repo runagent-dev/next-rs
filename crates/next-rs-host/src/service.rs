@@ -75,7 +75,7 @@ impl Service {
         hostname: &str,
         port: u16,
     ) -> Self {
-        let error_pages = ["/500", "/_error", "/_not-found"]
+        let error_pages = ["/_error", "/_not-found"]
             .iter()
             .flat_map(|page| [page.to_string(), format!("{page}.rsc")])
             .map(|page| manifest.base_path.clone() + &page)
@@ -186,14 +186,20 @@ impl Service {
                 file,
                 content_type,
                 immutable,
+                headers: extra,
             } => {
                 if !readable {
-                    return Ok(method_not_allowed());
+                    let mut response = method_not_allowed();
+                    extend(response.headers_mut(), &resolution.headers);
+                    return Ok(response);
                 }
                 let (method, headers) = (request.method(), request.headers());
                 let mut response =
                     files::send(method, headers, file, content_type, *immutable).await?;
                 let own = response.headers_mut();
+                if !resolution.headers.contains_key(header::CACHE_CONTROL) {
+                    copy_headers(extra, own)?;
+                }
                 for (name, value) in &resolution.headers {
                     // `next start` keeps its own rule for files with a hash in the name.
                     if !(*immutable && name == header::CACHE_CONTROL) {
@@ -208,23 +214,28 @@ impl Service {
                 run,
                 page,
                 bypass_for,
+                ..
             } => (*kind, run.as_ref(), page.as_ref(), bypass_for.as_slice()),
         };
 
         let is_rsc = rsc::is_rsc(request.headers());
-        let mut headers = resolution.headers.clone();
-        self.vary(url, kind, is_rsc, &mut headers, request.headers_mut());
+        // Before `vary`, which can remove a header that the hash covers.
         if is_rsc
             && self.manifest.validate_rsc
             && let Some(location) = rsc::wrong_param(url, request.headers())
         {
-            return temporary(&location);
+            return temporary(&location, &resolution.headers);
         }
-        let must_run = next_rs_router::any_matches(bypass_for, url, request.headers());
+        let mut headers = resolution.headers.clone();
+        self.vary(url, kind, is_rsc, &mut headers, request.headers_mut());
+        let may_be_action = rsc::may_be_action(request.method(), request.headers());
+        let must_run =
+            may_be_action || next_rs_router::any_matches(bypass_for, url, request.headers());
         let is_prerender = matches!(output, Output::Prerender { .. });
-        if is_prerender && kind.is_page() && !readable && !must_run {
+        let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
+        if read_only && !readable && !may_be_action {
             let mut response = method_not_allowed();
-            response.headers_mut().extend(headers);
+            extend(response.headers_mut(), &headers);
             return Ok(response);
         }
         // A page has data for RSC requests; the prerender of a route handler does not.
@@ -234,10 +245,10 @@ impl Service {
         } else {
             page
         };
+        // Without a function, the page of the build is the only answer.
         if let Some(page) = variant
-            && readable
-            && !must_run
-            && self.is_current(page, request.headers())
+            && (run.is_none()
+                || (readable && !must_run && self.is_current(page, request.headers())))
         {
             let page = Page {
                 prerender: page,
@@ -366,7 +377,14 @@ impl Service {
     ) -> Result<Response<Body>, Error> {
         let headers = request.headers();
         let path = request.uri().path();
-        let assets = format!("{}/_next/static/", self.manifest.base_path);
+        let within = |prefix: &str| path.strip_prefix(prefix).filter(|p| p.starts_with('/'));
+        let is_asset = [&self.manifest.base_path, &self.manifest.asset_prefix]
+            .into_iter()
+            .filter_map(|prefix| within(prefix))
+            .chain([path])
+            .any(|path| path.starts_with("/_next/static/"));
+        let mut config_headers = config_headers.clone();
+        config_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
         // What a browser asks for to fill in a page, not to show one.
         let is_part = matches!(
             text(headers, "sec-fetch-dest"),
@@ -378,16 +396,18 @@ impl Service {
                 "next-rs does not optimize images yet. Set images.unoptimized in next.config.",
             ));
         }
-        if path.starts_with(&assets) || is_part {
-            return Ok(plain(StatusCode::NOT_FOUND, "Not Found"));
+        if is_asset || is_part {
+            let mut response = plain(StatusCode::NOT_FOUND, "Not Found");
+            extend(response.headers_mut(), &config_headers);
+            return Ok(response);
         }
-        let (run, page) = match &self.manifest.not_found {
-            Output::Function { run, .. } => (Some(run), None),
-            Output::Prerender { run, page, .. } => (run.as_ref(), page.as_ref()),
-            Output::Static { .. } => (None, None),
+        let (run, page, is_app) = match &self.manifest.not_found {
+            Output::Function { run, kind } => (Some(run), None, kind.is_app()),
+            Output::Prerender {
+                run, page, kind, ..
+            } => (run.as_ref(), page.as_ref(), kind.is_app()),
+            Output::Static { .. } => (None, None, false),
         };
-        let mut config_headers = config_headers.clone();
-        config_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
         // The client router wants the RSC data of the page, which only the function makes.
         let is_rsc = rsc::is_rsc(headers);
         if let Some(page) = page
@@ -407,7 +427,9 @@ impl Service {
                 "This page could not be found.",
             ));
         };
-        config_headers.append(header::VARY, HeaderValue::from_static(VARY_RSC));
+        if is_app || is_rsc {
+            config_headers.append(header::VARY, HeaderValue::from_static(VARY_RSC));
+        }
         let invoke = Invoke {
             run,
             status: Some(StatusCode::NOT_FOUND),
@@ -459,6 +481,17 @@ impl Service {
         // For us and other hosts, not for the client.
         response.headers_mut().remove(TAGS);
         Ok(response)
+    }
+}
+
+/// Adds headers without those that the response has already, except for lists.
+fn extend(own: &mut HeaderMap, more: &HeaderMap) {
+    for name in more.keys() {
+        if name == header::VARY || name == header::SET_COOKIE || !own.contains_key(name) {
+            for value in more.get_all(name) {
+                own.append(name, value.clone());
+            }
+        }
     }
 }
 
@@ -599,9 +632,10 @@ fn redirect(
     Ok(response)
 }
 
-fn temporary(location: &str) -> Result<Response<Body>, Error> {
+fn temporary(location: &str, config_headers: &HeaderMap) -> Result<Response<Body>, Error> {
     let mut response = Response::new(body::empty());
     *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+    extend(response.headers_mut(), config_headers);
     response
         .headers_mut()
         .insert(header::LOCATION, HeaderValue::from_str(location)?);

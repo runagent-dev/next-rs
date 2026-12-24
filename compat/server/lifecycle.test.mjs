@@ -184,7 +184,9 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
     await Promise.all([nextStart(dir, { env }), nextRs(dir, { env })].map(async (starting) => {
       const server = await starting;
-      await fetchRaw(server, '/api/on-signal?clean=700', { method: 'POST' });
+      // The first request loads the page, which can take longer than the app has after the signal.
+      await fetchRaw(server, '/dash');
+      await fetchRaw(server, '/api/on-signal?clean=3000', { method: 'POST' });
       const exit = server.stop();
       await pause(200);
       // Until then it answers.

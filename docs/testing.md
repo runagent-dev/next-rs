@@ -11,7 +11,7 @@ The PRD's five layers ("Compatibility and testing"), and where each one stands:
 | Layer | What | Runs in | Status |
 | --- | --- | --- | --- |
 | 1. Unit and golden tests | Rust `cargo test`, script `node --test`, goldens from the oracle | `verify.sh`, every push | **Running** |
-| 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Set up**: baseline target `next-start` |
+| 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Running**: targets `next-start` (the baseline) and `next-rs` |
 | 3. Comparison tests | `compat/server`: the same requests to `next start` and next-rs on one build; compare status, headers and body. Each allowed difference is listed in `responses.test.mjs` with its reason | `verify.sh`, every push | **Running** |
 | 4. Browser tests | Playwright: navigation, hydration, prefetch, Server Actions | Nightly | Phase 1 |
 | 5. Real apps | 20 open-source apps plus library fixtures | Nightly | Phase 0 (analyzer scan), Phase 4 |
@@ -115,6 +115,7 @@ passes never make up for lost ones.
 in 18 shards at the same time, then merges the results and checks the protected set.
 
 - **Whole suite:** nightly, by hand, or `git push origin HEAD:suite/<name>` for any commit.
-- **Pull requests** that touch the suite's own files run `compat/subset.txt`.
+- **Pull requests** that touch the server or the suite run `compat/subset.txt`.
+- The target is `next-rs`. For the baseline again: `gh workflow run suite.yml -f target=next-start`.
 - The merged run is the `merged` artifact. To protect its passes:
-  `gh run download <id> -n merged -D <dir>`, then `node scripts/protected.mjs accept next-start <dir>`.
+  `gh run download <id> -n merged -D <dir>`, then `node scripts/protected.mjs accept <target> <dir>`.

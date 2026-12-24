@@ -1,7 +1,8 @@
 # The official Next.js deployment suite (docs/testing.md, layer 2), split into shards that run at
 # the same time. The shape follows the "Testing Adapters" page of Next.js 16.5.3.
 #   nightly, manual, or a push to a suite/** branch   the whole suite, sharded
-#   a pull request that touches the suite's own files   the fast subset (compat/subset.txt)
+#   a pull request that touches the server or the suite   the fast subset (compat/subset.txt)
+# It tests next-rs. For the baseline, plain `next start`, run it by hand with target next-start.
 name: suite
 
 on:
@@ -11,7 +12,7 @@ on:
     inputs:
       target:
         description: compat/targets/<target>
-        default: next-start
+        default: next-rs
         type: string
   push:
     branches: ["suite/**"]
@@ -21,6 +22,9 @@ on:
       - compat/subset.txt
       - compat/targets/**
       - compat/upstream.json
+      - crates/**
+      - packages/**
+      - Cargo.lock
       - scripts/suite.sh
       - scripts/protected.mjs
       - scripts/lib/protected.mjs
@@ -33,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TARGET: ${{ inputs.target || 'next-start' }}
+  TARGET: ${{ inputs.target || 'next-rs' }}
   SHARDS: 18
   NEXT_TELEMETRY_DISABLED: 1
   # `packageManager` of the pinned Next.js. Not through corepack@0.31, as the Next.js docs do:
@@ -81,9 +85,24 @@ jobs:
             ~/.cache/ms-playwright
           key: ${{ steps.key.outputs.key }}
 
+  binary:
+    name: build next-rs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p next-rs-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: next-rs
+          path: target/release/next-rs
+          retention-days: 7
+
   test:
     name: tests (${{ matrix.shard }})
-    needs: build
+    needs: [build, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -105,8 +124,14 @@ jobs:
             ~/.cache/ms-playwright
           key: ${{ needs.build.outputs.key }}
           fail-on-cache-miss: true
+      - uses: actions/download-artifact@v5
+        with:
+          name: next-rs
+          path: bin
+      - run: chmod +x bin/next-rs # an artifact loses the mode
       - env:
           SHARD: ${{ matrix.shard }}
+          NEXT_RS_BIN: ${{ github.workspace }}/bin/next-rs
         run: |
           if [[ "$SHARD" == subset ]]; then
             mapfile -t files < <(grep -v '^#' compat/subset.txt)

@@ -1,6 +1,7 @@
 //! Sends requests to the worker over its Unix socket and streams the answers back.
 
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::uri::PathAndQuery;
-use http::{Request, Response, Uri};
+use http::{HeaderValue, Request, Response, Uri, header};
 use hyper::body::{Body as _, Incoming};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
@@ -16,6 +17,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use next_rs_supervisor::{Supervisor, Worker};
 use tokio::net::UnixStream;
+use tokio::time::{Instant, sleep};
 
 use crate::body::{self, Body, Error};
 use crate::headers::remove_hop_by_hop;
@@ -35,7 +37,19 @@ impl tower_service::Service<Uri> for Connect {
 
     fn call(&mut self, _: Uri) -> Self::Future {
         let path = Arc::clone(&self.0);
-        Box::pin(async move { Ok(Socket(TokioIo::new(UnixStream::connect(&*path).await?))) })
+        Box::pin(async move {
+            let mut pause = Duration::from_millis(1);
+            loop {
+                match UnixStream::connect(&*path).await {
+                    Ok(stream) => return Ok(Socket(TokioIo::new(stream))),
+                    // The worker is busy, and its queue of new connections is full. Nothing is
+                    // sent yet. When the client gives up, this future goes away.
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => sleep(pause).await,
+                    Err(e) => return Err(e),
+                }
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+        })
     }
 }
 
@@ -90,6 +104,13 @@ impl Write for Socket {
 
 type Http = Client<Connect, Body>;
 
+/// Whether the socket of the worker is not there any more.
+fn is_missing(error: &(dyn std::error::Error + 'static)) -> bool {
+    body::causes(error)
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == ErrorKind::NotFound)
+}
+
 pub struct Proxy {
     supervisor: Arc<Supervisor>,
     /// The connections of the current worker, by its generation.
@@ -125,9 +146,14 @@ impl Proxy {
         &self,
         request: Request<Incoming>,
         target: PathAndQuery,
+        deadline: Instant,
     ) -> Result<Response<Body>, Error> {
         let (mut parts, body) = request.into_parts();
-        remove_hop_by_hop(&mut parts.headers);
+        // Without a length, HTTP/1.1 needs to hear that there is a body, whatever the method.
+        if !body.is_end_stream() && !parts.headers.contains_key(header::CONTENT_LENGTH) {
+            let chunked = HeaderValue::from_static("chunked");
+            parts.headers.insert(header::TRANSFER_ENCODING, chunked);
+        }
         parts.version = http::Version::HTTP_11;
         parts.uri = Uri::builder()
             .scheme("http")
@@ -137,7 +163,7 @@ impl Proxy {
         // A worker that just crashed may still count as ready for a moment. Nothing was sent when
         // the connection fails, so a request without a body can try the next worker.
         let mut retries = if body.is_end_stream() { 3 } else { 0 };
-        let mut body = body::incoming(body);
+        let mut body = body::request(body, deadline);
         loop {
             let worker = self.supervisor.worker().await?;
             let request = Request::from_parts(parts.clone(), body);
@@ -148,9 +174,12 @@ impl Proxy {
                     return Ok(Response::from_parts(parts, body::incoming(body)));
                 }
                 Err(e) if e.is_connect() && retries > 0 => {
+                    if is_missing(&e) {
+                        self.supervisor.lost(worker.generation);
+                    }
                     retries -= 1;
                     body = body::empty();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    sleep(Duration::from_millis(20)).await;
                 }
                 Err(e) => return Err(e.into()),
             }

@@ -63,7 +63,7 @@ fn build(dir: &Path, next_args: &[&str]) -> Result<PathBuf, String> {
     // Inside a `build` script that calls `next-rs build`: do not start that script again.
     let is_nested = std::env::var_os("NEXT_RS_OUT").is_some();
     let mut command = if next_args.is_empty() && !is_nested && has_build_script(&project) {
-        let mut command = Command::new(package_manager(&project));
+        let mut command = Command::new(installed(package_manager(&project)));
         command.args(["run", "build"]);
         command
     } else {
@@ -108,13 +108,23 @@ fn write(out: &Path) -> io::Result<()> {
 
 /// Whether the app has a `build` script: it may do more than `next build`.
 fn has_build_script(project: &Path) -> bool {
-    fs::read(project.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
-        .is_some_and(|package| package["scripts"]["build"].is_string())
+    read_package(project).is_some_and(|package| package["scripts"]["build"].is_string())
 }
 
-/// The package manager whose lockfile is nearest, also above the app in a monorepo.
+/// `name`, or npm when `name` is not installed: npm can run the script too.
+fn installed(name: &'static str) -> &'static str {
+    let found = Command::new(name).arg("--version").output();
+    if found.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) && name != "npm" {
+        eprintln!(
+            "next-rs: the app uses {name}, which is not installed. Running its build script with npm"
+        );
+        return "npm";
+    }
+    name
+}
+
+/// The package manager of the app: the field `packageManager` of the nearest package.json that has
+/// it, or else the nearest lockfile, also above the app in a monorepo.
 fn package_manager(project: &Path) -> &'static str {
     const LOCKFILES: [(&str, &str); 5] = [
         ("pnpm-lock.yaml", "pnpm"),
@@ -123,10 +133,24 @@ fn package_manager(project: &Path) -> &'static str {
         ("bun.lockb", "bun"),
         ("package-lock.json", "npm"),
     ];
-    project
-        .ancestors()
-        .find_map(|dir| LOCKFILES.iter().find(|(file, _)| dir.join(file).is_file()))
+    let named = project.ancestors().find_map(|dir| {
+        let field = read_package(dir)?["packageManager"].as_str()?.to_owned();
+        // `pnpm@9.1.0`. Only names that we know: this becomes a program to run.
+        let name = field.split('@').next()?;
+        LOCKFILES.iter().find(|(_, known)| *known == name)
+    });
+    named
+        .or_else(|| {
+            project
+                .ancestors()
+                .find_map(|dir| LOCKFILES.iter().find(|(file, _)| dir.join(file).is_file()))
+        })
         .map_or("npm", |(_, name)| name)
+}
+
+fn read_package(dir: &Path) -> Option<serde_json::Value> {
+    let text = fs::read(dir.join("package.json")).ok()?;
+    serde_json::from_slice(&text).ok()
 }
 
 /// The app's own `next`, looked up as Node does: in each `node_modules` from the app upwards.
@@ -140,4 +164,30 @@ fn find_next(project: &Path) -> Option<PathBuf> {
 /// The script to start, in the folder of a build.
 pub fn worker_script(build: &Path) -> PathBuf {
     build.join(WORKER[0].0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bld_1_the_package_manager_of_the_app_runs_its_build_script() {
+        let root = tempfile::tempdir().expect("folder");
+        let app = root.path().join("apps/web");
+        fs::create_dir_all(&app).expect("folder");
+        let write = |path: &str, text: &str| fs::write(root.path().join(path), text).expect("file");
+        assert_eq!(package_manager(&app), "npm");
+        write("yarn.lock", "");
+        assert_eq!(package_manager(&app), "yarn");
+        write("apps/web/package-lock.json", "");
+        assert_eq!(package_manager(&app), "npm");
+        // The field says it, whatever lockfile lies around.
+        write("package.json", r#"{"packageManager":"pnpm@9.1.0+sha1.a"}"#);
+        write("apps/web/package.json", r#"{"name":"web"}"#);
+        assert_eq!(package_manager(&app), "pnpm");
+        // It never names another program.
+        write("package.json", r#"{"packageManager":"rm@1"}"#);
+        assert_eq!(package_manager(&app), "npm");
+        assert_eq!(installed("next-rs-no-such-program"), "npm");
+    }
 }

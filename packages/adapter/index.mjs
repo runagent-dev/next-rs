@@ -144,6 +144,9 @@ function write(ctx, out) {
         headers['x-nextjs-matched-path'] = [parent.pathname.slice(config.basePath.length)];
       }
     }
+    // For apps with Cache Components the build says `no-store` here, for hosts that render the rest of
+    // the page. `next start` sends the time of the cache entry.
+    if (isStatic && parent.kind === 'appPage' && o.pathname.endsWith('.rsc')) delete headers['cache-control'];
     // Next.js does not send it with a part of a page.
     if (o.pathname.endsWith('.segment.rsc')) delete headers['x-nextjs-stale-time'];
     result[o.pathname] = {
@@ -154,13 +157,16 @@ function write(ctx, out) {
       // route: it looks up their pattern, which is not a prerendered path.
       readOnly: parent.kind === 'pages' || (parent.kind === 'appPage' && !/\[[^/]+\]/.test(parent.pathname)),
       bypassFor: o.config.bypassFor ?? [],
-      ...(isStatic && {
+      // With a cache handler of its own the app may share its cache with others, and only the handler
+      // knows when an entry is old.
+      ...(isStatic && !config.cacheHandler && {
         page: {
           file: add(file),
           status: f.initialStatus ?? 200,
           headers,
           // Next.js sends no ETag with RSC data.
           ...(/^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: etagOf(file) }),
+          hash: etagOf(file),
           bypassToken: o.config.bypassToken,
         },
       }),

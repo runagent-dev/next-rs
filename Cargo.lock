@@ -657,7 +657,9 @@ dependencies = [
  "next-rs-analyzer",
  "next-rs-host",
  "next-rs-supervisor",
+ "rustix",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

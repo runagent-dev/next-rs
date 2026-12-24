@@ -3,8 +3,11 @@
 //! Rust answers what the build finished: static files and complete prerenders. Everything else goes
 //! to the worker, which runs the original Next.js handlers, and streams back.
 
+#![warn(clippy::print_stderr, clippy::print_stdout)]
+
 mod body;
 mod compress;
+mod etag;
 mod files;
 mod forwarded;
 mod headers;
@@ -14,4 +17,4 @@ mod server;
 mod service;
 
 pub use forwarded::{BadNetwork, Network};
-pub use server::{Options, serve};
+pub use server::{Options, Signal, serve};

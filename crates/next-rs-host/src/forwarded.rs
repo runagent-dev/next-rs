@@ -77,11 +77,16 @@ pub fn set(headers: &mut HeaderMap, peer: SocketAddr, port: u16, trusted: &[Netw
             headers.remove(name);
         }
     }
-    let chain = match headers.get(FOR).and_then(|v| v.to_str().ok()) {
-        Some(before) => format!("{before}, {ip}"),
-        None => ip.to_string(),
-    };
-    if let Ok(chain) = HeaderValue::from_str(&chain) {
+    // A proxy can add a line of its own instead of extending the one that the client sent. As bytes:
+    // a client must not be able to break the list with other characters.
+    let own = ip.to_string();
+    let mut chain: Vec<&[u8]> = headers
+        .get_all(FOR)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    chain.push(own.as_bytes());
+    if let Ok(chain) = HeaderValue::from_bytes(&chain.join(&b", "[..])) {
         headers.insert(FOR, chain);
     }
     if !headers.contains_key(HOST)
@@ -137,6 +142,21 @@ mod tests {
             assert_eq!(headers["x-forwarded-proto"], "https", "{peer}");
             let chain = headers["x-forwarded-for"].to_str().expect("text");
             assert!(chain.starts_with("1.2.3.4, "), "{chain}");
+        }
+    }
+
+    #[test]
+    fn sec_3_every_line_of_the_chain_counts() {
+        let trusted: Vec<Network> = vec!["10.0.0.0/8".parse().expect("network")];
+        for first in [&b"6.6.6.6"[..], b"\xff"] {
+            let mut headers = HeaderMap::new();
+            headers.append(FOR, HeaderValue::from_bytes(first).expect("value"));
+            headers.append(FOR, HeaderValue::from_static("1.2.3.4"));
+            let peer = "10.0.0.1:1".parse().expect("peer");
+            set(&mut headers, peer, 3000, &trusted);
+            let expected = [first, b", 1.2.3.4, 10.0.0.1"].concat();
+            assert_eq!(headers.get_all(FOR).iter().count(), 1);
+            assert_eq!(headers[FOR].as_bytes(), expected);
         }
     }
 

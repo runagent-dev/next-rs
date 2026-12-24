@@ -91,6 +91,9 @@ pub struct Prerender {
     pub status: u16,
     pub headers: BTreeMap<String, Vec<String>>,
     pub etag: Option<String>,
+    /// `generateETag` of the file as the build wrote it, when a worker can write it again.
+    #[serde(default)]
+    pub hash: Option<String>,
     /// The value of the draft mode cookie.
     pub bypass_token: Option<String>,
 }

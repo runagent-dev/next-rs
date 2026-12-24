@@ -50,7 +50,12 @@ const same = [
   ]),
   ['POST', '/api/throws'], ['GET', '/throws'], ['GET', '/boom'], ['GET', '/_next/data/BUILD/boom.json'],
   ['GET', '/api/item/7?a=b'], ['GET', '/api/echo'], ['POST', '/api/echo', { 'content-type': 'text/plain' }, 'héllo'], ['PUT', '/api/echo?q=1', {}, 'x'], ['DELETE', '/api/echo'],
+  ['GET', '/api/env'],
+  ['GET', '/api/empty'], ['GET', '/api/empty', { 'accept-encoding': 'gzip' }],
+  // Next.js keeps route parameters in the query under these names. From a client they mean nothing.
+  ...['/api/item/1', '/blog/a', '/docs/other', '/docs/a', '/r/9'].map((path) => ['GET', `${path}?nxtPid=x&nxtIid=x&nxtPslug=x&nxtIslug=x&nextInternalLocale=x&a=1`]),
   // Pages Router.
+  ['GET', '/old/4?nxtPid=x&nxtIid=x'], ['GET', '/api/hello', { 'transfer-encoding': 'chunked', 'content-type': 'text/plain' }, 'body of a GET'],
   ['GET', '/legacy?a=1'], ['GET', '/old/2'], ['GET', '/old/none'], ['GET', '/api/hello?a=1'], ['POST', '/api/hello', { 'content-type': 'application/json' }, '{"a":[1]}'],
   ['GET', '/_next/data/BUILD/legacy.json?a=1'], ['GET', '/_next/data/BUILD/old/1.json'], ['GET', '/_next/data/BUILD/old/3.json'],
   // next.config.
@@ -179,8 +184,31 @@ test('SEC-3 forwarded headers count only from a trusted proxy', { skip }, async 
   assert.equal((await echo(trusting))['x-forwarded-host'], 'evil.test');
 });
 
+test('SEC-2 the app does not see our message to the worker in any form', { skip }, async () => {
+  assert.doesNotMatch((await fetchRaw(ours, '/api/raw')).body, /x-next-rs/i);
+});
+
+test('SEC-2 SEC-3 a client cannot remove what the server adds', { skip }, async () => {
+  const headers = { connection: 'close, x-forwarded-for, x-forwarded-host, host, x-next-rs' };
+  const response = await fetchRaw(ours, '/api/echo', { headers });
+  assert.equal(response.status, 201);
+  const seen = JSON.parse(response.body).headers;
+  assert.deepEqual([seen['x-forwarded-for'], seen['x-forwarded-host'], seen.host], ['127.0.0.1', 'app.test', 'app.test']);
+});
+
+test('SEC-8 the limit for headers is that of next start, whatever we add', { skip }, async () => {
+  const cases = [['/r/9?q=', 12_000], ['/api/item/1?q=%22', 14_000], ['/?q=', 15_000], ['/?q=', 17_000], ['/r/9?q=', 17_000]];
+  const all = await Promise.all(cases.map(async ([path, size]) => {
+    const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, path + 'x'.repeat(size))));
+    return [path, size, a.status, b.status];
+  }));
+  for (const [path, size, a, b] of all) assert.equal(b, a, `${path} ${size}`);
+  const many = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`x-${i}`, '1']));
+  assert.equal((await fetchRaw(ours, '/api/item/1', { headers: many })).status, 200);
+});
+
 test('SEC-5 only this user can reach the sockets of the worker', { skip }, async () => {
   const [pid] = await workers(ours);
-  const socket = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').find((a) => /http-\d+\.sock$/.test(a));
+  const socket = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').find((a) => /http\.sock$/.test(a));
   assert.equal(statSync(join(socket, '..')).mode & 0o777, 0o700);
 });

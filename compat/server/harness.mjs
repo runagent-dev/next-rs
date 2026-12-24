@@ -63,9 +63,12 @@ export async function nextStart(dir) {
   return start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env }, port);
 }
 
-export async function nextRs(dir, { args = [], env: more = {} } = {}) {
+/** `files` is the limit of open files that the server starts with. */
+export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
   const port = await freePort();
-  return start(binary, ['start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), ...args], { cwd: root, env: { ...env, ...more } }, port);
+  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), ...args];
+  if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
+  return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, port);
 }
 
 /** One request, with the path exactly as given. Resolves with the whole response. */

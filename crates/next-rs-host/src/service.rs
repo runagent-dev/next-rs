@@ -1,23 +1,26 @@
 //! What to do with one request.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use next_rs_protocol::{Kind, Manifest, Output, Prerender};
-use next_rs_router::{Resolution, Router, Target};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use next_rs_router::{Bypass, Condition, Resolution, Router, Target};
+use next_rs_supervisor::log;
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use tokio::time::Instant;
 use url::Url;
 
-use crate::body::{self, Body, Error};
+use crate::body::{self, BadBody, Body, Error};
 use crate::forwarded::{self, Network};
-use crate::headers::{INVOKE, NO_STORE, cookie, remove_internal, text};
+use crate::headers::{INVOKE, NO_STORE, cookie, remove_hop_by_hop, remove_internal, text};
 use crate::proxy::Proxy;
-use crate::{compress, files, rsc};
+use crate::{compress, etag, files, rsc};
 
 /// `getCacheControlHeader` for a page that no timer revalidates.
 const ONE_YEAR: &str = "s-maxage=31536000";
@@ -27,6 +30,8 @@ const TAGS: &str = "x-next-cache-tags";
 const VARY_RSC: &str =
     "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch";
 const NEXT_URL: &str = "next-url";
+/// `http.maxHeaderSize` of Node, the limit of `next start`.
+const MAX_HEADER_SIZE: usize = 16 * 1024;
 
 /// The cache tags that the app revalidated since the build. Prerenders with one of them come from
 /// the worker, which knows the newer version.
@@ -39,11 +44,24 @@ pub struct Service {
     router: Router,
     proxy: Proxy,
     revalidated: Revalidated,
-    trusted: Vec<Network>,
-    /// Of `request.url`.
-    authority: String,
-    port: u16,
+    /// For each prerender, the requests that must reach its handler, by the name of the output.
+    bypass: HashMap<String, Arc<Bypass>>,
+    /// Whether a page file is still the one of the build, by path. See `is_from_build`.
+    checked: Mutex<HashMap<PathBuf, bool>>,
+    settings: Settings,
 }
+
+pub struct Settings {
+    pub trusted: Vec<Network>,
+    /// The time that a client gets to send a request.
+    pub request_timeout: Duration,
+    /// Of `request.url`.
+    pub authority: String,
+    pub port: u16,
+}
+
+/// What a header cannot hold; anything outside ASCII comes on top. Routes can have any name.
+const ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
 
 /// How the worker should answer.
 struct Invoke<'a> {
@@ -71,10 +89,25 @@ impl Service {
         router: Router,
         proxy: Proxy,
         revalidated: Revalidated,
-        trusted: Vec<Network>,
-        hostname: &str,
-        port: u16,
+        settings: Settings,
     ) -> Self {
+        // Many outputs share one list.
+        let mut lists: Vec<(&[Condition], Arc<Bypass>)> = vec![];
+        let mut bypass = HashMap::new();
+        for (name, output) in &manifest.outputs {
+            let Output::Prerender { bypass_for, .. } = output else {
+                continue;
+            };
+            let known = lists.iter().find(|(list, _)| list == bypass_for);
+            let compiled = if let Some((_, compiled)) = known {
+                Arc::clone(compiled)
+            } else {
+                let compiled = Arc::new(Bypass::new(bypass_for));
+                lists.push((bypass_for, Arc::clone(&compiled)));
+                compiled
+            };
+            bypass.insert(name.clone(), compiled);
+        }
         let error_pages = ["/_error", "/_not-found"]
             .iter()
             .flat_map(|page| [page.to_string(), format!("{page}.rsc")])
@@ -86,14 +119,9 @@ impl Service {
             router,
             proxy,
             revalidated,
-            trusted,
-            // An IPv6 address needs brackets in a URL (`formatHostname`).
-            authority: if hostname.contains(':') {
-                format!("[{hostname}]:{port}")
-            } else {
-                format!("{hostname}:{port}")
-            },
-            port,
+            bypass,
+            checked: Mutex::default(),
+            settings,
         }
     }
 
@@ -108,13 +136,16 @@ impl Service {
             }
             Ok(response) => response,
             Err(e) => {
-                let mut message = e.to_string();
-                let mut source = e.source();
-                while let Some(e) = source {
-                    message = format!("{message}: {e}");
-                    source = e.source();
+                let e: &(dyn std::error::Error + 'static) = &*e;
+                if let Some(e) = body::causes(e).find_map(|e| e.downcast_ref::<BadBody>()) {
+                    // As Node answers it: `server.requestTimeout`, or a request that it cannot read.
+                    return closing(match e {
+                        BadBody::TooSlow => StatusCode::REQUEST_TIMEOUT,
+                        BadBody::Broken(_) => StatusCode::BAD_REQUEST,
+                    });
                 }
-                eprintln!("next-rs: {path}: {message}");
+                let causes: Vec<String> = body::causes(e).map(ToString::to_string).collect();
+                log::error(format_args!("{path}: {}", causes.join(": ")));
                 let status = if e.is::<next_rs_supervisor::Unavailable>() {
                     StatusCode::SERVICE_UNAVAILABLE
                 } else {
@@ -130,6 +161,11 @@ impl Service {
         mut request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Result<Response<Body>, Error> {
+        if header_size(&request) >= MAX_HEADER_SIZE {
+            return Ok(closing(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
+        }
+        // First, so that nothing that a client says can remove what we add.
+        remove_hop_by_hop(request.headers_mut());
         remove_internal(request.headers_mut());
         let Some(url) = url_of(&request) else {
             return Ok(plain(StatusCode::BAD_REQUEST, "Bad Request"));
@@ -137,7 +173,12 @@ impl Service {
         if let Some(location) = without_repeated_slashes(&request) {
             return redirect(&location, StatusCode::PERMANENT_REDIRECT, &HeaderMap::new());
         }
-        forwarded::set(request.headers_mut(), peer, self.port, &self.trusted);
+        forwarded::set(
+            request.headers_mut(),
+            peer,
+            self.settings.port,
+            &self.settings.trusted,
+        );
 
         let resolution = self.router.resolve(&url, request.headers());
         if let Some((location, status)) = &resolution.redirect {
@@ -181,7 +222,7 @@ impl Service {
     ) -> Result<Response<Body>, Error> {
         let status = resolution.status.map(StatusCode::from_u16).transpose()?;
         let readable = matches!(*request.method(), Method::GET | Method::HEAD);
-        let (kind, run, page, bypass_for) = match output {
+        let (kind, run, page) = match output {
             Output::Static {
                 file,
                 content_type,
@@ -208,14 +249,10 @@ impl Service {
                 }
                 return Ok(response);
             }
-            Output::Function { kind, run } => (*kind, Some(run), None, &[][..]),
+            Output::Function { kind, run } => (*kind, Some(run), None),
             Output::Prerender {
-                kind,
-                run,
-                page,
-                bypass_for,
-                ..
-            } => (*kind, run.as_ref(), page.as_ref(), bypass_for.as_slice()),
+                kind, run, page, ..
+            } => (*kind, run.as_ref(), page.as_ref()),
         };
 
         let is_rsc = rsc::is_rsc(request.headers());
@@ -229,8 +266,8 @@ impl Service {
         let mut headers = resolution.headers.clone();
         self.vary(url, kind, is_rsc, &mut headers, request.headers_mut());
         let may_be_action = rsc::may_be_action(request.method(), request.headers());
-        let must_run =
-            may_be_action || next_rs_router::any_matches(bypass_for, url, request.headers());
+        let bypass = self.bypass.get(name);
+        let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
         let is_prerender = matches!(output, Output::Prerender { .. });
         let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
         if read_only && !readable && !may_be_action {
@@ -248,7 +285,10 @@ impl Service {
         // Without a function, the page of the build is the only answer.
         if let Some(page) = variant
             && (run.is_none()
-                || (readable && !must_run && self.is_current(page, request.headers())))
+                || (readable
+                    && !must_run
+                    && self.is_current(page, request.headers())
+                    && self.is_from_build(page).await))
         {
             let page = Page {
                 prerender: page,
@@ -320,6 +360,26 @@ impl Service {
                 .flatten()
                 .flat_map(|tags| tags.split(','))
                 .any(|tag| revalidated.contains(tag))
+    }
+
+    /// Whether the file is still the one that the build wrote. An earlier run of the server may have
+    /// revalidated the page: the worker then wrote the new version to the same file, and its status
+    /// and headers to another, which the worker reads. While this server runs, `is_current` says
+    /// it, so one look is enough.
+    async fn is_from_build(&self, page: &Prerender) -> bool {
+        let Some(hash) = &page.hash else {
+            return true;
+        };
+        let known = |checked: &HashMap<PathBuf, bool>| checked.get(&page.file).copied();
+        if let Some(known) = known(&self.checked.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return known;
+        }
+        let same = tokio::fs::read(&page.file)
+            .await
+            .is_ok_and(|content| etag::generate(&content) == *hash);
+        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        checked.insert(page.file.clone(), same);
+        same
     }
 
     /// Sends a prerender as `sendRenderResult` does (`server/send-payload.ts`).
@@ -467,17 +527,17 @@ impl Service {
             "status": invoke.status.map(|s| s.as_u16()),
             "headers": headers,
             "query": invoke.query,
-            "authority": self.authority,
+            "authority": self.settings.authority,
         });
-        // A header holds only ASCII, and routes can have any name.
-        let message = utf8_percent_encode(&message.to_string(), NON_ALPHANUMERIC).to_string();
+        let message = utf8_percent_encode(&message.to_string(), ESCAPE).to_string();
         request
             .headers_mut()
             .insert(INVOKE, HeaderValue::from_str(&message)?);
         // The URL as the client sent it: the handler applies the rewrites itself (`prepare` in
         // `route-module.ts`), and the page shows the address before them.
         let target = original_path(&request);
-        let mut response = self.proxy.send(request, target).await?;
+        let deadline = Instant::now() + self.settings.request_timeout;
+        let mut response = self.proxy.send(request, target, deadline).await?;
         // For us and other hosts, not for the client.
         response.headers_mut().remove(TAGS);
         Ok(response)
@@ -562,10 +622,14 @@ fn without_repeated_slashes(request: &Request<Incoming>) -> Option<String> {
 /// for the dynamic route. The handler can apply rewrites itself, but it then also reports the
 /// parameters of the rewrite's own pattern.
 fn rewritten_query(url: &Url, target: &Target) -> Option<Vec<(String, String)>> {
+    // `filterInternalQuery` (`server/server-utils.ts`), also for what a client sent: the handler takes
+    // such a parameter for that of the route, and would then answer for another path.
     let is_param = |key: &str| {
-        let matches = target.route_matches.as_ref();
-        (key.starts_with("nxtP") || key.starts_with("nxtI"))
-            && matches.is_some_and(|m| m.contains_key(key) || m.contains_key(&key[4..]))
+        key == "nextInternalLocale"
+            || ["nxtP", "nxtI"].iter().any(|prefix| {
+                key.strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
     };
     let query: Vec<_> = target
         .url
@@ -651,6 +715,22 @@ fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    response
+}
+
+/// What Node counts against its `maxHeaderSize`: the URL, the names and the values.
+fn header_size(request: &Request<Incoming>) -> usize {
+    let headers = request.headers().iter();
+    let headers = headers.map(|(name, value)| name.as_str().len() + value.len());
+    original_path(request).as_str().len() + headers.sum::<usize>()
+}
+
+/// An answer to a request that we do not read to its end, so the connection cannot serve another.
+fn closing(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(body::empty());
+    *response.status_mut() = status;
+    let close = HeaderValue::from_static("close");
+    response.headers_mut().insert(header::CONNECTION, close);
     response
 }
 

@@ -13,8 +13,22 @@ import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
 import { prepare, watchRevalidation } from './next-internals.mjs';
 
-const PROTOCOL = 1;
+const PROTOCOL = 2;
 const INVOKE_HEADER = 'x-next-rs';
+
+// The server decides when this process stops, also when a signal reaches the whole process group or
+// cgroup. First of all, because the signal can come while the app loads.
+const signals = new Set();
+for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => signals.add(name));
+
+/**
+ * The server got a signal. Runs the app's own handlers for it, as under `next start`, unless they
+ * already ran because the signal reached this process too.
+ */
+function onSignal(name) {
+  // A moment later, because the same signal may be on its way.
+  setTimeout(() => signals.has(name) || process.emit(name, name), 50);
+}
 
 const [buildDir, httpSocket, controlSocket] = process.argv.slice(2).map((p) => resolve(p));
 const manifest = JSON.parse(readFileSync(join(buildDir, 'next-rs-manifest.json'), 'utf8'));
@@ -36,6 +50,9 @@ const send = (message) => {
   control.write(Buffer.concat([head, body]));
 };
 
+/** The tags that earlier workers revalidated. */
+const revalidated = [];
+
 const handlers = new Map();
 /** The handler that a file exports, loaded on first use. */
 function load(file) {
@@ -43,7 +60,7 @@ function load(file) {
   if (!handler) {
     // A module with top-level await is a promise.
     handler = Promise.resolve(require(join(files, file))).then((m) => {
-      watchRevalidation(require, (tag) => send({ type: 'cache.revalidateTag', tag }));
+      watchRevalidation(require, revalidated, (tag, { stale, expired } = {}) => send({ type: 'cache.revalidateTag', tag, stale, expired }));
       return m.handler ?? m.default?.handler ?? m.default;
     });
     handlers.set(file, handler);
@@ -123,10 +140,20 @@ async function invoke(file, req, res, meta) {
   await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, ...metas.get(req), ...meta } });
 }
 
-const server = createServer(async (req, res) => {
+/** Takes our message out of the request, so that the app never sees it. */
+function takeMessage(req) {
+  const text = req.headers[INVOKE_HEADER];
+  delete req.headers[INVOKE_HEADER];
+  // Node makes this object from `rawHeaders` on first use, and expects the full list then.
+  delete req.headersDistinct[INVOKE_HEADER];
+  req.rawHeaders.splice(req.rawHeaders.indexOf(INVOKE_HEADER), 2);
+  return JSON.parse(decodeURIComponent(text));
+}
+
+// The server limits the headers of clients. Its own message comes on top, and has no such limit.
+const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   try {
-    const { run, authority, status, headers, query } = JSON.parse(decodeURIComponent(req.headers[INVOKE_HEADER]));
-    delete req.headers[INVOKE_HEADER];
+    const { run, authority, status, headers, query } = takeMessage(req);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
     if (status) res.statusCode = status;
     for (const [name, value] of headers) res.appendHeader(name, value);
@@ -173,6 +200,10 @@ control.on('data', (chunk) => {
     const end = 4 + buffer.readUInt32BE(0);
     const message = JSON.parse(buffer.subarray(4, end).toString());
     buffer = buffer.subarray(end);
+    if (message.type === 'tags') revalidated.push(...message.tags);
+    // The server connects many times at once when it wakes us. The system lowers the number to its own limit.
+    if (message.type === 'start') server.listen({ path: httpSocket, backlog: 4096 }, () => send({ type: 'ready' }));
+    if (message.type === 'signal') onSignal(message.signal);
     if (message.type === 'drain') drain();
   }
 });
@@ -182,7 +213,4 @@ control.on('error', (error) => {
   console.error(`next-rs worker: control socket: ${error.message}`);
   process.exit(1);
 });
-// Ctrl-C reaches the whole process group; the server decides when the worker stops.
-process.on('SIGINT', () => {});
-
-server.listen(httpSocket, () => send({ type: 'ready', protocol: PROTOCOL, pid: process.pid }));
+send({ type: 'hello', protocol: PROTOCOL, pid: process.pid });

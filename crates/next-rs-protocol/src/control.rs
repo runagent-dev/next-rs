@@ -3,25 +3,48 @@
 use serde::{Deserialize, Serialize};
 
 /// Both sides must speak the same version; the worker says it in `ready`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A longer message is a broken peer, not a message: the messages of this version are small.
 pub const MAX_MESSAGE: u32 = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum FromWorker {
-    /// The worker accepts requests.
-    #[serde(rename = "ready")]
-    Ready { protocol: u32, pid: u32 },
-    /// The app revalidated a cache tag (`revalidateTag`, `revalidatePath`).
-    #[serde(rename = "cache.revalidateTag")]
-    RevalidateTag { tag: String },
+/// A cache tag that the app revalidated, as Next.js keeps it (`TagManifestEntry` in
+/// `server/lib/incremental-cache/tags-manifest.external.ts`). The times are milliseconds since 1970.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tag {
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum FromWorker {
+    /// The worker runs and waits for `tags` and `start`.
+    #[serde(rename = "hello")]
+    Hello { protocol: u32, pid: u32 },
+    /// The worker accepts requests.
+    #[serde(rename = "ready")]
+    Ready,
+    /// The app revalidated a cache tag (`revalidateTag`, `revalidatePath`).
+    #[serde(rename = "cache.revalidateTag")]
+    RevalidateTag(Tag),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ToWorker {
+    /// What earlier workers of this server revalidated: a new one must not serve it.
+    #[serde(rename = "tags")]
+    Tags { tags: Vec<Tag> },
+    /// Accept requests.
+    #[serde(rename = "start")]
+    Start,
+    /// The server got this signal and will stop: run the app's own handlers for it.
+    #[serde(rename = "signal")]
+    Signal { signal: String },
     /// Finish the active requests and background work, then exit.
     #[serde(rename = "drain")]
     Drain,
@@ -60,14 +83,21 @@ mod tests {
     fn run_1_messages_have_a_length_prefix_and_a_type() {
         let bytes = encode(&ToWorker::Drain).expect("encodes");
         assert_eq!(bytes, b"\x00\x00\x00\x10{\"type\":\"drain\"}");
-        let ready = decode(br#"{"type":"ready","protocol":1,"pid":7}"#).expect("decodes");
+        let hello = decode(br#"{"type":"hello","protocol":2,"pid":7}"#).expect("decodes");
         assert_eq!(
-            ready,
-            FromWorker::Ready {
-                protocol: 1,
+            hello,
+            FromWorker::Hello {
+                protocol: 2,
                 pid: 7
             }
         );
+        let tag = decode(br#"{"type":"cache.revalidateTag","tag":"a","expired":1.5}"#);
+        let expected = Tag {
+            tag: "a".to_owned(),
+            stale: None,
+            expired: Some(1.5),
+        };
+        assert_eq!(tag.expect("decodes"), FromWorker::RevalidateTag(expected));
         assert!(decode(br#"{"type":"unknown"}"#).is_err());
     }
 }

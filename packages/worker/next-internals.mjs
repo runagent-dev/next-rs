@@ -16,8 +16,11 @@ export function prepare(require) {
 
 let watched = false;
 
-/** Calls `onTag` for each revalidated tag. Does nothing until an app loads the module. */
-export function watchRevalidation(require, onTag) {
+/**
+ * Adds the tags that earlier workers revalidated, then calls `onTag` for each new one. Does nothing
+ * until an app loads the module.
+ */
+export function watchRevalidation(require, earlier, onTag) {
   if (watched) return;
   let manifest;
   try {
@@ -26,9 +29,10 @@ export function watchRevalidation(require, onTag) {
     return; // No output of this app uses it.
   }
   watched = true;
+  for (const { tag, ...entry } of earlier) manifest.set(tag, entry);
   const set = manifest.set;
   manifest.set = function (tag, entry) {
-    onTag(tag);
+    onTag(tag, entry);
     return set.call(this, tag, entry);
   };
 }

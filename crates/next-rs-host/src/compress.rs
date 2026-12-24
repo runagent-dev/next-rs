@@ -74,10 +74,12 @@ pub fn apply(method: &Method, accepts: bool, mut response: Response<Body>) -> Re
         .is_some_and(|length| length < THRESHOLD);
     let encoded = headers.contains_key(header::CONTENT_ENCODING);
     let partial = headers.contains_key(header::CONTENT_RANGE);
+    let empty =
+        response.status() == http::StatusCode::NO_CONTENT || response.body().is_end_stream();
     // Also when we do not compress: a cache must know that the header matters.
     let headers = response.headers_mut();
     headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    if !accepts || small || encoded || partial || method == Method::HEAD {
+    if !accepts || empty || small || encoded || partial || method == Method::HEAD {
         return response;
     }
     headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));

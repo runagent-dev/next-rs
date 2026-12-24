@@ -20,9 +20,13 @@ pub struct Compiled {
 
 impl Compiled {
     pub fn new(condition: Condition) -> Self {
+        Self::with_flags(condition, "")
+    }
+
+    pub fn with_flags(condition: Condition, flags: &str) -> Self {
         let regexes = condition.value.as_ref().and_then(|value| {
-            let exact = Regex::new(&format!("^(?:{value})$")).ok()?;
-            Some((exact, Regex::new(value).ok()?))
+            let compile = |pattern: &str| Regex::with_flags(pattern, flags).ok();
+            Some((compile(&format!("^(?:{value})$"))?, compile(value)?))
         });
         Self { condition, regexes }
     }

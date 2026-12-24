@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use next_rs_host::{Network, Options, serve};
-use next_rs_supervisor::{Config, Heap};
+use next_rs_host::{Network, Options, Signal, serve};
+use next_rs_supervisor::{Config, Heap, log};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use crate::build::worker_script;
 
@@ -24,6 +25,9 @@ files and prerendered pages need no JavaScript; the first other request starts t
                            performance: the runtime's own limits (default)
   --max-heap <MiB>         the most JavaScript heap that a worker can grow to with the profiles
                            compact and balanced (default: 2048)
+  --request-timeout <s>    the time that a client gets to send a request (default: 300)
+  --drain-timeout <s>      the time that open requests get after SIGTERM or SIGINT (default: 30).
+                           Keep it below the time after which your process manager kills
   --trusted-proxy <range>  believe the x-forwarded-* headers of this address or range, for example
                            10.0.0.0/8. Repeat it for more. Default: believe nobody";
 
@@ -34,6 +38,8 @@ struct Args {
     runtime: PathBuf,
     profile: Profile,
     max_heap: u32,
+    request_timeout: Duration,
+    drain_timeout: Duration,
     trusted_proxies: Vec<Network>,
 }
 
@@ -74,6 +80,10 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
         text.parse::<u16>()
             .map_err(|_| format!("{text} is not a port"))
     };
+    let seconds = |text: &str| {
+        let seconds = text.parse().map(Duration::from_secs);
+        seconds.map_err(|_| format!("{text} is not a number of seconds"))
+    };
     let mut out = Args {
         build: PathBuf::from(".next-rs"),
         port: port.map_or(Ok(3000), number)?,
@@ -81,6 +91,8 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
         runtime: PathBuf::from("node"),
         profile: Profile::Performance,
         max_heap: 2048,
+        request_timeout: Duration::from_mins(5),
+        drain_timeout: Duration::from_secs(30),
         trusted_proxies: vec![],
     };
     let mut build = None;
@@ -107,6 +119,8 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| format!("{text} is not a number of MiB"))?;
             }
+            "--request-timeout" => out.request_timeout = seconds(value()?)?,
+            "--drain-timeout" => out.drain_timeout = seconds(value()?)?,
             "--trusted-proxy" => {
                 let network = value()?.parse().map_err(|e| format!("{name}: {e}"))?;
                 out.trusted_proxies.push(network);
@@ -127,20 +141,36 @@ pub fn run(args: &[&str]) -> ExitCode {
     let args = match parse(args, port.as_deref()) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("next-rs: {e}\n\n{USAGE}");
+            log::error(format_args!("{e}\n\n{USAGE}"));
             return ExitCode::from(2);
         }
     };
     match start(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(signal) => ExitCode::from(signal.exit_code()),
         Err(e) => {
-            eprintln!("next-rs: {e}");
+            log::error(format_args!("{e}"));
             ExitCode::FAILURE
         }
     }
 }
 
-fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+/// Raises the limit of open files to the most that the system allows, as Node does. Each request
+/// for the worker needs two. An error leaves the limit as it is.
+fn raise_file_limit() {
+    let limit = getrlimit(Resource::Nofile);
+    // macOS says "no limit" and then refuses it.
+    let most = limit.maximum.unwrap_or(1 << 20);
+    if limit.current.is_some_and(|now| now < most) {
+        let raised = Rlimit {
+            current: Some(most),
+            maximum: limit.maximum,
+        };
+        let _ = setrlimit(Resource::Nofile, raised);
+    }
+}
+
+fn start(args: Args) -> Result<Signal, Box<dyn std::error::Error>> {
+    raise_file_limit();
     let build = args
         .build
         .canonicalize()
@@ -149,7 +179,8 @@ fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         address: resolve(args.hostname.as_deref().unwrap_or("0.0.0.0"), args.port)?,
         hostname: args.hostname.unwrap_or_else(|| "localhost".to_owned()),
         trusted_proxies: args.trusted_proxies,
-        drain_timeout: Duration::from_secs(30),
+        request_timeout: args.request_timeout,
+        drain_timeout: args.drain_timeout,
         worker: worker(&build, args.runtime, args.profile, args.max_heap),
     };
     tokio::runtime::Builder::new_multi_thread()
@@ -177,7 +208,6 @@ fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Co
             .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
             .collect(),
         start_timeout: Duration::from_secs(30),
-        drain_timeout: Duration::from_secs(30),
     }
 }
 
@@ -216,6 +246,7 @@ mod tests {
             &["a", "b"],
             &["--trusted-proxy", "x"],
             &["--memory-profile", "tiny"],
+            &["--drain-timeout", "soon"],
         ] {
             assert!(parse(bad, None).is_err(), "{bad:?}");
         }

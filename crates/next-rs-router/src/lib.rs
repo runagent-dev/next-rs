@@ -134,13 +134,30 @@ pub struct Resolution {
     pub headers: HeaderMap,
 }
 
-/// Whether the request meets at least one condition.
-#[must_use]
-pub fn any_matches(list: &[Condition], url: &Url, headers: &HeaderMap) -> bool {
-    list.iter().any(|condition| {
-        let compiled = [conditions::Compiled::new(condition.clone())];
-        conditions::check_has(&compiled, url, headers).is_some()
-    })
+/// The requests that must reach the handler of a prerendered page (`bypassFor` of the build).
+pub struct Bypass(Vec<conditions::Compiled>);
+
+impl Bypass {
+    #[must_use]
+    pub fn new(list: &[Condition]) -> Self {
+        let compile = |condition: &Condition| {
+            // Names of crawlers, in any case (`shouldServeStreamingMetadata` in
+            // `server/lib/streaming-metadata.ts`).
+            let is_agent = condition.key.as_deref() == Some("user-agent");
+            let flags = if is_agent { "i" } else { "" };
+            conditions::Compiled::with_flags(condition.clone(), flags)
+        };
+        Self(list.iter().map(compile).collect())
+    }
+
+    /// Whether the request meets at least one condition.
+    #[must_use]
+    pub fn matches(&self, url: &Url, headers: &HeaderMap) -> bool {
+        let one = |c: &conditions::Compiled| {
+            conditions::check_has(std::slice::from_ref(c), url, headers).is_some()
+        };
+        self.0.iter().any(one)
+    }
 }
 
 /// A route with its pattern compiled.

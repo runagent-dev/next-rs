@@ -4,19 +4,22 @@
 //! However many requests wait, one worker starts. After a crash the next request starts it again,
 //! with a growing delay when crashes repeat.
 
+#![warn(clippy::print_stderr, clippy::print_stdout)]
+
+pub mod log;
+mod sockets;
+
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::Permissions;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use next_rs_protocol::control::{self, FromWorker, MAX_MESSAGE, PROTOCOL_VERSION, ToWorker};
-use tempfile::TempDir;
+use next_rs_protocol::control::{self, FromWorker, MAX_MESSAGE, PROTOCOL_VERSION, Tag, ToWorker};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -26,10 +29,15 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::sockets::Sockets;
+
 const FIRST_DELAY: Duration = Duration::from_millis(100);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 /// A worker that ran this long was healthy: its crash starts a new series.
 const HEALTHY: Duration = Duration::from_secs(10);
+
+/// How many tags go into one message, far below [`MAX_MESSAGE`].
+const TAGS_PER_MESSAGE: usize = 500;
 
 /// What V8 prints before it aborts on a full heap.
 const HEAP_FULL: &str = "JavaScript heap out of memory";
@@ -55,7 +63,6 @@ pub struct Config {
     /// The whole environment of the worker. Nothing else of ours reaches it (SEC-1).
     pub env: Vec<(OsString, OsString)>,
     pub start_timeout: Duration,
-    pub drain_timeout: Duration,
 }
 
 /// A worker that accepts requests.
@@ -94,14 +101,20 @@ struct Status {
     failures: (u64, String),
 }
 
-type OnTag = Box<dyn Fn(String) + Send + Sync>;
+type OnTag = Box<dyn Fn(&str) + Send + Sync>;
 
 struct Shared {
     config: Config,
     on_tag: OnTag,
-    /// Holds the sockets. Only this user can enter it (SEC-5).
-    dir: TempDir,
+    /// What the workers revalidated, for the next one.
+    tags: std::sync::Mutex<BTreeMap<String, Tag>>,
     demand: Notify,
+    /// The generation of a worker that lost its socket.
+    lost: watch::Sender<u64>,
+    /// The signal that asks the server to stop.
+    signal: watch::Sender<Option<&'static str>>,
+    /// When a worker that drains is killed.
+    deadline: watch::Sender<Option<Instant>>,
     status: watch::Sender<Status>,
 }
 
@@ -117,15 +130,14 @@ impl Supervisor {
     ///
     /// # Errors
     ///
-    /// Returns an error when the folder for the sockets cannot be made.
-    pub fn new(
-        config: Config,
-        on_tag: impl Fn(String) + Send + Sync + 'static,
-    ) -> io::Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("next-rs-")
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir()?;
+    /// Returns an error when the folder for the sockets of a worker cannot be made.
+    pub fn new(config: Config, on_tag: impl Fn(&str) + Send + Sync + 'static) -> io::Result<Self> {
+        let parents = sockets::parents();
+        // Now, not on the first request that needs a worker.
+        drop(Sockets::new(&parents)?);
+        for parent in &parents {
+            sockets::remove_abandoned(parent);
+        }
         let (status, _) = watch::channel(Status {
             state: State::Down,
             failures: (0, String::new()),
@@ -133,8 +145,11 @@ impl Supervisor {
         let shared = Arc::new(Shared {
             config,
             on_tag: Box::new(on_tag),
-            dir,
+            tags: std::sync::Mutex::default(),
             demand: Notify::new(),
+            lost: watch::channel(0).0,
+            signal: watch::channel(None).0,
+            deadline: watch::channel(None).0,
             status,
         });
         let stop = CancellationToken::new();
@@ -181,8 +196,21 @@ impl Supervisor {
         }
     }
 
-    /// Lets the worker finish its requests, then stops it. Kills it after the drain timeout.
-    pub async fn stop(&self) {
+    /// Replaces a worker whose socket is gone: something emptied the folder for temporary files.
+    pub fn lost(&self, generation: u64) {
+        self.shared.lost.send_replace(generation);
+    }
+
+    /// Tells the worker that the server got a signal and will stop, so that the app can react at
+    /// once, as it does under `next start`.
+    pub fn signal(&self, name: &'static str) {
+        self.shared.signal.send_replace(Some(name));
+    }
+
+    /// Lets the worker finish its requests and background work, then stops it. Kills it at
+    /// `deadline`.
+    pub async fn stop(&self, deadline: Instant) {
+        self.shared.deadline.send_replace(Some(deadline));
         self.stop.cancel();
         if let Some(task) = self.task.lock().await.take() {
             // An error is a panic in the task, which has printed itself.
@@ -194,6 +222,7 @@ impl Supervisor {
 /// A started worker process.
 struct Running {
     worker: Arc<Worker>,
+    _sockets: Sockets,
     child: Child,
     control: OwnedWriteHalf,
     messages: JoinHandle<()>,
@@ -207,7 +236,47 @@ struct Failure {
     heap_full: bool,
 }
 
+/// Says that there will be no worker any more, also when the task panics: requests must not wait.
+struct Closed(Arc<Shared>);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        set(&self.0, State::Closed);
+    }
+}
+
+/// How the time of a ready worker ends.
+enum End {
+    Exit(io::Result<ExitStatus>),
+    /// Its socket is gone.
+    Lost,
+    Stop,
+}
+
+async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationToken) -> End {
+    let mut signal = shared.signal.subscribe();
+    let mut lost = shared.lost.subscribe();
+    let generation = running.worker.generation;
+    loop {
+        let name = *signal.borrow_and_update();
+        if let Some(name) = name {
+            let message = ToWorker::Signal {
+                signal: name.to_owned(),
+            };
+            // An error means that the worker is gone; its exit comes next.
+            let _ = send(&mut running.control, &message).await;
+        }
+        tokio::select! {
+            exit = running.child.wait() => return End::Exit(exit),
+            () = stop.cancelled() => return End::Stop,
+            Ok(_) = lost.wait_for(|lost| *lost == generation) => return End::Lost,
+            Ok(()) = signal.changed() => {}
+        }
+    }
+}
+
 async fn run(shared: Arc<Shared>, stop: CancellationToken) {
+    let _closed = Closed(Arc::clone(&shared));
     let mut heap = shared.config.heap;
     let mut delay = Duration::ZERO;
     let mut not_before = Instant::now();
@@ -224,11 +293,26 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         let heap_full = match started {
             Ok(mut running) => {
                 set(&shared, State::Ready(Arc::clone(&running.worker)));
-                let exit = tokio::select! {
-                    exit = running.child.wait() => exit,
-                    () = stop.cancelled() => {
+                // Several requests may have asked for this one worker. What is left of that must
+                // not start another one after a crash.
+                tokio::select! {
+                    biased;
+                    () = shared.demand.notified() => {}
+                    () = std::future::ready(()) => {}
+                }
+                let exit = match watch_over(&mut running, &shared, &stop).await {
+                    End::Exit(exit) => exit,
+                    End::Lost => {
+                        log::error(format_args!("the worker lost its socket; starting another"));
+                        set(&shared, State::Down);
+                        // It finishes the requests that it has.
+                        let shared = Arc::clone(&shared);
+                        tokio::spawn(async move { drain(running, &shared).await });
+                        continue;
+                    }
+                    End::Stop => {
                         set(&shared, State::Closed);
-                        drain(running, shared.config.drain_timeout).await;
+                        drain(running, &shared).await;
                         break;
                     }
                 };
@@ -239,11 +323,11 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     // Bounded, because a child of the worker may keep the pipe open.
                     let _ = timeout(Duration::from_secs(1), stderr).await;
                 }
-                eprintln!("next-rs: the worker stopped: {}", describe(exit));
+                log::error(format_args!("the worker stopped: {}", describe(exit)));
                 running.heap_full.load(Ordering::Relaxed)
             }
             Err(failure) => {
-                eprintln!("next-rs: {}", failure.message);
+                log::error(format_args!("{}", failure.message));
                 shared.status.send_modify(|status| {
                     status.failures = (status.failures.0 + 1, failure.message);
                 });
@@ -260,7 +344,6 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
             grow(heap);
         }
     }
-    set(&shared, State::Closed);
 }
 
 fn set(shared: &Shared, state: State) {
@@ -270,14 +353,14 @@ fn set(shared: &Shared, state: State) {
 fn grow(heap: &mut Heap) {
     let next = heap.start.saturating_mul(2).min(heap.cap);
     if next == heap.start {
-        eprintln!(
-            "next-rs: the app needs more than its largest heap of {next} MiB. Raise it with --max-heap"
-        );
+        log::error(format_args!(
+            "the app needs more than its largest heap of {next} MiB. Raise it with --max-heap"
+        ));
     } else {
-        eprintln!(
-            "next-rs: the app ran out of heap at {} MiB; the next worker gets {next} MiB",
+        log::error(format_args!(
+            "the app ran out of heap at {} MiB; the next worker gets {next} MiB",
             heap.start
-        );
+        ));
     }
     heap.start = next;
 }
@@ -303,8 +386,10 @@ async fn start(
         message,
         heap_full: false,
     };
-    let socket = |name: &str| shared.dir.path().join(format!("{name}-{generation}.sock"));
-    let (http, control) = (socket("http"), socket("control"));
+    // A new folder each time: whoever removed the old one could have made another in its place.
+    let sockets = Sockets::new(&sockets::parents())
+        .map_err(|e| plain(format!("cannot make a folder for the sockets: {e}")))?;
+    let (http, control) = (sockets.http(), sockets.control());
     let listener = UnixListener::bind(&control)
         .map_err(|e| plain(format!("cannot make the socket {}: {e}", control.display())))?;
 
@@ -337,14 +422,27 @@ async fn start(
 
     let handshake = async {
         let (stream, _) = listener.accept().await?;
-        let (mut reader, writer) = stream.into_split();
-        match receive(&mut reader).await? {
-            Some(FromWorker::Ready { protocol, pid }) if protocol == PROTOCOL_VERSION => {
-                Ok((reader, writer, pid))
+        let (mut reader, mut writer) = stream.into_split();
+        let pid = match receive(&mut reader).await? {
+            Some(FromWorker::Hello { protocol, pid }) if protocol == PROTOCOL_VERSION => pid,
+            other => {
+                return Err(io::Error::other(format!(
+                    "expected `hello` with protocol {PROTOCOL_VERSION}, got {other:?}"
+                )));
             }
-            other => Err(io::Error::other(format!(
-                "expected `ready` with protocol {PROTOCOL_VERSION}, got {other:?}"
-            ))),
+        };
+        let tags: Vec<Tag> = {
+            let tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
+            tags.values().cloned().collect()
+        };
+        for tags in tags.chunks(TAGS_PER_MESSAGE) {
+            let tags = tags.to_vec();
+            send(&mut writer, &ToWorker::Tags { tags }).await?;
+        }
+        send(&mut writer, &ToWorker::Start).await?;
+        match receive(&mut reader).await? {
+            Some(FromWorker::Ready) => Ok((reader, writer, pid)),
+            other => Err(io::Error::other(format!("expected `ready`, got {other:?}"))),
         }
     };
     let result = tokio::select! {
@@ -362,6 +460,7 @@ async fn start(
                 pid,
                 socket: http,
             }),
+            _sockets: sockets,
             child,
             control,
             messages: listen(shared, reader),
@@ -401,10 +500,16 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match receive(&mut reader).await {
-                Ok(Some(FromWorker::RevalidateTag { tag })) => (shared.on_tag)(tag),
-                Ok(Some(FromWorker::Ready { .. })) => {}
+                Ok(Some(FromWorker::RevalidateTag(tag))) => {
+                    (shared.on_tag)(&tag.tag);
+                    let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
+                    tags.insert(tag.tag.clone(), tag);
+                }
+                Ok(Some(FromWorker::Hello { .. } | FromWorker::Ready)) => {}
                 Ok(None) => return,
-                Err(e) => return eprintln!("next-rs: the worker's control socket: {e}"),
+                Err(e) => {
+                    return log::error(format_args!("the worker's control socket: {e}"));
+                }
             }
         }
     })
@@ -426,14 +531,27 @@ async fn receive(reader: &mut OwnedReadHalf) -> io::Result<Option<FromWorker>> {
     Ok(Some(control::decode(&body)?))
 }
 
-async fn drain(mut running: Running, limit: Duration) {
-    if let Ok(message) = control::encode(&ToWorker::Drain) {
-        // An error means that the worker is gone already.
-        let _ = running.control.write_all(&message).await;
-    }
-    if timeout(limit, running.child.wait()).await.is_err() {
-        eprintln!("next-rs: the worker did not finish within {limit:?}; stopping it now");
-        let _ = running.child.kill().await;
+async fn send(writer: &mut OwnedWriteHalf, message: &ToWorker) -> io::Result<()> {
+    writer.write_all(&control::encode(message)?).await
+}
+
+async fn drain(mut running: Running, shared: &Shared) {
+    // An error means that the worker is gone already.
+    let _ = send(&mut running.control, &ToWorker::Drain).await;
+    let mut deadline = shared.deadline.subscribe();
+    let late = async {
+        let at = deadline.wait_for(Option::is_some).await.map(|at| *at);
+        // An error: the supervisor is gone, and nobody waits for the worker any more.
+        if let Ok(Some(at)) = at {
+            sleep_until(at).await;
+        }
+    };
+    tokio::select! {
+        _ = running.child.wait() => {}
+        () = late => {
+            log::error(format_args!("the worker did not finish in time; stopping it now"));
+            let _ = running.child.kill().await;
+        }
     }
 }
 

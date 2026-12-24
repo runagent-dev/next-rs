@@ -37,7 +37,8 @@ pub fn remove_internal(headers: &mut HeaderMap) {
     });
 }
 
-/// RFC 9110, 7.6.1: headers about one connection, including those that `Connection` names.
+/// RFC 9110, 7.6.1: headers about one connection, including those that `Connection` names. A client
+/// cannot name those that say who it is and what it wants: a proxy or we set them.
 pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
     let named: Vec<String> = headers
         .get_all(header::CONNECTION)
@@ -56,7 +57,9 @@ pub fn remove_hop_by_hop(headers: &mut HeaderMap) {
                 | "trailer"
                 | "transfer-encoding"
                 | "upgrade"
-        ) || named.iter().any(|n| n == name)
+        ) || (named.iter().any(|n| n == name)
+            && !matches!(name, "host" | "forwarded")
+            && !name.starts_with("x-forwarded-"))
     });
 }
 
@@ -121,6 +124,14 @@ mod tests {
         let mut headers = map(&[("connection", "close, X-Hop"), ("x-hop", "1"), ("a", "b")]);
         remove_hop_by_hop(&mut headers);
         assert_eq!(headers, map(&[("a", "b")]));
+        let identity = [("x-forwarded-for", "1.2.3.4"), ("host", "a")];
+        let mut headers = map(&identity);
+        headers.insert(
+            "connection",
+            HeaderValue::from_static("x-forwarded-for, Host"),
+        );
+        remove_hop_by_hop(&mut headers);
+        assert_eq!(headers, map(&identity));
     }
 
     #[test]

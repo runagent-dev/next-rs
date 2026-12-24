@@ -1,0 +1,10 @@
+# Every skipped upstream test, with its reason (docs/prd.md "Compatibility and testing" rules).
+# A skip needs human approval. Never add one to turn a build green.
+#
+# [[skip]]
+# id = "SKIP-1"
+# test = "test/e2e/app-dir/some-test/some-test.test.ts > name of the case"
+# runtime = "node"            # node, bun or both
+# reason = "What fails and why it cannot pass yet"
+# owner = "github-login"
+# issue = "https://github.com/<org>/next-rs/issues/<n>"

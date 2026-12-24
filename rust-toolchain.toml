@@ -1,0 +1,5 @@
+# One pinned toolchain for local work, hooks and CI, so fmt and clippy agree everywhere.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

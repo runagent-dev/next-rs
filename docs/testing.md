@@ -108,3 +108,13 @@ passes never make up for lost ones.
   entry. Removing one, for example after an upstream rename at a pin bump, is a hand edit with the
   reason in the commit, and it gets reviewed.
 - Every skip goes in `compat/skips.toml` with an ID, a reason, an owner and an issue (PRD "Rules").
+
+### In CI
+
+`.github/workflows/suite.yml` builds the pinned Next.js once (cached by commit) and runs the suite
+in 18 shards at the same time, then merges the results and checks the protected set.
+
+- **Whole suite:** nightly, by hand, or `git push origin HEAD:suite/<name>` for any commit.
+- **Pull requests** that touch the suite's own files run `compat/subset.txt`.
+- The merged run is the `merged` artifact. To protect its passes:
+  `gh run download <id> -n merged -D <dir>`, then `node scripts/protected.mjs accept next-start <dir>`.

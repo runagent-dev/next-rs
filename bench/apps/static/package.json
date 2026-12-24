@@ -1,0 +1,1 @@
+{ "name": "bench-static", "private": true, "scripts": { "build": "next build" } }

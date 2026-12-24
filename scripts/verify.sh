@@ -35,7 +35,7 @@ start() {
   "${@:2}" > "$logs/$1" 2>&1 &
   pids+=($!)
 }
-start script-tests node --test 'scripts/**/*.test.mjs' 'compat/targets/*.test.mjs' 'packages/**/*.test.mjs' 'compat/server/*.test.mjs'
+start script-tests node --test 'scripts/**/*.test.mjs' 'compat/targets/*.test.mjs' 'packages/**/*.test.mjs' 'compat/server/*.test.mjs' 'bench/**/*.test.mjs'
 start reqs node scripts/reqs.mjs check
 if [[ -d compat/oracle/node_modules/next ]]; then
   start oracle scripts/oracle.sh check

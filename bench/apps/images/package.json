@@ -1,0 +1,1 @@
+{ "name": "bench-images", "private": true, "scripts": { "build": "next build" } }

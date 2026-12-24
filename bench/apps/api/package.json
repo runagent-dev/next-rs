@@ -1,0 +1,1 @@
+{ "name": "bench-api", "private": true, "scripts": { "build": "next build" } }

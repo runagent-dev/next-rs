@@ -1,0 +1,1 @@
+{ "mix": ["/", "/post/1", "/post/42", "/post/77", "/search?q=3"], "dynamic": "/search?q=3" }

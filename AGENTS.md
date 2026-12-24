@@ -43,6 +43,7 @@ Every tool lives in `scripts/` and prints its usage with `help`.
 | `node scripts/reqs.mjs coverage` | Which PRD requirements have tests |
 | `npm test` | The tests of the scripts themselves |
 | `scripts/suite.sh setup` / `run <target> [suites]` | The official Next.js suite (docs/testing.md) |
+| `node bench/run.mjs run` | Benchmarks against `next start`, with memory and latency |
 | `node scripts/protected.mjs check` / `accept` | The protected set: passing tests stay passing |
 
 ## Rules

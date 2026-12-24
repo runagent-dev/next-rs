@@ -12,7 +12,7 @@ The PRD's five layers ("Compatibility and testing"), and where each one stands:
 | --- | --- | --- | --- |
 | 1. Unit and golden tests | Rust `cargo test`, script `node --test`, goldens from the oracle | `verify.sh`, every push | **Running** |
 | 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Running**: targets `next-start` (the baseline) and `next-rs` |
-| 3. Comparison tests | `compat/server`: the same requests to `next start` and next-rs on one build; compare status, headers and body. Each allowed difference is listed in `responses.test.mjs` with its reason | `verify.sh`, every push | **Running** |
+| 3. Comparison tests | `compat/server`: the same requests to `next start` and next-rs on one build; compare status, headers and body. Each allowed difference is listed in `compare.mjs` with its reason | `verify.sh`, every push | **Running** |
 | 4. Browser tests | Playwright: navigation, hydration, prefetch, Server Actions | Nightly | Phase 1 |
 | 5. Real apps | 20 open-source apps plus library fixtures | Nightly | Phase 0 (analyzer scan), Phase 4 |
 
@@ -95,6 +95,19 @@ Chromium needs system libraries. With sudo, run `sudo pnpm playwright install-de
 checkout. Without it, `setup` extracts the missing libraries from Ubuntu `.deb` files into
 `~/.cache/next-rs/syslibs`. That copy has no system fonts, so screenshot tests can differ;
 `meta.txt` records it.
+
+## Benchmarks
+
+`bench/run.mjs` compares `next start` with next-rs under each memory profile (RUN-3), as the PRD's
+"Benchmark method" says: `node bench/run.mjs run`, about 50 minutes for all apps and five runs, or
+`--apps dashboard --runs 1` for a first look. `bench/apps` holds the five apps, and `bench.json` in
+each names the paths that get the load. The raw results and the report of the runs that count are in
+`bench/results`.
+
+- The servers get two cores, and the load comes from the other cores of the same machine. The PRD
+  wants two machines, so compare the systems with each other and do not quote absolute numbers.
+- Run it on a machine that does nothing else. The report shows the load average.
+- Publish the cases where next-rs loses.
 
 ## Regressions: passing tests stay passing
 

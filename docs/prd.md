@@ -13,7 +13,6 @@ next-rs runs existing Next.js apps with far less server memory and CPU. It start
 1. **Host:** Rust handles routing, files, caching and images.
 2. **Sleep:** idle apps stop their JavaScript process.
 3. **Compile:** React components become direct HTML-writing code.
-4. **Native:** eligible routes run without a JavaScript engine.
 
 **Promise to developers.** Existing projects and libraries keep working. Anything next-rs cannot speed up safely runs on the original React and Next.js code.
 
@@ -24,7 +23,6 @@ next-rs runs existing Next.js apps with far less server memory and CPU. It start
 | 1.0 | 20 apps, 2 active, use at most half the memory of 20 `next start` processes |
 | 1.0 | Every non-skipped Next.js 16.5.3 deployment test passes on Node, and all skips are published |
 | 1.x | Render-heavy pages use at most half the CPU per request |
-| 2.0 | Eligible routes run with no Node or Bun process |
 
 ### First measurements
 
@@ -99,16 +97,15 @@ Workers send cache updates through the host, never directly to the store.
 
 ### Execution tiers
 
-The build assigns each route the highest tier it qualifies for. Tiers 2 and 3 arrive in later phases.
+The build assigns each route the highest tier it qualifies for. Tier 2 arrives in a later phase. Tier 3, native code without a JavaScript engine, was removed after the Phase 0 scan ([0002](decisions/0002-drop-native-routes.md)).
 
 | Tier | How the route runs | Arrives | JavaScript engine |
 | --- | --- | --- | --- |
 | 0 | Rust serves a static file or cached page | Phase 1 | None |
 | 1 | Original Next.js and React in a worker | Phase 1 | Node or Bun |
 | 2 | Compiled renderer in a worker | Phase 6 | Node or Bun |
-| 3 | Native code in a separate process | Phase 7 | None |
 
-An app saves CPU route by route. It saves the engine’s memory only while none of its active routes need tier 1 or 2.
+An app saves CPU route by route. It saves the engine’s memory while it is asleep.
 
 ### Components
 
@@ -117,8 +114,8 @@ An app saves CPU route by route. It saves the engine’s memory only while none 
 3. **Supervisor** (Rust module): starts, scales, monitors, limits and stops worker processes.
 4. **Worker** (small JavaScript program for Node and Bun): loads the built handlers and calls Next.js’s documented `handler(req, res, ctx)` interface.
 5. **Cache store**: content-addressed bodies on disk, SQLite metadata and a size-limited memory cache.
-6. **Analyzer** (Rust, using Oxc): decides which routes qualify for tiers 2 and 3, and explains why others do not.
-7. **Compiler and renderer**: turn eligible components into tier 2 or tier 3 code.
+6. **Analyzer** (Rust, using Oxc): decides which routes qualify for tier 2, and explains why others do not.
+7. **Compiler and renderer**: turn eligible components into tier 2 code.
 8. **CLI**: builds, checks, runs and inspects apps.
 
 ### Request flow
@@ -164,13 +161,9 @@ Server rendering needs only part of React: effects do not run, and there are no 
 
 **Version rule.** The RSC payload and Next.js runtime are internal and can change. Keep all code that depends on them in one package, tested separately for each supported Next.js version.
 
-### Native routes
-
-A native route has no JavaScript engine, so every line it imports must compile. Begin with simple route handlers, then server components that only format data. Compare three ways to build them before choosing: our own Rust output, Vercel’s scriptc and Static Hermes. Run native routes in a process separate from the host, so a crash affects only that app.
-
 ## Functional requirements
 
-P0 is needed by the end of Phase 2, P1 by 1.0, and P2 comes later. R marks research requirements for Phases 6 and 7.
+P0 is needed by the end of Phase 2, P1 by 1.0, and P2 comes later. R marks research requirements for Phase 6.
 
 ### Build and adapter
 
@@ -251,16 +244,6 @@ P0 is needed by the end of Phase 2, P1 by 1.0, and P2 comes later. R marks resea
 | CMP-5 | R | Support streaming, Suspense and errors | Output order and error boundaries match React |
 | CMP-6 | R | Never run user code twice after a failed check | A test page with a counter records one run |
 | CMP-7 | R | Allow the compiler to be disabled per app or route | One setting returns the route to tier 1 |
-
-### Native routes
-
-| ID | Priority | Requirement | Accepted when |
-| --- | --- | --- | --- |
-| NAT-1 | R | Compile eligible route handlers | They run with no Node, Bun or JavaScript engine process |
-| NAT-2 | R | Match JavaScript behavior for numbers, strings, dates and errors | Comparison and fuzz tests against Node pass |
-| NAT-3 | R | Isolate native code from the host | A forced crash leaves the host and other apps running |
-| NAT-4 | R | Compile eligible server components | HTML and RSC output match tier 1 |
-| NAT-5 | R | Fall back at build time | Adding an unsupported import moves the route to a lower tier with a clear message |
 
 ### Diagnostics
 
@@ -349,8 +332,6 @@ These targets are hypotheses, not measured results. The baseline is the same app
 | PERF-10 | Dynamic throughput on 4 cores, compared with one worker | ≥ 3× | ≥ 3.6× |
 | PERF-11 | Throughput for one shared public page at 200 users, with short caching | ≥ 10× baseline | ≥ 20× baseline |
 | PERF-12 | Compiled renderer: CPU per full request, render-heavy pages | ≤ 50% of baseline | ≤ 25% of baseline |
-| PERF-13 | Native routes: CPU per full request, render-heavy pages | ≤ 20% of baseline | ≤ 10% of baseline |
-| PERF-14 | Memory of an app using only tiers 0 and 3 | ≤ 20% of baseline | ≤ 10% of baseline |
 
 PERF-3, PERF-5 and PERF-6 use the `performance` profile, because smaller heaps cost CPU. Test busy apps at 20, 100 and 200 simultaneous users. Do not claim that every app handles 10× more users, because slow databases and private pages set their own limits.
 
@@ -405,7 +386,7 @@ Version 1.0 protects one team’s apps from each other’s failures. It is not a
 
 ## Phases
 
-Work in order. A phase starts only after a human approves the previous gate. Phase 0 includes a small compiler study, so we learn early whether Phases 6 and 7 are worthwhile.
+Work in order. A phase starts only after a human approves the previous gate. Phase 0 includes a small compiler study, so we learn early whether compiling is worthwhile.
 
 | Phase | What users get | Release | Size | Risk |
 | --- | --- | --- | --- | --- |
@@ -416,7 +397,6 @@ Work in order. A phase starts only after a human approves the previous gate. Pha
 | 4. Compatibility | Full Next.js 16.5 feature support | 0.9 | Large | High |
 | 5. Production | Safe deploys, limits, metrics and docs | 1.0 | Medium | Medium |
 | 6. Compiled renderer | Much less CPU on render-heavy pages | 1.x | Very large | High |
-| 7. Native routes | Some routes need no JavaScript engine | 2.0 | Very large | Very high |
 
 Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 
@@ -430,6 +410,8 @@ Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 - [ ] One command repeats the benchmark on a clean machine.
 
 **Decision:** if fewer than 30% of dynamic routes could compile, remove Phase 7 from the plan. If fewer than 30% could use the mixed renderer, remove Phase 6 too.
+
+**Decided on 2026-12-24:** Phase 7 is removed. The scan of 24 real apps found 1.4% ([report](results/phase0-real-app-scan.md), [decision](decisions/0002-drop-native-routes.md)). Phase 6 stays.
 
 ### Phase 1: Drop-in server
 
@@ -492,21 +474,6 @@ This phase replaces React’s server renderer where it is safe, while workers st
 
 **Stop rule:** stop after 6B if RSC output cannot match, or if full requests use more than 50% of baseline CPU. Keep the 1.0 server and publish the findings.
 
-### Phase 7: Native routes
-
-This phase removes the JavaScript engine from routes that can work without it.
-
-1. **7A, compare:** build the same five route handlers with our own Rust output, scriptc and Static Hermes. Choose one approach.
-2. **7B, handlers:** support simple API routes that use `fetch`, JSON and cached data.
-3. **7C, components:** support server components, reusing Phase 6’s output tests.
-4. **7D, engine-free apps:** let an app stay entirely on tiers 0 and 3 when all its routes qualify.
-
-- [ ] NAT-1 to NAT-5 pass.
-- [ ] PERF-13 and PERF-14 meet their required values on real apps.
-- [ ] An outside security review covers native code and process isolation.
-
-**Stop rule:** stop after 7A if no approach is correct and at least twice as fast as tier 2.
-
 ### Ongoing work
 
 - Test each new Next.js minor release before supporting it.
@@ -529,7 +496,6 @@ next-rs/
     next-rs-protocol/     manifest and control messages
     next-rs-analyzer/     route checks (prototype in Phase 0)
     next-rs-compiler/     Phase 6 and later
-    next-rs-native/       Phase 7 and later
   packages/
     adapter/              Next.js build adapter
     worker/               Node and Bun worker, cache interfaces
@@ -563,15 +529,15 @@ next-rs/
 | Bun behaves differently from Node | 1–5 | Keep Node as default and test each app before switching |
 | Apps rely on timers or memory between requests | 2–3 | Detect common cases; recommend `always_on` and one worker |
 | Cache mistakes expose private data | 3 | Treat CAC-5 and BSY-3 as release blockers and test with two users |
-| React or Next.js internals change | 6–7 | Isolate internal code, pin versions and fall back to tier 1 |
-| The compiler produces subtly wrong pages | 6–7 | Compare output with React on every test page and allow instant opt-out |
-| Few real routes qualify for compilation | 0, 6–7 | Use the Phase 0 scan to cut the work early |
+| React or Next.js internals change | 6 | Isolate internal code, pin versions and fall back to tier 1 |
+| The compiler produces subtly wrong pages | 6 | Compare output with React on every test page and allow instant opt-out |
+| Few real routes qualify for compilation | 0, 6 | Use the Phase 0 scan to cut the work early |
 | Next.js or Bun improves enough by itself | All | Repeat benchmarks and review the product case at every gate |
 
 ### Decisions needed from the owner
 
 - [ ] Crate name (next-rs is already taken on crates.io, but free on npm) and a trademark check on using “Next”
-- [ ] Open-source licence
+- [x] Open-source licence: Apache-2.0 (2026-12-24)
 - [ ] Who approves phase gates
 - [ ] Which real apps join the benchmark set
 - [ ] Whether 1.0 needs built-in TLS for users without a reverse proxy

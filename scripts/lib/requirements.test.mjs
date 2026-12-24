@@ -30,9 +30,11 @@ test('reads requirement rows with and without a priority', () => {
 test('reads the real PRD', () => {
   const prd = readFileSync(new URL('../../docs/prd.md', import.meta.url), 'utf8');
   const reqs = parseRequirements(prd);
-  for (const id of ['BLD-1', 'RTE-9', 'CAC-7', 'APP-8', 'RUN-5', 'CMP-7', 'NAT-5', 'OBS-5', 'SEC-10', 'PERF-14']) {
+  for (const id of ['BLD-1', 'RTE-9', 'CAC-7', 'APP-8', 'RUN-5', 'CMP-7', 'OBS-5', 'SEC-10', 'PERF-12']) {
     assert.ok(reqs.has(id), id);
   }
+  // Removed with Phase 7 (docs/decisions/0002-drop-native-routes.md).
+  for (const id of ['NAT-1', 'PERF-13']) assert.ok(!reqs.has(id), id);
 });
 
 test('finds IDs in Rust and JS test names, without prefix collisions', () => {

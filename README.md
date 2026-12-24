@@ -14,3 +14,7 @@ scripts/verify.sh    # the gate: fmt, clippy, tests, requirement IDs, oracle gol
 
 Read [AGENTS.md](AGENTS.md) for the test-first loop and [docs/testing.md](docs/testing.md) for how
 the Next.js oracle produces expected values.
+
+## Licence
+
+[Apache-2.0](LICENSE)

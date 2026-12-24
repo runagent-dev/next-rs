@@ -17,7 +17,7 @@ than 30% could use the mixed renderer.
   qualifies, because one component that compiles is enough. The share of components that compile
   (about two thirds) says more. It does not say how much CPU they use; PERF-12 needs a measurement.
 
-The decision is the owner's.
+Decided on 2026-12-24: Phase 7 is removed ([0002](../decisions/0002-drop-native-routes.md)), Phase 6 stays.
 
 ## Results
 

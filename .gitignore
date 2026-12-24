@@ -3,3 +3,4 @@ node_modules/
 .next/
 *.tsbuildinfo
 .claude/settings.local.json
+/compat/oracle/.work-*/

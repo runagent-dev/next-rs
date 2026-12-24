@@ -5,8 +5,17 @@
 //! (`compat/oracle/discover-routes.mjs`); its output is the golden file of each fixture in
 //! `fixtures/routes/`. Each rule below names the Next.js 16.5.3 function it follows.
 //!
+//! The second slice ([`analyze`]) follows each route's imports and says which execution tier it
+//! can use, with a reason for every rejection.
+//!
 //! Not covered yet: metadata files (`icon.png`, `sitemap.ts`, ...), custom `pageExtensions`,
 //! and `route.go` (out of scope for next-rs, BLD-3).
+
+mod analyze;
+mod graph;
+mod module;
+
+pub use analyze::{Components, Reason, Rendering, Report, RouteReport, Tier, analyze};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,7 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The default of `next.config.js` `pageExtensions`.
-const PAGE_EXTENSIONS: [&str; 4] = ["tsx", "ts", "jsx", "js"];
+pub(crate) const PAGE_EXTENSIONS: [&str; 4] = ["tsx", "ts", "jsx", "js"];
 
 /// What kind of output a route file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

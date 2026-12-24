@@ -1,0 +1,10 @@
+{
+  "about": "The upstream versions that next-rs follows. Oracles, fixtures and the official suite use these pins. Change them only in a commit of their own, with the goldens regenerated (scripts/oracle.sh regen).",
+  "next": {
+    "repo": "vercel/next.js",
+    "tag": "v16.5.3",
+    "commit": "975316f40fa35190800c810527eeeeba42f09310",
+    "npm": "16.5.3"
+  },
+  "react": { "npm": "19.3.1" }
+}

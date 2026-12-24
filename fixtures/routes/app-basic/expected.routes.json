@@ -1,0 +1,36 @@
+{
+  "oracle": "next@16.5.3 build/route-discovery discoverRoutes",
+  "app": [
+    {
+      "route": "/",
+      "kind": "page",
+      "file": "app/page.tsx"
+    },
+    {
+      "route": "/about",
+      "kind": "page",
+      "file": "app/about/page.tsx"
+    },
+    {
+      "route": "/api/hello",
+      "kind": "route",
+      "file": "app/api/hello/route.ts"
+    },
+    {
+      "route": "/blog/[slug]",
+      "kind": "page",
+      "file": "app/blog/[slug]/page.tsx"
+    },
+    {
+      "route": "/docs/[...path]",
+      "kind": "page",
+      "file": "app/docs/[...path]/page.tsx"
+    },
+    {
+      "route": "/shop/[[...rest]]",
+      "kind": "page",
+      "file": "app/shop/[[...rest]]/page.tsx"
+    }
+  ],
+  "pages": []
+}

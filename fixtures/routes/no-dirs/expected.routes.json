@@ -1,0 +1,4 @@
+{
+  "oracle": "next@16.5.3 build/route-discovery discoverRoutes",
+  "error": "Couldn't find any `pages` or `app` directory. Please create one under the project root"
+}

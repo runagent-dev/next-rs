@@ -1,0 +1,11 @@
+{
+  "name": "@next-rs/oracle",
+  "private": true,
+  "description": "Pinned Next.js used as the reference implementation (the oracle) for golden files. Versions must equal compat/upstream.json.",
+  "type": "module",
+  "dependencies": {
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

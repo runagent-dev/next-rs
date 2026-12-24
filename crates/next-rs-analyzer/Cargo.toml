@@ -1,0 +1,16 @@
+[package]
+name = "next-rs-analyzer"
+description = "Route checks for next-rs: finds the routes of a Next.js project and, later, the tier each can use (prototype in Phase 0)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -36,6 +36,8 @@ Every tool lives in `scripts/` and prints its usage with `help`.
 | `scripts/verify.sh` | The one gate: fmt, clippy, cargo test, script tests, requirement IDs, goldens. CI and pre-push run exactly this. Ends with `verify: DONE` or `verify: FAIL <step>` |
 | `cargo test -p <crate> <filter>` | The inner loop |
 | `scripts/oracle.sh regen` / `check` | Write or check goldens against the pinned Next.js |
+| `cargo run -p next-rs-cli -- analyze <dir>` | The tier each route of an app can use, with reasons |
+| `node scripts/scan.mjs run` | The same for the real apps in `compat/real-apps.json` |
 | `node scripts/reqs.mjs coverage` | Which PRD requirements have tests |
 | `npm test` | The tests of the scripts themselves |
 | `scripts/suite.sh setup` / `run <target> [suites]` | The official Next.js suite (docs/testing.md) |

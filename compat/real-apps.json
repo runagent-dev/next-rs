@@ -1,0 +1,134 @@
+{
+  "about": "The real Next.js apps that scripts/scan.mjs analyzes for the Phase 0 decision (CMP-1), pinned by commit. Proposed on 2026-12-24; which apps count is an owner decision (docs/prd.md).",
+  "repos": {
+    "boxyhq/saas-starter-kit": {
+      "commit": "abc9b686823cbfb4973c79bc36fea37a3244be6c",
+      "apps": [
+        "."
+      ]
+    },
+    "calcom/cal.com": {
+      "commit": "ae027bb70e694e2d2c44569f398d6cbcee0389b1",
+      "apps": [
+        "apps/web"
+      ]
+    },
+    "civitai/civitai": {
+      "commit": "34e5842ae738993114316196129605bd7720ecc9",
+      "apps": [
+        "."
+      ]
+    },
+    "documenso/documenso": {
+      "commit": "1af80278910157ec04783552cfeafd2ce017fbad",
+      "apps": [
+        "apps/openpage-api"
+      ]
+    },
+    "dubinc/dub": {
+      "commit": "d491d094ff6d0285916338ce9df27a21690df4e8",
+      "apps": [
+        "apps/web"
+      ]
+    },
+    "elie222/inbox-zero": {
+      "commit": "bc784ce9bf2e63485ff5b02a055b2735f2fc1dd2",
+      "apps": [
+        "apps/web"
+      ]
+    },
+    "formbricks/formbricks": {
+      "commit": "e92872ebb847c593989710a51a38a2c4230981a3",
+      "apps": [
+        "apps/web"
+      ]
+    },
+    "ixartz/Next-js-Boilerplate": {
+      "commit": "bdb82ed7a8527830f67c11cd9964d57386f30d97",
+      "apps": [
+        "."
+      ]
+    },
+    "langfuse/langfuse": {
+      "commit": "55f7e1053b71db24a712d01f58a1ace1cd9585d0",
+      "apps": [
+        "web"
+      ]
+    },
+    "lukevella/rallly": {
+      "commit": "969fc6ecdbf21f27697ca29260a8a8f0ebbfd07f",
+      "apps": [
+        "apps/web"
+      ]
+    },
+    "mickasmt/next-saas-stripe-starter": {
+      "commit": "c6df229ae73c207e87356d5e592779c511a9b56d",
+      "apps": [
+        "."
+      ]
+    },
+    "midday-ai/midday": {
+      "commit": "51587319f26a0ffaa9dfccab1920373cb65689b7",
+      "apps": [
+        "apps/dashboard",
+        "apps/website"
+      ]
+    },
+    "nextjs/saas-starter": {
+      "commit": "6e33e58b1e553a41fe22e6b941a7229a002de361",
+      "apps": [
+        "."
+      ]
+    },
+    "openstatusHQ/openstatus": {
+      "commit": "705729fb6278f25c3e3d457abef384975a259e70",
+      "apps": [
+        "apps/dashboard",
+        "apps/web"
+      ]
+    },
+    "papermark/papermark": {
+      "commit": "ed19717ec02a1ac79aecf5569159aa9d2d869312",
+      "apps": [
+        "."
+      ]
+    },
+    "payloadcms/website": {
+      "commit": "b84732fc8bc1904ff67dd0b8eae839852029270c",
+      "apps": [
+        "."
+      ]
+    },
+    "shadcn-ui/taxonomy": {
+      "commit": "298a8857c7128a0d121e7f699dfd729f23b3966d",
+      "apps": [
+        "."
+      ]
+    },
+    "supabase/supabase": {
+      "commit": "b904e1ac8160403bb4b184ef1a6a12a15c75c79a",
+      "apps": [
+        "apps/docs",
+        "apps/www"
+      ]
+    },
+    "umami-software/umami": {
+      "commit": "71b7be542490e6b7b342e4cf6873af592fbc1833",
+      "apps": [
+        "."
+      ]
+    },
+    "vercel/chatbot": {
+      "commit": "a8989b522fa3672a2ae52f053105e40993b36ca1",
+      "apps": [
+        "."
+      ]
+    },
+    "vercel/commerce": {
+      "commit": "f7521d57d29f0eb3d23c1399cf9bb299d61fcd21",
+      "apps": [
+        "."
+      ]
+    }
+  }
+}

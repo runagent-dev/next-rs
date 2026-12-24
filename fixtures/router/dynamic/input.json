@@ -1,0 +1,195 @@
+{
+  "basePath": "",
+  "buildId": "BUILD",
+  "pathnames": [
+    "/",
+    "/about",
+    "/about.rsc",
+    "/index.rsc",
+    "/blog/first",
+    "/blog/[slug]",
+    "/blog/[slug].rsc",
+    "/blog/[slug]/[id]",
+    "/docs/[...path]",
+    "/docs/[...path].rsc",
+    "/shop/[[...rest]]",
+    "/shop/[[...rest]].rsc",
+    "/_next/static/chunks/a.js",
+    "/caf\u00e9"
+  ],
+  "routes": {
+    "beforeMiddleware": [
+      {
+        "source": "/:path+/",
+        "sourceRegex": "^(?:\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*))\\/$",
+        "headers": {
+          "Location": "/$1"
+        },
+        "status": 308,
+        "priority": true
+      }
+    ],
+    "middlewareMatchers": [],
+    "beforeFiles": [],
+    "afterFiles": [],
+    "dynamicRoutes": [
+      {
+        "source": "/blog/[slug]",
+        "sourceRegex": "^[/]?/blog/(?<nxtPslug>[^/]+?)(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+        "destination": "/blog/[slug]$2?nxtPslug=$nxtPslug"
+      },
+      {
+        "source": "/blog/[slug]/[id]",
+        "sourceRegex": "^[/]?/blog/(?<nxtPslug>[^/]+?)/(?<nxtPid>[^/]+?)(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+        "destination": "/blog/[slug]/[id]$3?nxtPslug=$nxtPslug&nxtPid=$nxtPid"
+      },
+      {
+        "source": "/docs/[...path]",
+        "sourceRegex": "^[/]?/docs/(?<nxtPpath>.+?)(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+        "destination": "/docs/[...path]$2?nxtPpath=$nxtPpath"
+      },
+      {
+        "source": "/shop/[[...rest]]",
+        "sourceRegex": "^[/]?/shop(?:/(?<nxtPrest>.+?))?(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+        "destination": "/shop/[[...rest]]$2?nxtPrest=$nxtPrest"
+      }
+    ],
+    "onMatch": [
+      {
+        "sourceRegex": "/_next/static/(?:chunks|css|media|BUILD)/.+",
+        "headers": {
+          "cache-control": "public,max-age=31536000,immutable"
+        }
+      }
+    ],
+    "fallback": []
+  },
+  "requests": [
+    {
+      "url": "/"
+    },
+    {
+      "url": "/about"
+    },
+    {
+      "url": "/ABOUT"
+    },
+    {
+      "url": "/about/"
+    },
+    {
+      "url": "/about/?a=1"
+    },
+    {
+      "url": "/about?x=1&x=2&y="
+    },
+    {
+      "url": "/index"
+    },
+    {
+      "url": "/index.rsc"
+    },
+    {
+      "url": "/nope"
+    },
+    {
+      "url": "/nope/"
+    },
+    {
+      "url": "/blog"
+    },
+    {
+      "url": "/blog/first"
+    },
+    {
+      "url": "/blog/second"
+    },
+    {
+      "url": "/blog/second?slug=evil&nxtPslug=evil"
+    },
+    {
+      "url": "/blog/a%2Fb"
+    },
+    {
+      "url": "/blog/caf%C3%A9"
+    },
+    {
+      "url": "/blog/caf\u00e9"
+    },
+    {
+      "url": "/blog/a b"
+    },
+    {
+      "url": "/blog/$1"
+    },
+    {
+      "url": "/blog/$nxtPslug"
+    },
+    {
+      "url": "/blog/second.rsc?_rsc=abc"
+    },
+    {
+      "url": "/blog/[slug]"
+    },
+    {
+      "url": "/blog/a/b"
+    },
+    {
+      "url": "/blog/a/b/c"
+    },
+    {
+      "url": "/BLOG/Mixed"
+    },
+    {
+      "url": "/docs"
+    },
+    {
+      "url": "/docs/a"
+    },
+    {
+      "url": "/docs/a/b/c.html"
+    },
+    {
+      "url": "/docs/a/b.rsc"
+    },
+    {
+      "url": "/shop"
+    },
+    {
+      "url": "/shop/"
+    },
+    {
+      "url": "/shop/a/b"
+    },
+    {
+      "url": "/shop.rsc"
+    },
+    {
+      "url": "//about"
+    },
+    {
+      "url": "/a//b"
+    },
+    {
+      "url": "/about/../blog/x"
+    },
+    {
+      "url": "/_next/static/chunks/a.js"
+    },
+    {
+      "url": "/_next/static/chunks/gone.js"
+    },
+    {
+      "url": "/caf%C3%A9"
+    },
+    {
+      "url": "/%"
+    },
+    {
+      "url": "/blog/%zz"
+    },
+    {
+      "url": "/about#frag"
+    }
+  ]
+}

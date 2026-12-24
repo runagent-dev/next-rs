@@ -1,0 +1,232 @@
+{
+  "basePath": "",
+  "buildId": "BUILD",
+  "pathnames": [
+    "/about",
+    "/member",
+    "/login",
+    "/blog/[slug]",
+    "/blog/[slug].rsc",
+    "/legacy/known"
+  ],
+  "routes": {
+    "beforeMiddleware": [
+      {
+        "sourceRegex": "^/docs/base$",
+        "basePath": false,
+        "headers": {
+          "Location": "/x"
+        },
+        "status": 307
+      },
+      {
+        "sourceRegex": "^/old/([^/]+?)$",
+        "headers": {
+          "Location": "/blog/$1"
+        },
+        "status": 308
+      },
+      {
+        "sourceRegex": "^/keep$",
+        "headers": {
+          "Location": "/about?z=1"
+        },
+        "status": 307
+      },
+      {
+        "sourceRegex": "^/away$",
+        "headers": {
+          "Location": "https://example.com/in"
+        },
+        "status": 307
+      },
+      {
+        "sourceRegex": "^/(.*)$",
+        "headers": {
+          "x-all": "$1"
+        }
+      },
+      {
+        "sourceRegex": "^/member$",
+        "has": [
+          {
+            "type": "cookie",
+            "key": "session",
+            "value": "(?<sid>[a-z]+)"
+          }
+        ],
+        "headers": {
+          "x-session": "$sid"
+        }
+      },
+      {
+        "sourceRegex": "^/member$",
+        "missing": [
+          {
+            "type": "cookie",
+            "key": "session"
+          }
+        ],
+        "headers": {
+          "Location": "/login"
+        },
+        "status": 307
+      }
+    ],
+    "middlewareMatchers": [],
+    "beforeFiles": [
+      {
+        "sourceRegex": "^/about$",
+        "has": [
+          {
+            "type": "query",
+            "key": "as",
+            "value": "^blog$"
+          }
+        ],
+        "destination": "/blog/rewritten?from=about"
+      },
+      {
+        "sourceRegex": "^/hosted$",
+        "has": [
+          {
+            "type": "host",
+            "value": "app\\.test"
+          }
+        ],
+        "destination": "/about"
+      },
+      {
+        "sourceRegex": "^/h$",
+        "has": [
+          {
+            "type": "header",
+            "key": "x-pick"
+          }
+        ],
+        "destination": "/blog/$xpick"
+      }
+    ],
+    "afterFiles": [
+      {
+        "sourceRegex": "^/about$",
+        "destination": "/blog/never"
+      },
+      {
+        "sourceRegex": "^/re/(?<name>[^/]+?)$",
+        "destination": "/blog/$name?r=$name"
+      },
+      {
+        "sourceRegex": "^/ext/(.*)$",
+        "destination": "https://example.com/$1?q=1"
+      },
+      {
+        "sourceRegex": "^/chain$",
+        "destination": "/chain2"
+      },
+      {
+        "sourceRegex": "^/chain2$",
+        "destination": "/about"
+      }
+    ],
+    "dynamicRoutes": [
+      {
+        "source": "/blog/[slug]",
+        "sourceRegex": "^[/]?/blog/(?<nxtPslug>[^/]+?)(\\.rsc|)(?:/)?$",
+        "destination": "/blog/[slug]$2?nxtPslug=$nxtPslug"
+      }
+    ],
+    "onMatch": [
+      {
+        "sourceRegex": "^/blog/.+$",
+        "headers": {
+          "x-blog": "1"
+        }
+      }
+    ],
+    "fallback": [
+      {
+        "sourceRegex": "^/(.*)$",
+        "destination": "/legacy/$1"
+      },
+      {
+        "sourceRegex": "^/legacy/gone$",
+        "destination": "/about"
+      }
+    ]
+  },
+  "requests": [
+    {
+      "url": "/old/a"
+    },
+    {
+      "url": "/old/a?b=1"
+    },
+    {
+      "url": "/keep?b=1"
+    },
+    {
+      "url": "/away?b=1"
+    },
+    {
+      "url": "/about"
+    },
+    {
+      "url": "/about?as=blog"
+    },
+    {
+      "url": "/about?as=blogs"
+    },
+    {
+      "url": "/about?as=x&as=blog"
+    },
+    {
+      "url": "/hosted"
+    },
+    {
+      "url": "/h",
+      "headers": {
+        "x-pick": "tea"
+      }
+    },
+    {
+      "url": "/h"
+    },
+    {
+      "url": "/member",
+      "headers": {
+        "cookie": "a=1; session=abc"
+      }
+    },
+    {
+      "url": "/member",
+      "headers": {
+        "cookie": "a=1; session=123"
+      }
+    },
+    {
+      "url": "/member"
+    },
+    {
+      "url": "/re/x?r=0&k=v"
+    },
+    {
+      "url": "/ext/a/b?q=0"
+    },
+    {
+      "url": "/chain"
+    },
+    {
+      "url": "/known"
+    },
+    {
+      "url": "/gone"
+    },
+    {
+      "url": "/nothing"
+    },
+    {
+      "url": "/RE/Up"
+    }
+  ]
+}

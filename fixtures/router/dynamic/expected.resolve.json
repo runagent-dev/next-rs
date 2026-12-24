@@ -1,0 +1,544 @@
+{
+  "oracle": "@next/routing@16.5.3 resolveRoutes",
+  "results": [
+    {
+      "request": {
+        "url": "/",
+        "headers": {}
+      },
+      "resolvedPathname": "/",
+      "invocationPathname": "/",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/about",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/ABOUT",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/about/",
+        "headers": {}
+      },
+      "status": 308,
+      "headers": {
+        "location": "/about"
+      }
+    },
+    {
+      "request": {
+        "url": "/about/?a=1",
+        "headers": {}
+      },
+      "status": 308,
+      "headers": {
+        "location": "/about?a=1"
+      }
+    },
+    {
+      "request": {
+        "url": "/about?x=1&x=2&y=",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {
+        "x": [
+          "1",
+          "2"
+        ],
+        "y": ""
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/index",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/index.rsc",
+        "headers": {}
+      },
+      "resolvedPathname": "/index.rsc",
+      "invocationPathname": "/index.rsc",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/nope",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/nope/",
+        "headers": {}
+      },
+      "status": 308,
+      "headers": {
+        "location": "/nope"
+      }
+    },
+    {
+      "request": {
+        "url": "/blog",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/first",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/first",
+      "invocationPathname": "/blog/first",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/second",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/second",
+      "query": {
+        "nxtPslug": "second"
+      },
+      "routeMatches": {
+        "1": "second",
+        "2": "",
+        "nxtPslug": "second"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/second?slug=evil&nxtPslug=evil",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/second",
+      "query": {
+        "slug": "evil",
+        "nxtPslug": "second"
+      },
+      "routeMatches": {
+        "1": "second",
+        "2": "",
+        "nxtPslug": "second"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/a%2Fb",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/a%2Fb",
+      "query": {
+        "nxtPslug": "a/b"
+      },
+      "routeMatches": {
+        "1": "a%2Fb",
+        "2": "",
+        "nxtPslug": "a%2Fb"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/caf%C3%A9",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/caf%C3%A9",
+      "query": {
+        "nxtPslug": "café"
+      },
+      "routeMatches": {
+        "1": "caf%C3%A9",
+        "2": "",
+        "nxtPslug": "caf%C3%A9"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/café",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/caf%C3%A9",
+      "query": {
+        "nxtPslug": "café"
+      },
+      "routeMatches": {
+        "1": "caf%C3%A9",
+        "2": "",
+        "nxtPslug": "caf%C3%A9"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/a b",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/a%20b",
+      "query": {
+        "nxtPslug": "a b"
+      },
+      "routeMatches": {
+        "1": "a%20b",
+        "2": "",
+        "nxtPslug": "a%20b"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/$1",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/$1",
+      "query": {
+        "nxtPslug": "$1"
+      },
+      "routeMatches": {
+        "1": "$1",
+        "2": "",
+        "nxtPslug": "$1"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/$nxtPslug",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/$nxtPslug",
+      "query": {
+        "nxtPslug": "$nxtPslug"
+      },
+      "routeMatches": {
+        "1": "$nxtPslug",
+        "2": "",
+        "nxtPslug": "$nxtPslug"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/second.rsc?_rsc=abc",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug].rsc",
+      "invocationPathname": "/blog/second.rsc",
+      "query": {
+        "_rsc": "abc",
+        "nxtPslug": "second"
+      },
+      "routeMatches": {
+        "1": "second",
+        "2": ".rsc",
+        "nxtPslug": "second"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/[slug]",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/[slug]",
+      "query": {
+        "nxtPslug": "[slug]"
+      },
+      "routeMatches": {
+        "1": "[slug]",
+        "2": "",
+        "nxtPslug": "[slug]"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/a/b",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]/[id]",
+      "invocationPathname": "/blog/a/b",
+      "query": {
+        "nxtPslug": "a",
+        "nxtPid": "b"
+      },
+      "routeMatches": {
+        "1": "a",
+        "2": "b",
+        "3": "",
+        "nxtPslug": "a",
+        "nxtPid": "b"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/a/b/c",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/BLOG/Mixed",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/BLOG/Mixed",
+      "query": {
+        "nxtPslug": "Mixed"
+      },
+      "routeMatches": {
+        "1": "Mixed",
+        "2": "",
+        "nxtPslug": "Mixed"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/docs",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/docs/a",
+        "headers": {}
+      },
+      "resolvedPathname": "/docs/[...path]",
+      "invocationPathname": "/docs/a",
+      "query": {
+        "nxtPpath": "a"
+      },
+      "routeMatches": {
+        "1": "a",
+        "2": "",
+        "nxtPpath": "a"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/docs/a/b/c.html",
+        "headers": {}
+      },
+      "resolvedPathname": "/docs/[...path]",
+      "invocationPathname": "/docs/a/b/c.html",
+      "query": {
+        "nxtPpath": "a/b/c.html"
+      },
+      "routeMatches": {
+        "1": "a/b/c.html",
+        "2": "",
+        "nxtPpath": "a/b/c.html"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/docs/a/b.rsc",
+        "headers": {}
+      },
+      "resolvedPathname": "/docs/[...path].rsc",
+      "invocationPathname": "/docs/a/b.rsc",
+      "query": {
+        "nxtPpath": "a/b"
+      },
+      "routeMatches": {
+        "1": "a/b",
+        "2": ".rsc",
+        "nxtPpath": "a/b"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/shop",
+        "headers": {}
+      },
+      "resolvedPathname": "/shop/[[...rest]]",
+      "invocationPathname": "/shop",
+      "query": {
+        "nxtPrest": ""
+      },
+      "routeMatches": {
+        "2": ""
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/shop/",
+        "headers": {}
+      },
+      "status": 308,
+      "headers": {
+        "location": "/shop"
+      }
+    },
+    {
+      "request": {
+        "url": "/shop/a/b",
+        "headers": {}
+      },
+      "resolvedPathname": "/shop/[[...rest]]",
+      "invocationPathname": "/shop/a/b",
+      "query": {
+        "nxtPrest": "a/b"
+      },
+      "routeMatches": {
+        "1": "a/b",
+        "2": "",
+        "nxtPrest": "a/b"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/shop.rsc",
+        "headers": {}
+      },
+      "resolvedPathname": "/shop/[[...rest]].rsc",
+      "invocationPathname": "/shop.rsc",
+      "query": {
+        "nxtPrest": ""
+      },
+      "routeMatches": {
+        "2": ".rsc"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "//about",
+        "headers": {}
+      },
+      "resolvedPathname": "/",
+      "invocationPathname": "/",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/a//b",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/about/../blog/x",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/x",
+      "query": {
+        "nxtPslug": "x"
+      },
+      "routeMatches": {
+        "1": "x",
+        "2": "",
+        "nxtPslug": "x"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/_next/static/chunks/a.js",
+        "headers": {}
+      },
+      "resolvedPathname": "/_next/static/chunks/a.js",
+      "invocationPathname": "/_next/static/chunks/a.js",
+      "query": {},
+      "headers": {
+        "cache-control": "public,max-age=31536000,immutable"
+      }
+    },
+    {
+      "request": {
+        "url": "/_next/static/chunks/gone.js",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/caf%C3%A9",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/%",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/blog/%zz",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/%zz",
+      "query": {
+        "nxtPslug": "%zz"
+      },
+      "routeMatches": {
+        "1": "%zz",
+        "2": "",
+        "nxtPslug": "%zz"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/about#frag",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {},
+      "headers": {}
+    }
+  ]
+}

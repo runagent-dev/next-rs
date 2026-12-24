@@ -1,0 +1,201 @@
+//! Route matching: a port of `@next/routing` 16.5.3 (`packages/next-routing/src`), the router that
+//! Next.js publishes for adapters. Each function names the one it follows. The tests compare every
+//! result with the original (`fixtures/router`).
+//!
+//! Not supported yet, and refused by [`Router::new`]: middleware and i18n (RTE-6, Phase 4).
+
+mod conditions;
+mod destination;
+mod next_data;
+mod resolve;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use http::HeaderMap;
+use regress::Regex;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// `RouteHas`: a condition on the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Condition {
+    #[serde(rename = "type")]
+    pub kind: ConditionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConditionKind {
+    Header,
+    Cookie,
+    Query,
+    Host,
+}
+
+/// `Route`: one rule of a routing phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Route {
+    /// A JavaScript regular expression.
+    pub source_regex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub has: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
+/// The `routing` object of `onBuildComplete`, in the order Next.js applies it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Routing {
+    pub case_sensitive: bool,
+    pub should_normalize_next_data: bool,
+    pub before_middleware: Vec<Route>,
+    pub middleware_matchers: Vec<Route>,
+    pub before_files: Vec<Route>,
+    pub after_files: Vec<Route>,
+    pub dynamic_routes: Vec<Route>,
+    pub on_match: Vec<Route>,
+    pub fallback: Vec<Route>,
+}
+
+/// What a [`Router`] needs to know about one build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterConfig {
+    pub build_id: String,
+    pub base_path: String,
+    /// The pathname of every output of the build.
+    pub pathnames: BTreeSet<String>,
+    pub routes: Routing,
+}
+
+/// Why a build's routing cannot be used.
+#[derive(Debug)]
+pub enum RouterError {
+    Middleware,
+    BadRegex { source: String, error: String },
+}
+
+impl fmt::Display for RouterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Middleware => f.write_str("middleware and proxy.ts are not supported yet"),
+            Self::BadRegex { source, error } => {
+                write!(f, "cannot compile the route pattern {source}: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RouterError {}
+
+/// The output that a request resolves to.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// `resolvedPathname`: the pathname of the output, for example `/blog/[slug]`.
+    pub pathname: String,
+    /// `invocationTarget.pathname`: the concrete pathname after rewrites, for example `/blog/a`.
+    pub url_pathname: String,
+    /// The URL after rewrites. Its query is `resolvedQuery`; it includes the `nxtP` parameters.
+    pub url: Url,
+    /// `routeMatches`: the groups of the dynamic route, by number and by name.
+    pub route_matches: Option<BTreeMap<String, String>>,
+}
+
+/// `ResolveRoutesResult`. With no target, redirect, rewrite or status, nothing matched (404).
+#[derive(Debug, Clone, Default)]
+pub struct Resolution {
+    pub external_rewrite: Option<Url>,
+    pub redirect: Option<(Url, u16)>,
+    pub target: Option<Target>,
+    /// Set by a rule. With a `location` header and no target, it is a redirect to send as it is.
+    pub status: Option<u16>,
+    /// To add to the response.
+    pub headers: HeaderMap,
+}
+
+/// A route with its pattern compiled.
+struct Compiled {
+    route: Route,
+    regex: Regex,
+    has: Vec<conditions::Compiled>,
+    missing: Vec<conditions::Compiled>,
+}
+
+/// Resolves requests against the routes of one build.
+pub struct Router {
+    build_id: String,
+    base_path: String,
+    pathnames: BTreeSet<String>,
+    normalize_next_data: bool,
+    before_middleware: Vec<Compiled>,
+    before_files: Vec<Compiled>,
+    after_files: Vec<Compiled>,
+    dynamic_routes: Vec<Compiled>,
+    on_match: Vec<Compiled>,
+    fallback: Vec<Compiled>,
+}
+
+impl Router {
+    /// Compiles the routes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the build uses routing that is not supported, or when a pattern does
+    /// not compile. A route is never dropped in silence.
+    pub fn new(config: RouterConfig) -> Result<Self, RouterError> {
+        let routes = config.routes;
+        if !routes.middleware_matchers.is_empty() {
+            return Err(RouterError::Middleware);
+        }
+        let flags = if routes.case_sensitive { "" } else { "i" };
+        let compile = |list: Vec<Route>| -> Result<Vec<Compiled>, RouterError> {
+            list.into_iter()
+                .map(|route| {
+                    let regex = Regex::with_flags(&route.source_regex, flags).map_err(|e| {
+                        RouterError::BadRegex {
+                            source: route.source_regex.clone(),
+                            error: e.to_string(),
+                        }
+                    })?;
+                    let compiled = |list: &[Condition]| {
+                        list.iter()
+                            .cloned()
+                            .map(conditions::Compiled::new)
+                            .collect()
+                    };
+                    Ok(Compiled {
+                        has: compiled(&route.has),
+                        missing: compiled(&route.missing),
+                        route,
+                        regex,
+                    })
+                })
+                .collect()
+        };
+        Ok(Self {
+            build_id: config.build_id,
+            base_path: config.base_path,
+            pathnames: config.pathnames,
+            normalize_next_data: routes.should_normalize_next_data,
+            before_middleware: compile(routes.before_middleware)?,
+            before_files: compile(routes.before_files)?,
+            after_files: compile(routes.after_files)?,
+            dynamic_routes: compile(routes.dynamic_routes)?,
+            on_match: compile(routes.on_match)?,
+            fallback: compile(routes.fallback)?,
+        })
+    }
+}

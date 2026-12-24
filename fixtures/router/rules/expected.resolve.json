@@ -1,0 +1,291 @@
+{
+  "oracle": "@next/routing@16.5.3 resolveRoutes",
+  "results": [
+    {
+      "request": {
+        "url": "/old/a",
+        "headers": {}
+      },
+      "status": 308,
+      "headers": {
+        "location": "/blog/a"
+      }
+    },
+    {
+      "request": {
+        "url": "/old/a?b=1",
+        "headers": {}
+      },
+      "status": 308,
+      "headers": {
+        "location": "/blog/a?b=1"
+      }
+    },
+    {
+      "request": {
+        "url": "/keep?b=1",
+        "headers": {}
+      },
+      "status": 307,
+      "headers": {
+        "location": "/about?z=1"
+      }
+    },
+    {
+      "request": {
+        "url": "/away?b=1",
+        "headers": {}
+      },
+      "status": 307,
+      "headers": {
+        "location": "https://example.com/in?b=1"
+      }
+    },
+    {
+      "request": {
+        "url": "/about",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {},
+      "headers": {
+        "x-all": "about"
+      }
+    },
+    {
+      "request": {
+        "url": "/about?as=blog",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/rewritten",
+      "query": {
+        "as": "blog",
+        "from": "about",
+        "nxtPslug": "rewritten"
+      },
+      "routeMatches": {
+        "1": "rewritten",
+        "2": "",
+        "nxtPslug": "rewritten"
+      },
+      "headers": {
+        "x-all": "about",
+        "x-blog": "1"
+      }
+    },
+    {
+      "request": {
+        "url": "/about?as=blogs",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {
+        "as": "blogs"
+      },
+      "headers": {
+        "x-all": "about"
+      }
+    },
+    {
+      "request": {
+        "url": "/about?as=x&as=blog",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {
+        "as": [
+          "x",
+          "blog"
+        ]
+      },
+      "headers": {
+        "x-all": "about"
+      }
+    },
+    {
+      "request": {
+        "url": "/hosted",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {},
+      "headers": {
+        "x-all": "hosted"
+      }
+    },
+    {
+      "request": {
+        "url": "/h",
+        "headers": {
+          "x-pick": "tea"
+        }
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/tea",
+      "query": {
+        "nxtPslug": "tea"
+      },
+      "routeMatches": {
+        "1": "tea",
+        "2": "",
+        "nxtPslug": "tea"
+      },
+      "headers": {
+        "x-all": "h",
+        "x-blog": "1"
+      }
+    },
+    {
+      "request": {
+        "url": "/h",
+        "headers": {}
+      },
+      "headers": {
+        "x-all": "h"
+      }
+    },
+    {
+      "request": {
+        "url": "/member",
+        "headers": {
+          "cookie": "a=1; session=abc"
+        }
+      },
+      "resolvedPathname": "/member",
+      "invocationPathname": "/member",
+      "query": {},
+      "headers": {
+        "x-all": "member",
+        "x-session": "abc"
+      }
+    },
+    {
+      "request": {
+        "url": "/member",
+        "headers": {
+          "cookie": "a=1; session=123"
+        }
+      },
+      "resolvedPathname": "/member",
+      "invocationPathname": "/member",
+      "query": {},
+      "headers": {
+        "x-all": "member"
+      }
+    },
+    {
+      "request": {
+        "url": "/member",
+        "headers": {}
+      },
+      "status": 307,
+      "headers": {
+        "location": "/login",
+        "x-all": "member"
+      }
+    },
+    {
+      "request": {
+        "url": "/re/x?r=0&k=v",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/x",
+      "query": {
+        "r": "x",
+        "k": "v",
+        "nxtPslug": "x"
+      },
+      "routeMatches": {
+        "1": "x",
+        "2": "",
+        "nxtPslug": "x"
+      },
+      "headers": {
+        "x-all": "re/x",
+        "x-blog": "1"
+      }
+    },
+    {
+      "request": {
+        "url": "/ext/a/b?q=0",
+        "headers": {}
+      },
+      "externalRewrite": "https://example.com/a/b?q=1",
+      "headers": {
+        "x-all": "ext/a/b"
+      }
+    },
+    {
+      "request": {
+        "url": "/chain",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {},
+      "headers": {
+        "x-all": "chain"
+      }
+    },
+    {
+      "request": {
+        "url": "/known",
+        "headers": {}
+      },
+      "resolvedPathname": "/legacy/known",
+      "invocationPathname": "/legacy/known",
+      "query": {},
+      "headers": {
+        "x-all": "known"
+      }
+    },
+    {
+      "request": {
+        "url": "/gone",
+        "headers": {}
+      },
+      "resolvedPathname": "/about",
+      "invocationPathname": "/about",
+      "query": {},
+      "headers": {
+        "x-all": "gone"
+      }
+    },
+    {
+      "request": {
+        "url": "/nothing",
+        "headers": {}
+      },
+      "headers": {
+        "x-all": "nothing"
+      }
+    },
+    {
+      "request": {
+        "url": "/RE/Up",
+        "headers": {}
+      },
+      "resolvedPathname": "/blog/[slug]",
+      "invocationPathname": "/blog/Up",
+      "query": {
+        "r": "Up",
+        "nxtPslug": "Up"
+      },
+      "routeMatches": {
+        "1": "Up",
+        "2": "",
+        "nxtPslug": "Up"
+      },
+      "headers": {
+        "x-all": "RE/Up",
+        "x-blog": "1"
+      }
+    }
+  ]
+}

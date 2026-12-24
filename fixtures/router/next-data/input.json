@@ -1,0 +1,81 @@
+{
+  "basePath": "/base",
+  "buildId": "BUILD",
+  "pathnames": [
+    "/base",
+    "/base/about",
+    "/base/post/[id]",
+    "/base/_next/data/BUILD/index.json",
+    "/base/_next/data/BUILD/about.json",
+    "/base/_next/data/BUILD/post/[id].json"
+  ],
+  "routes": {
+    "beforeMiddleware": [],
+    "middlewareMatchers": [],
+    "beforeFiles": [
+      {
+        "sourceRegex": "^/base/alias$",
+        "destination": "/base/about"
+      }
+    ],
+    "afterFiles": [
+      {
+        "sourceRegex": "^/base/late$",
+        "destination": "/base/post/late"
+      }
+    ],
+    "dynamicRoutes": [
+      {
+        "source": "/post/[id]",
+        "sourceRegex": "^/base/post/(?<nxtPid>[^/]+?)(?:/)?$",
+        "destination": "/base/post/[id]?nxtPid=$nxtPid"
+      },
+      {
+        "source": "/post/[id]",
+        "sourceRegex": "^/base/_next/data/BUILD/post/(?<nxtPid>[^/]+?)\\.json$",
+        "destination": "/base/_next/data/BUILD/post/[id].json?nxtPid=$nxtPid"
+      }
+    ],
+    "onMatch": [],
+    "fallback": [],
+    "shouldNormalizeNextData": true
+  },
+  "requests": [
+    {
+      "url": "/base"
+    },
+    {
+      "url": "/base/about"
+    },
+    {
+      "url": "/base/alias"
+    },
+    {
+      "url": "/base/post/1"
+    },
+    {
+      "url": "/base/_next/data/BUILD/index.json"
+    },
+    {
+      "url": "/base/_next/data/BUILD/about.json?a=1"
+    },
+    {
+      "url": "/base/_next/data/BUILD/alias.json"
+    },
+    {
+      "url": "/base/_next/data/BUILD/post/1.json"
+    },
+    {
+      "url": "/base/_next/data/BUILD/late.json"
+    },
+    {
+      "url": "/base/_next/data/OTHER/about.json"
+    },
+    {
+      "url": "/base/_next/data/BUILD/nope.json"
+    },
+    {
+      "url": "/about"
+    }
+  ]
+}

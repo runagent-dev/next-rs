@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Both sides must speak the same version; the worker says it in `ready`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// The exit code of a worker that ends because of `drain`. With any other the app ended it.
+pub const DRAINED: i32 = 94;
 
 /// A longer message is a broken peer, not a message. An app chooses the length of its cache tags.
 pub const MAX_MESSAGE: u32 = 16 * 1024 * 1024;
@@ -86,11 +89,11 @@ mod tests {
     fn run_1_messages_have_a_length_prefix_and_a_type() {
         let bytes = encode(&ToWorker::Drain).expect("encodes");
         assert_eq!(bytes, b"\x00\x00\x00\x10{\"type\":\"drain\"}");
-        let hello = decode(br#"{"type":"hello","protocol":3,"pid":7}"#).expect("decodes");
+        let hello = decode(br#"{"type":"hello","protocol":4,"pid":7}"#).expect("decodes");
         assert_eq!(
             hello,
             FromWorker::Hello {
-                protocol: 3,
+                protocol: 4,
                 pid: 7
             }
         );

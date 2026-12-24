@@ -60,8 +60,7 @@ fn decode(segment: &str) -> Result<String, NotText> {
 }
 
 fn same(segment: &str, given: &str) -> bool {
-    segment.eq_ignore_ascii_case(given)
-        || decode(given).is_ok_and(|given| segment.eq_ignore_ascii_case(&given))
+    segment == given || decode(given).is_ok_and(|given| segment == given)
 }
 
 #[cfg(test)]
@@ -84,6 +83,7 @@ mod tests {
             ("/shop", "/shop"),
             ("/shop/[id]", "/shop"),
             ("/shop/[id]", "/other/1"),
+            ("/shop/[id]", "/Shop/1"),
             ("/shop/[id]", "/shop/1/2"),
             ("/p/[...id]", "/p"),
             ("/feed/(.)[id]", "/feed/1"),

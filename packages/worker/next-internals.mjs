@@ -43,7 +43,8 @@ export function watchRevalidation(require, earlier, onTag) {
   addEntry = (tag, entry) => set.call(manifest, tag, entry);
   addTags(earlier);
   manifest.set = function (tag, entry) {
-    onTag(tag, entry);
+    // No cache entry can have another kind of tag (`validateTags`).
+    if (typeof tag === 'string') onTag(tag, entry);
     return set.call(this, tag, entry);
   };
 }

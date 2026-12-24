@@ -1,8 +1,8 @@
 //! Destinations of rewrites and redirects (`destination.ts`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use regress::Match;
 use url::{Url, form_urlencoded};
 
@@ -28,6 +28,13 @@ impl Groups {
                 .map(|(name, range)| (name.to_owned(), range.map(|r| text[r].to_owned())))
                 .collect(),
         }
+    }
+
+    /// Whether a placeholder name means a group that did not take part.
+    fn is_absent(&self, key: &str) -> bool {
+        let number = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let numbered = number.and_then(|i| self.numbered.get(i));
+        numbered.or_else(|| self.named.get(key)) == Some(&None)
     }
 
     /// Whether a placeholder name means a group, and not a condition.
@@ -60,10 +67,29 @@ pub enum Place {
     /// Into a URL. A value stays in its part of the URL and in its parameter: `prepareDestination`
     /// fills each part on its own.
     Url,
+    /// Into the path of a redirect.
+    Path,
+    /// Into the host: nothing in the value can end it.
+    Host,
 }
 
 /// What would end the path that a value goes into. The value of a condition is plain text.
 const IN_PATH: &AsciiSet = &CONTROLS.add(b'?').add(b'\\');
+/// The same for a redirect. A `#` begins the hash there, and `\` is a slash.
+const IN_REDIRECT: &AsciiSet = &CONTROLS.add(b'?');
+/// What a redirect cannot send as it is in its query.
+const IN_LOCATION: &AsciiSet = &CONTROLS.add(b'#');
+/// `encodeURIComponent`
+pub const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
 /// What would end the parameter or change in it: the page gets the value as the path has it.
 const IN_QUERY: &AsciiSet = &CONTROLS.add(b'&').add(b'+').add(b'#').add(b'%');
 
@@ -90,9 +116,11 @@ pub fn replace(destination: &str, groups: &Groups, captures: &Captures, place: P
             // The question mark of the destination itself: that of a value is encoded.
             let in_query = out.contains('?');
             let encode = match (place, in_query, groups.has(key)) {
-                (Place::Anywhere, ..) | (_, false, true) => None,
-                (_, false, false) => Some(IN_PATH),
-                (_, true, _) => Some(IN_QUERY),
+                (Place::Host, ..) => Some(COMPONENT),
+                (Place::Path, _, false) => Some(IN_REDIRECT),
+                (Place::Anywhere | Place::Path, ..) | (Place::Url, false, true) => None,
+                (Place::Url, false, false) => Some(IN_PATH),
+                (Place::Url, true, _) => Some(IN_QUERY),
             };
             match encode {
                 Some(set) => out.extend(utf8_percent_encode(value, set)),
@@ -105,6 +133,116 @@ pub fn replace(destination: &str, groups: &Groups, captures: &Captures, place: P
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// The destination without the parameters that the build added for groups of the source that did not
+/// take part, such as `:a?`: then the request keeps its own parameter of that name
+/// (`regexpToFunction` leaves them out).
+pub fn without_absent(
+    destination: &str,
+    own_query: usize,
+    added: &[String],
+    groups: &Groups,
+) -> String {
+    let Some((path, query)) = destination.split_once('?') else {
+        return destination.to_owned();
+    };
+    let is_absent = |pair: &str| {
+        let mut parsed = form_urlencoded::parse(pair.as_bytes());
+        parsed.next().is_some_and(|(name, value)| {
+            added.iter().any(|a| *a == name)
+                && value
+                    .strip_prefix('$')
+                    .is_some_and(|key| groups.is_absent(key))
+        })
+    };
+    let kept = query.split('&').enumerate();
+    let kept = kept.filter(|(i, pair)| *i < own_query || !is_absent(pair));
+    let kept: Vec<_> = kept.map(|(_, pair)| pair).collect();
+    if kept.is_empty() {
+        return path.to_owned();
+    }
+    format!("{path}?{}", kept.join("&"))
+}
+
+/// Where a redirect of next.config goes (`prepareDestination`, `stringifyQuery` and `url.format`, as
+/// `resolve-routes.ts` and `router-server.ts` use them). A value cannot change the host.
+pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &Url) -> String {
+    let fill = |text: &str, place| replace(text, groups, captures, place);
+    let (head, hash) = split(template, '#');
+    let (head, own) = split(head, '?');
+    let site = if is_external(head) {
+        let host = head.find("://").map_or(0, |at| at + 3);
+        head[host..].find('/').map_or(head.len(), |at| host + at)
+    } else {
+        0
+    };
+    let (site, path) = head.split_at(site);
+    let path = if path.is_empty() { "/" } else { path };
+    let filled = fill(&format!("{path}#{}", hash.unwrap_or_default()), Place::Path);
+    let mut parts = filled.split('#');
+    let path = without_repeated_slashes(parts.next().unwrap_or_default());
+    let hash = parts.next().filter(|h| !h.is_empty());
+
+    let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
+    let mut query: Vec<(String, Vec<String>)> = vec![];
+    for (key, value) in &before {
+        match query.iter_mut().find(|(k, _)| k == key) {
+            Some((_, values)) => values.push(value.clone()),
+            None => query.push((key.clone(), vec![value.clone()])),
+        }
+    }
+    let mut own_keys = BTreeSet::new();
+    for (key, value) in form_urlencoded::parse(own.unwrap_or_default().as_bytes()) {
+        let value = fill(&value, Place::Anywhere);
+        let is_first = own_keys.insert(key.clone());
+        match query.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, values)) if is_first => *values = vec![value],
+            Some((_, values)) => values.push(value),
+            None => query.push((key.into_owned(), vec![value])),
+        }
+    }
+    // Only what the request had is encoded again: the other values are parts of its path, which are
+    // encoded, or text of next.config.
+    let encode = |text: &str| {
+        let is_known = before.iter().any(|(k, v)| k == text || v == text);
+        let set = if is_known { COMPONENT } else { IN_LOCATION };
+        utf8_percent_encode(text, set).to_string()
+    };
+    let pairs: Vec<_> = query
+        .iter()
+        .flat_map(|(key, values)| values.iter().map(move |value| (key, value)))
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect();
+
+    let mut out = fill(site, Place::Host) + &path;
+    if !pairs.is_empty() {
+        out.push('?');
+        out.push_str(&pairs.join("&"));
+    }
+    if let Some(hash) = hash {
+        out.push('#');
+        out.push_str(hash);
+    }
+    out
+}
+
+fn split(text: &str, at: char) -> (&str, Option<&str>) {
+    text.split_once(at)
+        .map_or((text, None), |(head, tail)| (head, Some(tail)))
+}
+
+/// `normalizeRepeatedSlashes` (`shared/lib/utils.ts`), for a path.
+#[must_use]
+pub fn without_repeated_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        let c = if c == '\\' { '/' } else { c };
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
+    }
     out
 }
 
@@ -184,4 +322,49 @@ pub fn location_with_query(location: &str, request: &Url) -> String {
         return resolved.into();
     }
     resolved[url::Position::BeforePath..].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regress::Regex;
+
+    /// The locations are those of `next start` for a rule with this source and destination.
+    #[test]
+    fn rte_1_a_redirect_stays_on_its_site_and_encodes_once() {
+        for (source, to, request, captured, location) in [
+            ("/en(.*)", "/$1", "/en/evil.com", "", "/evil.com"),
+            ("/login", "/$v", "/login?a=1", "/evil.com", "/evil.com?a=1"),
+            ("/login", "/$v", "/login", "\\evil.com", "/evil.com"),
+            (
+                "/t",
+                "https://$v.a.com/",
+                "/t",
+                "b.com/",
+                "https://b.com%2F.a.com/",
+            ),
+            ("/t", "https://a.com?b=1", "/t", "", "https://a.com/?b=1"),
+            ("/s/(.*)", "/f?q=$1", "/s/a%20b", "", "/f?q=a%20b"),
+            (
+                "/s/(.*)",
+                "/f?q=$1",
+                "/s/c%C3%A9?x=a%20b",
+                "",
+                "/f?x=a%20b&q=c%C3%A9",
+            ),
+            ("/s/(.*)", "/f?q=$1", "/s/1?q=2&r", "", "/f?q=1&r="),
+            ("/s/(.*)", "/f?q=1#$1", "/s/x", "", "/f?q=1#x"),
+            ("/s", "/f?q=$v", "/s?n=a%23b", "a#b", "/f?n=a%23b&q=a%23b"),
+        ] {
+            let url = Url::parse(&format!("http://app.test{request}")).expect("url");
+            let regex = Regex::new(&format!("^{source}$")).expect("pattern");
+            let groups = Groups::new(&regex.find(url.path()).expect("match"), url.path());
+            let captures = Captures::from([("v".to_owned(), captured.to_owned())]);
+            assert_eq!(
+                redirect(to, &groups, &captures, &url),
+                location,
+                "{to} {request}"
+            );
+        }
+    }
 }

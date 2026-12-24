@@ -230,8 +230,8 @@ pub async fn serve(build: &Path, options: Options) -> Result<u8, Box<dyn Error>>
     }
     // With the last connection to the worker closed, it has nothing to wait for but its own work.
     drop(service);
-    supervisor
+    let own = supervisor
         .stop(deadline.max(Instant::now() + LAST_CALL))
         .await;
-    Ok(code)
+    Ok(own.unwrap_or(code))
 }

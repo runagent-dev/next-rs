@@ -40,6 +40,9 @@ pub struct Manifest {
     pub data: BTreeMap<String, Output>,
     /// Send `ETag` headers (`generateEtags` of next.config).
     pub etags: bool,
+    /// What `res.revalidate()` sends (`previewModeId`). A secret of the server and the app.
+    #[serde(default)]
+    pub preview_id: Option<String>,
     /// The app wants `next/image`, which next-rs does not have yet.
     pub images: bool,
 }
@@ -91,7 +94,8 @@ pub enum Output {
         bypass_for: Vec<Condition>,
         /// Present when the server may send it without a worker.
         page: Option<Prerender>,
-        /// The dynamic route that this is a path of.
+        /// The dynamic route that this is a path of, or the shell for a part of its paths, such as
+        /// `/en/[id]` of `/[lang]/[id]`.
         #[serde(default)]
         route: Option<String>,
     },

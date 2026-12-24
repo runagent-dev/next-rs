@@ -17,12 +17,12 @@ pub fn is_rsc(headers: &HeaderMap) -> bool {
     text(headers, "rsc") == Some("1")
 }
 
-/// `handleRSCRequest` (`server/base-server.ts`): a path that ends in `.rsc` asks for RSC data too. The
-/// end stays a part of the path, so it names no other page.
+/// `AppPageRouteModule.normalizeUrl`: a path that ends in `.rsc` asks a page for RSC data too. The end
+/// stays a part of the path, so it names no other page.
 pub fn mark<T>(kind: Kind, request: &mut Request<T>) {
     let path = request.uri().path();
     // The build and the client use this case only.
-    if kind.is_app() && path.strip_suffix(".rsc").is_some() {
+    if kind == Kind::AppPage && path.strip_suffix(".rsc").is_some() {
         let one = HeaderValue::from_static("1");
         request.headers_mut().insert("rsc", one);
     }

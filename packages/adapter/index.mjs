@@ -42,6 +42,30 @@ function assetPath(prefix = '') {
 }
 
 /**
+ * `next start` names what a condition without a value finds after the letters of its key
+ * (`getSafeParamName`). The build uses the whole key, which then is no name for a parameter.
+ */
+function safeNames(route) {
+  if (route.destination === undefined || !route.has) return route;
+  const [path, query = ''] = route.destination.split('?');
+  const names = new Set();
+  const pairs = query.split('&').filter(Boolean).flatMap((pair) => {
+    // The key as the app wrote it. The condition has the name of a header in small letters.
+    const [, key] = /^([^=]+)=(?:\$|%24)\1$/.exec(pair) ?? [];
+    const found = key && route.has.find((c) => !c.value && c.key && encodeURIComponent(c.key) === (c.type === 'header' ? key.toLowerCase() : key));
+    const name = found && found.key.replace(/[^a-zA-Z]/g, '');
+    if (!found || name === key) {
+      names.add(pair.split('=')[0]);
+      return [pair];
+    }
+    if (!name || names.has(name)) return [];
+    names.add(name);
+    return [`${name}=$${name}`];
+  });
+  return { ...route, destination: pairs.length > 0 ? `${path}?${pairs.join('&')}` : path };
+}
+
+/**
  * The rules as `next start` applies them.
  *
  * - Its own rules, such as the one for a trailing slash, come before those of the app.
@@ -49,8 +73,9 @@ function assetPath(prefix = '') {
  *   `next start` that is part of the parameter.
  * - Of a rewrite, the build keeps no difference between the query of the author and the parameters
  *   that it adds from the source (`convertRewrites`).
+ * - Redirects do not apply to `/_next` (`buildCustomRoute` in server/lib/router-utils/filesystem.ts).
  */
-export function routingRules(routing, rewrites) {
+export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false } = {}) {
   const suffix = /\((\\\.rsc\|\\\.segments\/\.\+\\\.segment\\\.rsc)(\|?)\)/;
   const dynamicRoutes = routing.dynamicRoutes.flatMap((route) => {
     const found = suffix.exec(route.sourceRegex);
@@ -59,7 +84,12 @@ export function routingRules(routing, rewrites) {
     if (!found[2]) return [];
     return [{ ...route, sourceRegex: route.sourceRegex.replace(found[0], ''), destination: route.destination.replace(/\$\d+(?=\?|$)/, '') }];
   });
-  const withQuery = (phase) => routing[phase].map((route) => {
+  const assets = `${basePath}/_next`.replaceAll('/', '\\/');
+  const isRedirect = (route) => route.status >= 300 && route.status < 400 && !route.priority;
+  const beforeMiddleware = routing.beforeMiddleware.map(safeNames).map((route) => (
+    isRedirect(route) ? { ...route, sourceRegex: route.sourceRegex.replace('^', `^(?!${assets})`) } : route
+  ));
+  const withQuery = (phase) => routing[phase].map(safeNames).map((route) => {
     const written = rewrites[phase]?.find((r) => r.source === route.source && !r.internal)?.destination;
     if (written === undefined) return route;
     const ownQuery = [...new URLSearchParams(written.split('?')[1])].length;
@@ -69,7 +99,8 @@ export function routingRules(routing, rewrites) {
   });
   return {
     ...routing,
-    beforeMiddleware: routing.beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)),
+    ...(caseSensitive && { caseSensitive }),
+    beforeMiddleware: beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)),
     beforeFiles: withQuery('beforeFiles'),
     afterFiles: withQuery('afterFiles'),
     fallback: withQuery('fallback'),
@@ -101,8 +132,21 @@ export function copy(from, to, { follow = false } = {}) {
   if (lstatSync(to).isFile()) utimesSync(to, atimeMs / 1000, Math.round(mtimeMs) / 1000);
 }
 
+/**
+ * The folder that holds everything the app needs. Next.js finds `repoRoot` from lockfiles, and
+ * `outputFileTracingRoot` or `turbopack.root` can be above it.
+ */
+export function rootOf({ repoRoot, config }) {
+  const tracing = config.outputFileTracingRoot;
+  if (!tracing) return repoRoot;
+  let root = resolve(repoRoot);
+  while (relative(root, resolve(tracing)).startsWith('..')) root = dirname(root);
+  return root;
+}
+
 function write(ctx, out) {
-  const { outputs, routing, config, repoRoot, projectDir, distDir } = ctx;
+  const { outputs, routing, config, projectDir, distDir } = ctx;
+  const repoRoot = rootOf(ctx);
   const next = createRequire(join(projectDir, 'package.json'));
   // Next.js's own content types and ETags, so that the responses equal those of `next start`.
   const { mime } = next('next/dist/compiled/send');
@@ -136,9 +180,17 @@ function write(ctx, out) {
     return page !== undefined && (names.has(page) || (page === `${config.basePath}/index` && names.has(config.basePath || '/')));
   };
   // The build names the home page of the Pages Router after its file.
-  const pagePath = (pathname) => (pathname === `${config.basePath}/index` ? config.basePath || '/' : pathname);
-  const kinds = { pages: 'pages', pagesApi: 'pagesApi', appPages: 'appPage', appRoutes: 'appRoute' };
+  // `denormalizePagePath`
   const dataPrefix = `${config.basePath}/_next/data/`;
+  const pagePath = (pathname) => {
+    // The build names data after the file too, and `next start` finds it by the page.
+    const dataOfIndex = `${dataPrefix}${ctx.buildId}/index/`;
+    if (pathname.startsWith(dataOfIndex) && !isDynamic(pathname)) return `${dataPrefix}${ctx.buildId}/${pathname.slice(dataOfIndex.length)}`;
+    const page = pathname.slice(config.basePath.length);
+    if (page === '/index') return config.basePath || '/';
+    return page.startsWith('/index/') && !isDynamic(page) ? config.basePath + page.slice('/index'.length) : pathname;
+  };
+  const kinds = { pages: 'pages', pagesApi: 'pagesApi', appPages: 'appPage', appRoutes: 'appRoute' };
   for (const [kind, o] of Object.keys(kinds).flatMap((list) => outputs[list].map((o) => [kinds[list], o]))) {
     for (const file of Object.values(o.assets)) add(file);
     const output = { type: 'function', kind, run: add(o.filePath) };
@@ -147,9 +199,10 @@ function write(ctx, out) {
     // The worker knows from its headers that a request wants RSC data.
     if (!isData(o)) result[pathname] = output;
   }
-  for (const file of walk(join(projectDir, 'public'))) {
-    const path = join(projectDir, 'public', file);
-    result[encodePath(`${config.basePath}/${file}`)] = { type: 'static', file: add(path, { follow: true }), contentType: contentType(path), immutable: false };
+  // The old `static` folder still works, and its files come first (`filesystem.ts`).
+  const publicFiles = [['public', ''], ['static', '/static']].flatMap(([dir, at]) => walk(join(projectDir, dir)).map((file) => [join(projectDir, dir, file), `${at}/${file}`]));
+  for (const [path, file] of publicFiles) {
+    result[encodePath(config.basePath + file)] = { type: 'static', file: add(path, { follow: true }), contentType: contentType(path), immutable: false };
   }
   const previewId = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8')).preview.previewModeId;
   const etagOf = (file) => generateETag(readFileSync(file, 'utf8'));
@@ -225,9 +278,12 @@ function write(ctx, out) {
     // The data of a page that says "not found" has its status; a redirect is part of the data
     // (`app-page-runtime`). With Cache Components the data always has 200.
     const status = f?.initialStatus ?? (parent.kind === 'appPage' && !config.cacheComponents && o.config.renderingMode !== 'PARTIALLY_STATIC' && errorStatus(o.pathname));
-    const isPath = isDynamic(parent.pathname) && !isDynamic(o.pathname);
     const route = o.pathname.startsWith(dataPrefix) ? `${dataPrefix}${ctx.buildId}${parent.pathname.slice(config.basePath.length)}.json` : parent.pathname;
-    (isData(o) ? data : result)[o.pathname] = {
+    const pathname = o.pathname.startsWith(dataPrefix) ? pagePath(o.pathname) : o.pathname;
+    // The name does not tell: `/[id]` can be a path with the parameter "[id]", and `/en/[id]` is the
+    // shell of `/[lang]/[id]` for one language.
+    const isPath = isDynamic(parent.pathname) && pathname !== route;
+    (isData(o) ? data : result)[pathname] = {
       type: 'prerender',
       kind: parent.kind,
       ...(isPath && !isData(o) && { route }),
@@ -282,7 +338,8 @@ function write(ctx, out) {
   }
   // As `output: 'standalone'` does: the environment files, without the `.local` ones.
   for (const name of ['.env', '.env.production']) {
-    if (existsSync(join(projectDir, name))) add(join(projectDir, name));
+    const file = join(projectDir, name);
+    if (existsSync(file) && !statSync(file).isDirectory()) add(file, { follow: true });
   }
   const env = next.resolve('@next/env', { paths: [dirname(realpathSync(next.resolve('next/package.json')))] });
   mkdirSync(join(out, 'env'), { recursive: true });
@@ -306,7 +363,8 @@ function write(ctx, out) {
     assetPrefix: assetPath(config.assetPrefix),
     etags: config.generateEtags !== false,
     images: !config.images.unoptimized && config.images.loader === 'default',
-    routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites),
+    previewId,
+    routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites, { basePath: config.basePath, caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes) }),
     outputs: result,
     data,
   };

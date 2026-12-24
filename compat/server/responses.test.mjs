@@ -2,6 +2,7 @@
 // one build of fixtures/apps/basic. A difference is a failure unless it is listed below.
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
@@ -83,6 +84,17 @@ const same = [
   ['GET', '/api/static'], ['GET', '/api/shared/a'], ['GET', '/manifest.webmanifest'], ['GET', '/linked.txt'], ['GET', '/api/latin'], ['GET', '/kept'], ['GET', '/_next/data/BUILD/kept.json'],
   // next.config.
   ['GET', '/go/5?a=1'], ['GET', '/r/9?a=1'], ['GET', '/start'], ['GET', '/many?a=0&c=4'],
+  ...['/en/evil.test', '/en/evil.test?a=1', '/login?next=/evil.test', '/login?next=%5Cevil.test', '/login?next=a%3Fb%23c', '/tenant?tenant=evil.test/', '/tenant?tenant=a',
+    '/search/hello%20world', '/search/caf%C3%A9?x=a%20b', '/search/a+b?q=1&r', '/search/a%26b', '/out/a%20b', '/out/x?q=x&b=c', '/go/a%20b?x=1&x=2&y', '/dash/?x=a%20b&y'].map((path) => ['GET', path]),
+  ['GET', '/secure'], ['GET', '/dash', { 'x-maintenance': '1' }], ['GET', '/_next/data/BUILD/legacy.json', { 'x-maintenance': '1' }],
+  ...['/by-user', '/by-user/own', '/by-user/of/7'].map((path) => ['GET', path, { 'x-user': 'ann' }]), ['GET', '/by-query?user1=ann'], ['GET', '/preload'],
+  // The request keeps a parameter whose name the source has too.
+  ['GET', '/maybe/x?a=hello'], ['GET', '/maybe/1/x?a=hello'], ['GET', '/rest?p=1'],
+  // The case of a page counts, that of a rule does not.
+  ...['/BLOG/a', '/API/item/1', '/R/9', '/Docs/a', '/blog/A'].map((path) => ['GET', path]),
+  // `.rsc` alone redirects nobody.
+  ...['/blog/x.rsc', '/api/item/1.rsc', '/api/item/1.rsc?_rsc=x', '/files/b.rsc', '/docs/new.rsc'].map((path) => ['GET', path]), ['POST', '/api/item/1.rsc'],
+  ['GET', '/static/old.txt'], ['GET', '/static/both.txt'],
   // Not found, and paths to clean.
   ['GET', '/nope'], ['HEAD', '/nope'], ['GET', '/404'], ['GET', '/500'], ['GET', '/_error'], ['GET', '/_not-found'],
   ['GET', '/_next/static/nope.js'], ['GET', '/nope.png', { 'sec-fetch-dest': 'image' }],
@@ -97,6 +109,32 @@ test('RTE-1 RTE-2 RTE-3 responses equal those of next start', { skip, concurrenc
 test('RTE-1 the data of a part of a page has no address', { skip }, async () => {
   const all = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/index.segments/_tree.segment.rsc?_rsc')));
   assert.deepEqual(all.map((r) => r.status), [404, 404]);
+});
+
+test('SEC-2 a tab in a redirect cannot name another server', { skip }, async () => {
+  // Reviewed difference: `next start` sends the tab as it is. A browser drops it, and `//evil.test` is left.
+  const answers = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/login?next=%09/evil.test')));
+  assert.deepEqual(answers.map((a) => a.status), [307, 307]);
+  assert.deepEqual(answers.flatMap((a) => a.headers.location), ['/\t/evil.test?next=%09%2Fevil.test', '/%09/evil.test?next=%09%2Fevil.test']);
+});
+
+test('SEC-2 a path from a client cannot send the secret of res.revalidate() to another server', { skip }, async (t) => {
+  const seen = [];
+  const other = createServer((req, res) => {
+    seen.push(req.headers);
+    res.end();
+  }).listen(0, '127.0.0.1');
+  t.after(() => other.close());
+  await new Promise((resolve) => other.once('listening', resolve));
+  for (const start of ['//', '/%5C', '/%09/']) {
+    const path = `${start}127.0.0.1:${other.address().port}/x`;
+    const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, `/api/refresh?path=${path}`)));
+    assert.deepEqual([b.status, b.body], [a.status, a.body], path);
+  }
+  // A page behind a redirect can be made again.
+  const answers = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/api/refresh?path=/private')));
+  assert.deepEqual(answers[1].body, answers[0].body);
+  assert.deepEqual(seen, []);
 });
 
 test('RTE-2 a missing page as RSC data is the not-found page', { skip }, async () => {

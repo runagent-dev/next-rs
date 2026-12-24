@@ -1,0 +1,1 @@
+{ "name": "memory-cache", "private": true, "scripts": { "build": "next build" } }

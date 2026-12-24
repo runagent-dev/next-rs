@@ -19,12 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use next_rs_protocol::control::{self, FromWorker, MAX_MESSAGE, PROTOCOL_VERSION, Tag, ToWorker};
+use next_rs_protocol::control::{
+    self, DRAINED, FromWorker, MAX_MESSAGE, PROTOCOL_VERSION, Tag, ToWorker,
+};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
@@ -140,7 +142,29 @@ struct Shared {
     status: watch::Sender<Status>,
 }
 
-/// What came of a signal, with `manual_signals`.
+impl Shared {
+    fn new(config: Config, on_tag: OnTag) -> Self {
+        Self {
+            config,
+            on_tag,
+            tags: std::sync::Mutex::default(),
+            late_tag: watch::channel(0).0,
+            latest: AtomicU64::new(0),
+            demand: Notify::new(),
+            lost: watch::channel(0).0,
+            signal: watch::channel(None).0,
+            after_signal: watch::channel(None).0,
+            deadline: watch::channel(None).0,
+            status: watch::channel(Status {
+                state: State::Down,
+                failures: (0, String::new()),
+            })
+            .0,
+        }
+    }
+}
+
+/// What came of a signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfterSignal {
     /// The app ended its worker with this code.
@@ -169,23 +193,7 @@ impl Supervisor {
         for parent in &parents {
             sockets::remove_abandoned(parent);
         }
-        let (status, _) = watch::channel(Status {
-            state: State::Down,
-            failures: (0, String::new()),
-        });
-        let shared = Arc::new(Shared {
-            config,
-            on_tag: Box::new(on_tag),
-            tags: std::sync::Mutex::default(),
-            late_tag: watch::channel(0).0,
-            latest: AtomicU64::new(0),
-            demand: Notify::new(),
-            lost: watch::channel(0).0,
-            signal: watch::channel(None).0,
-            after_signal: watch::channel(None).0,
-            deadline: watch::channel(None).0,
-            status,
-        });
+        let shared = Arc::new(Shared::new(config, Box::new(on_tag)));
         let stop = CancellationToken::new();
         let task = tokio::spawn(run(Arc::clone(&shared), stop.clone()));
         Ok(Self {
@@ -251,13 +259,18 @@ impl Supervisor {
     }
 
     /// Lets the worker finish its requests and background work, then stops it. Kills it at
-    /// `deadline`.
-    pub async fn stop(&self, deadline: Instant) {
+    /// `deadline`. Returns the exit code when the app ended the worker after a signal, as its own
+    /// handler can: under `next start` that ends the server.
+    pub async fn stop(&self, deadline: Instant) -> Option<u8> {
         self.shared.deadline.send_replace(Some(deadline));
         self.stop.cancel();
         if let Some(task) = self.task.lock().await.take() {
             // An error is a panic in the task, which has printed itself.
             let _ = task.await;
+        }
+        match *self.shared.after_signal.borrow() {
+            Some(AfterSignal::Exited(code)) => Some(code),
+            _ => None,
         }
     }
 }
@@ -267,7 +280,9 @@ struct Running {
     worker: Arc<Worker>,
     _sockets: Sockets,
     child: Child,
-    control: OwnedWriteHalf,
+    /// Messages to the worker. A task writes them, so that a worker that does not read holds nothing
+    /// else up.
+    control: mpsc::UnboundedSender<ToWorker>,
     /// The signal that it heard of.
     signal: Option<&'static str>,
     /// The number of the last tag that it heard of.
@@ -310,12 +325,14 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
     let generation = running.worker.generation;
     loop {
         signal.mark_unchanged();
-        pass_signal(running, shared).await;
+        pass_signal(running, shared);
         if *late_tag.borrow_and_update() > running.tags {
             // An error means that the worker is gone; its exit comes next.
             let tags = tags_after(shared, running.tags, generation);
             running.tags = tags.0;
-            let _ = send_tags(&mut running.control, tags.1).await;
+            for message in tag_messages(tags.1) {
+                let _ = running.control.send(message);
+            }
         }
         tokio::select! {
             biased;
@@ -330,7 +347,7 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
 }
 
 /// Tells the worker of the signal that the server got, once.
-async fn pass_signal(running: &mut Running, shared: &Shared) {
+fn pass_signal(running: &mut Running, shared: &Shared) {
     let name = *shared.signal.borrow();
     if name != running.signal
         && let Some(name) = name
@@ -338,7 +355,7 @@ async fn pass_signal(running: &mut Running, shared: &Shared) {
         running.signal = Some(name);
         let signal = name.to_owned();
         // An error means that the worker is gone; its exit comes next.
-        let _ = send(&mut running.control, &ToWorker::Signal { signal }).await;
+        let _ = running.control.send(ToWorker::Signal { signal });
     }
 }
 
@@ -353,8 +370,9 @@ fn tags_after(shared: &Shared, number: u64, generation: u64) -> (u64, Vec<Tag>) 
     (tags.last, new.map(|t| t.tag.clone()).collect())
 }
 
-/// Sends the tags in messages of a limited size.
-async fn send_tags(writer: &mut OwnedWriteHalf, tags: Vec<Tag>) -> io::Result<()> {
+/// The tags in messages of a limited size.
+fn tag_messages(tags: Vec<Tag>) -> Vec<ToWorker> {
+    let mut messages = vec![];
     let mut part = vec![];
     let mut size = 0;
     for tag in tags {
@@ -368,16 +386,35 @@ async fn send_tags(writer: &mut OwnedWriteHalf, tags: Vec<Tag>) -> io::Result<()
         };
         if size + length > TAGS_PER_MESSAGE && !part.is_empty() {
             let tags = std::mem::take(&mut part);
-            send(writer, &ToWorker::Tags { tags }).await?;
+            messages.push(ToWorker::Tags { tags });
             size = 0;
         }
         size += length;
         part.push(tag);
     }
-    if part.is_empty() {
-        return Ok(());
+    if !part.is_empty() {
+        messages.push(ToWorker::Tags { tags: part });
     }
-    send(writer, &ToWorker::Tags { tags: part }).await
+    messages
+}
+
+/// Writes messages to the worker until nobody has more or the worker is gone.
+fn write_all(mut writer: OwnedWriteHalf) -> mpsc::UnboundedSender<ToWorker> {
+    let (control, mut messages) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(message) = messages.recv().await {
+            if send(&mut writer, &message).await.is_err() {
+                return;
+            }
+        }
+    });
+    control
+}
+
+/// The exit code when the app ended the worker itself: neither a signal nor our `drain` did.
+fn ended_by_app(exit: &io::Result<ExitStatus>) -> Option<u8> {
+    let code = exit.as_ref().ok()?.code().filter(|code| *code != DRAINED)?;
+    Some(u8::try_from(code).unwrap_or(1))
 }
 
 async fn run(shared: Arc<Shared>, stop: CancellationToken) {
@@ -429,6 +466,14 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                 if shared.config.manual_signals && running.signal.is_some() {
                     set(&shared, State::Closed);
                     let code = exit.ok().map_or(1, exit_code);
+                    let after = AfterSignal::Exited(code);
+                    shared.after_signal.send_replace(Some(after));
+                    break;
+                }
+                if running.signal.is_some()
+                    && let Some(code) = ended_by_app(&exit)
+                {
+                    set(&shared, State::Closed);
                     let after = AfterSignal::Exited(code);
                     shared.after_signal.send_replace(Some(after));
                     break;
@@ -564,7 +609,9 @@ async fn start(
             }
         };
         let (last_tag, tags) = tags_after(shared, 0, generation);
-        send_tags(&mut writer, tags).await?;
+        for message in tag_messages(tags) {
+            send(&mut writer, &message).await?;
+        }
         send(&mut writer, &ToWorker::Start).await?;
         match receive(&mut reader).await? {
             Some(FromWorker::Ready) => Ok((reader, writer, pid, last_tag)),
@@ -593,7 +640,7 @@ async fn start(
             }),
             _sockets: sockets,
             child,
-            control,
+            control: write_all(control),
             signal: None,
             tags,
             messages: listen(shared, reader, generation),
@@ -644,6 +691,10 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
                 }
                 Ok(Some(FromWorker::Hello { .. } | FromWorker::Ready)) => {}
                 Ok(None) => return,
+                // The message arrived whole, so the next one is readable.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    log::error(format_args!("a message of the worker is not valid: {e}"));
+                }
                 Err(e) => {
                     return log::error(format_args!("the worker's control socket: {e}"));
                 }
@@ -654,16 +705,10 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
 
 /// Keeps the tag for the next worker. When a replaced worker sent it, the current one hears of it too.
 /// The other way round there is no message: a replaced worker only finishes the requests that it has.
+/// The last message wins, as in the one map of `next start`. The times in it do not tell the order:
+/// `expired` can be in the future.
 fn revalidated(shared: &Shared, tag: Tag, generation: u64) {
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
-    let latest = |tag: &Tag| {
-        let times = [tag.stale, tag.expired].into_iter().flatten();
-        times.fold(0.0, f64::max)
-    };
-    let known = tags.by_name.get(&tag.tag);
-    if known.is_some_and(|k| k.generation > generation && latest(&k.tag) > latest(&tag)) {
-        return;
-    }
     tags.last += 1;
     let number = tags.last;
     tags.by_name.insert(
@@ -701,9 +746,9 @@ async fn send(writer: &mut OwnedWriteHalf, message: &ToWorker) -> io::Result<()>
 
 async fn drain(mut running: Running, shared: &Shared) {
     let mut signal = shared.signal.subscribe();
-    pass_signal(&mut running, shared).await;
+    pass_signal(&mut running, shared);
     // An error means that the worker is gone already.
-    let _ = send(&mut running.control, &ToWorker::Drain).await;
+    let _ = running.control.send(ToWorker::Drain);
     let mut deadline = shared.deadline.subscribe();
     let late = async {
         let at = deadline.wait_for(Option::is_some).await.map(|at| *at);
@@ -715,13 +760,21 @@ async fn drain(mut running: Running, shared: &Shared) {
     tokio::pin!(late);
     loop {
         tokio::select! {
-            _ = running.child.wait() => return,
+            exit = running.child.wait() => {
+                if running.signal.is_some()
+                    && let Some(code) = ended_by_app(&exit)
+                {
+                    let after = AfterSignal::Exited(code);
+                    shared.after_signal.send_replace(Some(after));
+                }
+                return;
+            }
             () = &mut late => {
                 log::error(format_args!("the worker did not finish in time; stopping it now"));
                 let _ = running.child.kill().await;
                 return;
             }
-            Ok(()) = signal.changed() => pass_signal(&mut running, shared).await,
+            Ok(()) = signal.changed() => pass_signal(&mut running, shared),
         }
     }
 }
@@ -742,5 +795,34 @@ mod tests {
             seen.push(heap.start);
         }
         assert_eq!(seen, [256, 400, 400]);
+    }
+
+    fn tag(expired: f64) -> Tag {
+        Tag {
+            tag: "posts".to_owned(),
+            stale: None,
+            expired: Some(expired),
+        }
+    }
+
+    #[test]
+    fn cac_1_the_last_revalidation_wins_whichever_worker_made_it() {
+        let config = Config {
+            runtime: PathBuf::new(),
+            flags: vec![],
+            heap: None,
+            script: PathBuf::new(),
+            build: PathBuf::new(),
+            env: vec![],
+            start_timeout: Duration::ZERO,
+            manual_signals: false,
+        };
+        let shared = Shared::new(config, Box::new(|_| {}));
+        shared.latest.store(2, Ordering::Relaxed);
+        // The first one of the new worker ends in a year, the one of the old worker at once.
+        revalidated(&shared, tag(1000.0 + 31_536_000_000.0), 2);
+        revalidated(&shared, tag(6000.0), 1);
+        assert_eq!(*shared.late_tag.borrow(), 2);
+        assert_eq!(tags_after(&shared, 1, 2), (2, vec![tag(6000.0)]));
     }
 }

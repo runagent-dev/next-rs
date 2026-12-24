@@ -18,7 +18,13 @@ const samePagesBase = [
 describe('Pages Router apps', { concurrency: 3 }, () => {
   test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-base');
-    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), samePagesBase);
+    const servers = await Promise.all([nextStart(app), nextRs(app)]);
+    await compare(t, app, servers, samePagesBase);
+    // The API route names a page, not an address: no redirect applies.
+    for (const path of ['/kept/a', '/kept/a/', '/base/kept/a', '/base/kept/a/', '/kept/new', '/old', '/', '/base', '/nope', '/x.txt', '//kept/a']) {
+      const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, `/base/api/refresh/?path=${path}`)));
+      assert.deepEqual([b.status, b.body], [a.status, a.body], path);
+    }
   });
 
   test('BLD-1 RTE-3 an app of static pages, built by its own build script, equals next start', { skip, concurrency: 8 }, async (t) => {
@@ -33,7 +39,12 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
   test('RTE-3 CAC-1 custom error pages with data and paths with a timer equal next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-error');
     const paths = ['/', '/boom', '/500', '/_error', '/nope', '/isr/1', '/isr/%C3%A9%201', '/isr/2', '/_next/data/BUILD/isr/1.json', '/_next/data/BUILD/isr/%C3%A9%201.json', '/_next/data/BUILD/boom.json',
-      '/boom?cache=1', '/boom?text=1', '/_next/data/BUILD/isr/none.json'];
+      '/boom?cache=1', '/boom?text=1', '/_next/data/BUILD/isr/none.json',
+      '/index', '/index/about', '/index/live', '/index/index', '/index/index/about', '/index/index/live', '/_next/data/BUILD/index/live.json', '/_next/data/BUILD/index/index/live.json',
+      // The text in brackets is the parameter. (`next start` fails with 500 for `[id]`, the name in the
+      // route itself, which is no path of the page: 404 here.)
+      '/isr/%5Bslug%5D', '/_next/data/BUILD/isr/%5Bslug%5D.json',
+      '/index/made', '/_next/data/BUILD/index/made.json', '/_next/data/BUILD/index/index/made.json'];
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
     // Nothing is left to show. `next start` adds an ETag to the text.

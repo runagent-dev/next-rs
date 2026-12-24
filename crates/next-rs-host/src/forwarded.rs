@@ -68,15 +68,19 @@ const HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const PORT: HeaderName = HeaderName::from_static("x-forwarded-port");
 const PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
-/// Sets the headers that `next start` sets (`server/base-server.ts`), after it removes those of a
-/// client that is not a trusted proxy.
-pub fn set(headers: &mut HeaderMap, peer: SocketAddr, port: u16, trusted: &[Network]) {
+/// Removes the headers of a client that is not a trusted proxy.
+pub fn distrust(headers: &mut HeaderMap, peer: SocketAddr, trusted: &[Network]) {
     let ip = peer.ip().to_canonical();
     if !trusted.iter().any(|network| network.contains(ip)) {
         for name in [FOR, HOST, PORT, PROTO, header::FORWARDED] {
             headers.remove(name);
         }
     }
+}
+
+/// Sets the headers that `next start` sets (`server/base-server.ts`), after routing.
+pub fn set(headers: &mut HeaderMap, peer: SocketAddr, port: u16) {
+    let ip = peer.ip().to_canonical();
     // A proxy can add a line of its own instead of extending the one that the client sent. As bytes:
     // a client must not be able to break the list with other characters.
     let own = ip.to_string();
@@ -116,7 +120,9 @@ mod tests {
             .iter()
             .map(|n| n.parse().expect("network"))
             .collect();
-        set(&mut headers, peer.parse().expect("peer"), 3000, &trusted);
+        let peer = peer.parse().expect("peer");
+        distrust(&mut headers, peer, &trusted);
+        set(&mut headers, peer, 3000);
         headers
     }
 
@@ -153,7 +159,8 @@ mod tests {
             headers.append(FOR, HeaderValue::from_bytes(first).expect("value"));
             headers.append(FOR, HeaderValue::from_static("1.2.3.4"));
             let peer = "10.0.0.1:1".parse().expect("peer");
-            set(&mut headers, peer, 3000, &trusted);
+            distrust(&mut headers, peer, &trusted);
+            set(&mut headers, peer, 3000);
             let expected = [first, b", 1.2.3.4, 10.0.0.1"].concat();
             assert_eq!(headers.get_all(FOR).iter().count(), 1);
             assert_eq!(headers[FOR].as_bytes(), expected);

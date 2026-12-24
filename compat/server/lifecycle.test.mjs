@@ -204,6 +204,23 @@ describe('lifecycle', { concurrency: 4 }, () => {
     }
   });
 
+  test('RUN-1 an app that ends itself after a signal decides the exit code', { skip }, async () => {
+    for (const [clean, code] of [['now', 0], ['100', 3]]) {
+      const codes = await Promise.all([nextStart(dir), nextRs(dir)].map(async (starting) => {
+        const server = await starting;
+        await fetchRaw(server, `/api/on-signal?clean=${clean}`, { method: 'POST' });
+        let first;
+        const started = new Promise((resolve) => (first = resolve));
+        const slow = fetchRaw(server, '/slow', { onChunk: () => first() }).catch(() => {});
+        await started;
+        const exit = await server.stop();
+        await slow;
+        return exit;
+      }));
+      assert.deepEqual(codes, [code, code]);
+    }
+  });
+
   test('RUN-1 a signal for the whole cgroup while the worker starts loses no request', { skip }, async () => {
     const server = await nextRs(dir);
     const first = fetchRaw(server, '/dash');
@@ -285,10 +302,10 @@ describe('lifecycle', { concurrency: 4 }, () => {
   });
 
   /** A server whose worker lost its socket, with a request that keeps the old worker busy. */
-  async function withoutSocket(t, busy, build = dir) {
+  async function withoutSocket(t, busy, build = dir, args = []) {
     const temporary = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
     t.after(() => rmSync(temporary, { recursive: true, force: true }));
-    const server = await nextRs(build, { env: { TMPDIR: temporary } });
+    const server = await nextRs(build, { args, env: { TMPDIR: temporary } });
     await fetchRaw(server, '/dash');
     const open = busy(server);
     await pause(100);
@@ -324,6 +341,28 @@ describe('lifecycle', { concurrency: 4 }, () => {
     await server.stop();
     assert.match(server.log, /lost its socket/);
     assert.match(server.log, /work ends/);
+  });
+
+  test('RUN-1 a worker that hangs does not stop the server from stopping', { skip }, async (t) => {
+    // The old worker has more to tell than fits into the socket of the new one, which reads nothing.
+    const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/tags?n=600&size=1000&after=1500', { method: 'POST' }), dir, ['--drain-timeout', '1']);
+    await fetchRaw(server, '/dash');
+    const hangs = fetchRaw(server, '/api/spin', { method: 'POST' }).catch(() => {});
+    await late;
+    await pause(300);
+    const began = Date.now();
+    assert.equal(await server.stop(), STOPPED);
+    assert.ok(Date.now() - began < 5000);
+    await hangs;
+  });
+
+  test('CAC-1 a tag that is not a text does not hide the next ones', { skip }, async (t) => {
+    const server = await nextRs(copyBuild(t));
+    const time = async () => /t=\d+/.exec((await fetchRaw(server, '/time')).body)[0];
+    const old = await time();
+    await fetchRaw(server, '/api/odd-tag', { method: 'POST' });
+    await fetchRaw(server, '/api/revalidate?path=/time', { method: 'POST' });
+    assert.notEqual(await time(), old);
   });
 
   test('CAC-1 many long tags do not stop the next worker', { skip }, async () => {

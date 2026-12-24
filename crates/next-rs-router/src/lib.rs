@@ -9,6 +9,8 @@ mod destination;
 mod next_data;
 mod resolve;
 
+pub use destination::without_repeated_slashes;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -97,6 +99,7 @@ pub struct RouterConfig {
     ///   see the path as it is, so another would get past them.
     /// - A prerendered path of a dynamic route is found through its route, after the rewrites.
     /// - A rewrite can give a query parameter several values (`prepareDestination`).
+    /// - The case of a dynamic route counts, and cookies of several rules add up.
     /// - Conditions follow `matchHas` (`shared/lib/router/utils/prepare-destination.ts`).
     #[serde(default)]
     pub like_next_start: bool,
@@ -229,7 +232,9 @@ impl Router {
             return Err(RouterError::Middleware);
         }
         let flags = if routes.case_sensitive { "" } else { "i" };
-        let compile = |list: Vec<Route>| -> Result<Vec<Compiled>, RouterError> {
+        // `getRouteRegex`: the case of a route counts.
+        let dynamic_flags = if config.like_next_start { "" } else { flags };
+        let compile = |list: Vec<Route>, flags: &str| -> Result<Vec<Compiled>, RouterError> {
             list.into_iter()
                 .map(|route| {
                     let regex = Regex::with_flags(&route.source_regex, flags).map_err(|e| {
@@ -267,12 +272,12 @@ impl Router {
             files: config.files,
             prerendered: config.prerendered,
             normalize_next_data: routes.should_normalize_next_data,
-            before_middleware: compile(routes.before_middleware)?,
-            before_files: compile(routes.before_files)?,
-            after_files: compile(routes.after_files)?,
-            dynamic_routes: compile(routes.dynamic_routes)?,
-            on_match: compile(routes.on_match)?,
-            fallback: compile(routes.fallback)?,
+            before_middleware: compile(routes.before_middleware, flags)?,
+            before_files: compile(routes.before_files, flags)?,
+            after_files: compile(routes.after_files, flags)?,
+            dynamic_routes: compile(routes.dynamic_routes, dynamic_flags)?,
+            on_match: compile(routes.on_match, flags)?,
+            fallback: compile(routes.fallback, flags)?,
         })
     }
 }

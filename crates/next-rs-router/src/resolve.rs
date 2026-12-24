@@ -18,6 +18,8 @@ struct Matched {
     groups: Groups,
     /// The query that the author of a rewrite wrote in its destination.
     own_query: String,
+    /// The parameters it adds that are lists. One that takes no part leaves the request's own.
+    lists: Vec<String>,
 }
 
 /// How a list of rules ends (`processRoutes`).
@@ -69,6 +71,19 @@ impl State {
     }
 }
 
+/// Adds the headers of a rule, which replace those of earlier rules. In `next start` cookies add up.
+fn set_headers(headers: &mut HeaderMap, matched: &Matched, cookies_add_up: bool) {
+    for (name, value) in &matched.headers {
+        if cookies_add_up && name.eq_ignore_ascii_case("set-cookie") {
+            if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
+                headers.append(http::header::SET_COOKIE, value);
+            }
+        } else {
+            set_header(headers, name, value);
+        }
+    }
+}
+
 fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
     // A name or value that HTTP cannot carry throws in JavaScript; there is nothing to send.
     if let (Ok(name), Ok(value)) = (
@@ -99,14 +114,26 @@ fn match_route(
         Place::Anywhere
     };
     let to = rule.route.destination.as_deref();
+    let to = to.map(|to| match (&rule.route.added[..], rule.route.own_query) {
+        ([], _) | (_, None) => Cow::Borrowed(to),
+        (added, Some(own)) => destination::without_absent(to, own, added, &groups).into(),
+    });
+    let to = to.as_deref();
+    let is_redirect = to.is_none() && rule.route.status.is_some_and(|s| (300..400).contains(&s));
     let written = to.and_then(|to| Some(to.split_once('?')?.1));
-    let own_query: Vec<_> = written
-        .into_iter()
-        .flat_map(|query| query.split('&'))
-        .take(rule.route.own_query.unwrap_or(usize::MAX))
-        .collect();
+    let own = rule.route.own_query.unwrap_or(usize::MAX);
+    let pairs: Vec<_> = written.into_iter().flat_map(|q| q.split('&')).collect();
+    let (own_query, added) = pairs.split_at(own.min(pairs.len()));
+    let is_added = |name: &&String| {
+        let mut added = added.iter();
+        added.any(|pair| {
+            let first = url::form_urlencoded::parse(pair.as_bytes()).next();
+            first.is_some_and(|(key, _)| key == name.as_str())
+        })
+    };
     Some(Matched {
         own_query: fill(&own_query.join("&")),
+        lists: rule.route.lists.iter().filter(is_added).cloned().collect(),
         destination: to.map(|to| fill_in(to, place)),
         headers: rule
             .route
@@ -114,9 +141,11 @@ fn match_route(
             .iter()
             .flatten()
             .map(|(k, v)| {
-                let is_url = k.eq_ignore_ascii_case("location");
-                let place = if is_url { place } else { Place::Anywhere };
-                (fill(k), fill_in(v, place))
+                let is_location = is_redirect && k.eq_ignore_ascii_case("location");
+                if is_location && like_next_start {
+                    return (k.clone(), destination::redirect(v, &groups, &captures, url));
+                }
+                (fill(k), fill(v))
             })
             .collect(),
         groups,
@@ -183,6 +212,40 @@ impl Router {
         state.done(|_| {})
     }
 
+    /// The page that a path names by itself, without the rules of next.config: what the render server
+    /// does with a request that did not go through the router (`handleCatchallRenderRequest`), such as
+    /// that of `res.revalidate()`. The base path and a trailing slash may be there or not.
+    #[must_use]
+    pub fn page(&self, url: &Url, headers: &HeaderMap) -> Option<Target> {
+        let path = url.path();
+        let own = path.strip_prefix(&self.base_path);
+        let own = own.filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let own = own.unwrap_or(path);
+        let path = format!("{}{}", self.base_path, own.strip_suffix('/').unwrap_or(own));
+        let path = if path.is_empty() { "/" } else { &path };
+        let mut url = url.clone();
+        url.set_path(path);
+        let is_page = |name: &&String| {
+            !self.prerendered.contains_key(*name) && !self.files.values().any(|file| file == *name)
+        };
+        if let Some(pathname) = self.pathnames.get(path).filter(is_page) {
+            return Some(Target {
+                pathname: pathname.clone(),
+                url_pathname: path.to_owned(),
+                url,
+                route_matches: None,
+                lists: BTreeSet::new(),
+            });
+        }
+        let request = Request {
+            headers,
+            origin: url.origin(),
+            is_data: false,
+            rsc: None,
+        };
+        self.dynamic(&url, &request, None)
+    }
+
     /// `processRoutes`
     fn apply_rules(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
@@ -191,9 +254,7 @@ impl Router {
             else {
                 continue;
             };
-            for (name, value) in &matched.headers {
-                set_header(&mut state.headers, name, value);
-            }
+            set_headers(&mut state.headers, &matched, self.like_next_start);
             state.status = rule.route.status.or(state.status);
             if destination::is_redirect(rule.route.status, &matched.headers) {
                 if let Some(to) = &matched.destination {
@@ -204,13 +265,16 @@ impl Router {
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("location"));
                 if let Some((_, location)) = location.filter(|(_, v)| !v.is_empty()) {
-                    let location = destination::location_with_query(location, &state.url);
-                    set_header(&mut state.headers, "location", &location);
+                    // As `next start` does it, the location is complete.
+                    if !self.like_next_start {
+                        let location = destination::location_with_query(location, &state.url);
+                        set_header(&mut state.headers, "location", &location);
+                    }
                 }
                 return state.finish(|_| {});
             }
             if let Some(to) = &matched.destination
-                && let Some(done) = self.rewrite(state, to, rule, &matched, request)
+                && let Some(done) = self.rewrite(state, to, &matched, request)
             {
                 return done;
             }
@@ -233,7 +297,6 @@ impl Router {
         &self,
         state: &mut State,
         to: &str,
-        rule: &Compiled,
         matched: &Matched,
         request: &Request<'_>,
     ) -> Option<Flow> {
@@ -246,18 +309,7 @@ impl Router {
         }
         let after = destination::apply(&state.url, to, self.like_next_start);
         let before = std::mem::replace(&mut state.url, after);
-        for name in &rule.route.added {
-            // A parameter of the source that did not take part, such as `:a?`.
-            let is_empty = |(key, value): &(Cow<str>, Cow<str>)| key == name && value.is_empty();
-            if state.url.query_pairs().any(|pair| is_empty(&pair)) {
-                let kept = state.url.query_pairs().filter(|pair| !is_empty(pair));
-                let kept: Vec<_> = kept
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect();
-                state.url.query_pairs_mut().clear().extend_pairs(kept);
-            }
-        }
-        state.lists.extend(rule.route.lists.iter().cloned());
+        state.lists.extend(matched.lists.iter().cloned());
         // The client router shows the parameters of the page, not those of the address.
         if let Some(search) = &request.rsc {
             if before.path() != state.url.path() {
@@ -282,9 +334,7 @@ impl Router {
             else {
                 continue;
             };
-            for (name, value) in &matched.headers {
-                set_header(&mut state.headers, name, value);
-            }
+            set_headers(&mut state.headers, &matched, self.like_next_start);
             state.status = rule.route.status.or(state.status);
             let Some(to) = &matched.destination else {
                 continue;
@@ -292,7 +342,7 @@ impl Router {
             if destination::is_redirect(rule.route.status, &matched.headers) {
                 return self.redirect(state, to);
             }
-            if let Some(done) = self.rewrite(state, to, rule, &matched, request) {
+            if let Some(done) = self.rewrite(state, to, &matched, request) {
                 return done;
             }
             if let Some(target) = self.rewritten(&state.url, request) {
@@ -436,9 +486,7 @@ impl Router {
             if let Some(matched) =
                 match_route(rule, &target.url, request.headers, self.like_next_start)
             {
-                for (name, value) in &matched.headers {
-                    set_header(&mut resolution.headers, name, value);
-                }
+                set_headers(&mut resolution.headers, &matched, self.like_next_start);
             }
         }
         resolution.target = Some(target);
@@ -448,17 +496,7 @@ impl Router {
 /// `encodeURIPath` (`shared/lib/encode-uri-path.ts`)
 fn encode_uri_path(path: &str) -> String {
     /// What `encodeURIComponent` leaves as it is, and the slash.
-    const KEEP: &AsciiSet = &NON_ALPHANUMERIC
-        .remove(b'/')
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'.')
-        .remove(b'!')
-        .remove(b'~')
-        .remove(b'*')
-        .remove(b'\'')
-        .remove(b'(')
-        .remove(b')');
+    const KEEP: &AsciiSet = &destination::COMPONENT.remove(b'/');
     utf8_percent_encode(path, KEEP).to_string()
 }
 

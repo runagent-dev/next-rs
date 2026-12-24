@@ -15,7 +15,9 @@ import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { addTags, prepare, properError, watchRevalidation } from './next-internals.mjs';
 
-const PROTOCOL = 3;
+const PROTOCOL = 4;
+/** `DRAINED` in the same file: says that the server, not the app, ended this process. */
+const DRAINED = 94;
 /** `MAX_MESSAGE` in crates/next-rs-protocol/src/control.rs. */
 const MAX_MESSAGE = 16 * 1024 * 1024;
 const INVOKE_HEADER = 'x-next-rs';
@@ -177,7 +179,12 @@ function toQuery(pairs, lists) {
 
 /** `res.revalidate()` of an API route: asks for the page through the server, which knows the routes. */
 async function revalidate({ urlPath, headers, opts }) {
-  const { status, headers: answer } = await fetch(new URL(urlPath, process.env.__NEXT_PRIVATE_ORIGIN), { headers, redirect: 'manual' });
+  // `next start` redirects such a path. As a relative URL it would name another server, which would get
+  // the secret in the headers.
+  if (/\\|\/\//.test(urlPath.split('?', 1)[0])) throw new Error('Invalid response 308');
+  // `fetch` drops tabs and line ends, which would make such a path of `/<tab>/host`.
+  const path = urlPath.replace(/[\0-\x20]/g, encodeURIComponent);
+  const { status, headers: answer } = await fetch(process.env.__NEXT_PRIVATE_ORIGIN + path, { headers, redirect: 'manual' });
   if (answer.get('x-nextjs-cache') !== 'REVALIDATED' && status !== 200 && !(status === 404 && opts.unstable_onlyGenerated)) {
     throw new Error(`Invalid response ${status}`);
   }
@@ -260,7 +267,7 @@ async function drain() {
   // Before the background work, which a handler of the app may add to.
   await handled;
   while (background.size > 0) await Promise.all(background);
-  process.exit(0);
+  process.exit(DRAINED);
 }
 
 let buffer = Buffer.alloc(0);
@@ -278,7 +285,7 @@ control.on('data', (chunk) => {
   }
 });
 // Without its server, a worker has no purpose.
-control.on('close', () => process.exit(draining ? 0 : 1));
+control.on('close', () => process.exit(draining ? DRAINED : 1));
 control.on('error', (error) => {
   console.error(`next-rs worker: control socket: ${error.message}`);
   process.exit(1);

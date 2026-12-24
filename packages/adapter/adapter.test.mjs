@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { copy, unsupported } from './index.mjs';
+import { copy, rootOf, routingRules, unsupported } from './index.mjs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -88,6 +88,34 @@ test('BLD-3 a rewrite to another server and middleware are refused by name', () 
   assert.equal(found.length, 2);
   assert.match(found[0], /^next\.config rewrite \/ph\/:p\*: goes to another server/);
   assert.match(found[1], /^proxy: is middleware/);
+});
+
+test('RTE-1 a parameter from a condition has the name that next start gives it', () => {
+  // `getSafeParamName` in shared/lib/router/utils/prepare-destination.ts: only the letters of the key.
+  const rule = (has, destination) => {
+    const routing = { beforeMiddleware: [], beforeFiles: [{ source: '/a', has, destination }], afterFiles: [], fallback: [], dynamicRoutes: [] };
+    return routingRules(routing, {}).beforeFiles[0].destination;
+  };
+  const user = [{ type: 'header', key: 'x-user' }];
+  assert.equal(rule(user, '/b?x-user=$x-user'), '/b?xuser=$xuser');
+  // The build keeps the letters of the app here, and not in the condition.
+  assert.equal(rule(user, '/b?X-User=$X-User'), '/b?xuser=$xuser');
+  // The query of the app wins.
+  assert.equal(rule(user, '/b?xuser=me&x-user=$x-user'), '/b?xuser=me');
+  // No letters, no name.
+  assert.equal(rule([{ type: 'query', key: '1' }], '/b?1=$1'), '/b');
+  assert.equal(rule([{ type: 'query', key: 'id' }], '/b?id=$id'), '/b?id=$id');
+  // A condition with a value names nothing by its key.
+  assert.equal(rule([{ type: 'query', key: 'a1', value: 'x' }], '/b?a1=$a1'), '/b?a1=$a1');
+  assert.equal(rule(undefined, '/b?x-user=1'), '/b?x-user=1');
+});
+
+test('BLD-2 the files are copied from a folder that holds the app and what it traces', () => {
+  const root = (outputFileTracingRoot) => rootOf({ repoRoot: '/work/repo', config: { outputFileTracingRoot } });
+  assert.equal(root(undefined), '/work/repo');
+  assert.equal(root('/work/repo/apps/web'), '/work/repo');
+  assert.equal(root('/work'), '/work');
+  assert.equal(root('/work/other'), '/work');
 });
 
 test('BLD-2 links stay links, also before their target is there, as pnpm needs', () => {

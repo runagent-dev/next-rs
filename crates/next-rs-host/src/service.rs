@@ -89,6 +89,7 @@ struct Page<'a> {
     /// `false` for a page without data, which Next.js sends without cache headers.
     cached: bool,
     config_headers: &'a HeaderMap,
+    kind: Kind,
 }
 
 impl Service {
@@ -180,14 +181,21 @@ impl Service {
         if let Some(location) = without_repeated_slashes(&request) {
             return redirect(&location, StatusCode::PERMANENT_REDIRECT);
         }
-        forwarded::set(
-            request.headers_mut(),
-            peer,
-            self.settings.port,
-            &self.settings.trusted,
-        );
-
-        let resolution = self.router.resolve(&url, request.headers());
+        forwarded::distrust(request.headers_mut(), peer, &self.settings.trusted);
+        // The rules of next.config see the headers as they came.
+        let is_revalidation = self.manifest.preview_id.is_some()
+            && text(request.headers(), REVALIDATE) == self.manifest.preview_id.as_deref();
+        let resolution = if is_revalidation {
+            // `res.revalidate()` names a page. In `next start` no rule applies to its request, and only
+            // the server and the app know the ID.
+            Resolution {
+                target: self.router.page(&url, request.headers()),
+                ..Resolution::default()
+            }
+        } else {
+            self.router.resolve(&url, request.headers())
+        };
+        forwarded::set(request.headers_mut(), peer, self.settings.port);
         if let Some((location, status)) = &resolution.redirect {
             let status = StatusCode::from_u16(*status)?;
             return redirect(&relative(location, &url), status);
@@ -209,8 +217,7 @@ impl Service {
         if let (Some(status), Some(location)) =
             (resolution.status, resolution.headers.get(header::LOCATION))
         {
-            let location = with_request_query(location.to_str()?, &url);
-            return redirect(&location, StatusCode::from_u16(status)?);
+            return redirect(location.to_str()?, StatusCode::from_u16(status)?);
         }
         self.not_found(request, &resolution.headers).await
     }
@@ -247,15 +254,16 @@ impl Service {
             } => (*kind, run.as_ref(), page.as_ref(), route.as_deref()),
         };
 
-        rsc::mark(kind, &mut request);
-        let is_rsc = rsc::is_rsc(request.headers());
-        // Before `vary`, which can remove a header that the hash covers.
-        if is_rsc
+        // Before `vary`, which can remove a header that the hash covers. Only the header counts here, not
+        // a path that ends in `.rsc`.
+        if rsc::is_rsc(request.headers())
             && self.manifest.validate_rsc
             && let Some(location) = rsc::wrong_param(url, request.headers())
         {
             return temporary(&location, &resolution.headers);
         }
+        rsc::mark(kind, &mut request);
+        let is_rsc = rsc::is_rsc(request.headers());
         let mut headers = resolution.headers.clone();
         self.vary(url, kind, is_rsc, &mut headers, request.headers_mut());
         let may_be_action = rsc::may_be_action(request.method(), request.headers());
@@ -292,6 +300,7 @@ impl Service {
                 status,
                 cached: run.is_some(),
                 config_headers: &resolution.headers,
+                kind,
             };
             return self.page(page, &request).await;
         }
@@ -349,7 +358,9 @@ impl Service {
         }
         for (name, value) in config_headers {
             // `next start` keeps its own rule for files with a hash in the name.
-            if !(immutable && name == header::CACHE_CONTROL) {
+            if name == header::SET_COOKIE {
+                own.append(name, value.clone());
+            } else if !(immutable && name == header::CACHE_CONTROL) {
                 own.insert(name, value.clone());
             }
         }
@@ -443,11 +454,24 @@ impl Service {
             page
         };
         let data = format!("{base}/_next/data/{}{file}.json", self.manifest.build_id);
+        let html = [format!("{base}{page}"), data];
+        let outputs = &self.manifest.outputs;
+        let html = html.iter().filter_map(|name| outputs.get(name));
+        // Of the App Router: the whole data, and its segments.
+        let (whole, segments) = (
+            format!("{base}{file}.rsc"),
+            format!("{base}{file}.segments/"),
+        );
+        let data = &self.manifest.data;
+        let segments = data
+            .range(segments.clone()..)
+            .take_while(|(name, _)| name.starts_with(&segments));
+        let rsc = data.get(&whole).into_iter().chain(segments.map(|(_, o)| o));
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        for name in [format!("{base}{page}"), data] {
-            if let Some(Output::Prerender {
+        for output in html.chain(rsc) {
+            if let Output::Prerender {
                 page: Some(page), ..
-            }) = self.manifest.outputs.get(&name)
+            } = output
             {
                 checked.insert(page.file.clone(), false);
             }
@@ -482,6 +506,7 @@ impl Service {
             status,
             cached,
             config_headers,
+            kind,
         }: Page<'_>,
         request: &Request<Incoming>,
     ) -> Result<Response<Body>, Error> {
@@ -493,6 +518,14 @@ impl Service {
         let headers = response.headers_mut();
         headers.extend(config_headers.clone());
         copy_headers(&page.headers, headers)?;
+        if kind == Kind::AppRoute {
+            // `sendResponse` keeps what is set already, except of the headers that can have more values.
+            for (name, value) in config_headers {
+                if *name != header::VARY && *name != header::SET_COOKIE {
+                    headers.insert(name, value.clone());
+                }
+            }
+        }
         if page.bypass_token.is_some() && cookie(request.headers(), DRAFT_COOKIE).is_some() {
             // The cookie is of another build (`tryGetPreviewData`).
             for name in [DRAFT_COOKIE, "__next_preview_data"] {
@@ -565,24 +598,27 @@ impl Service {
             extend(response.headers_mut(), &config_headers);
             return Ok(response);
         }
-        let (run, page, is_app) = match &self.manifest.not_found {
-            Output::Function { run, kind } => (Some(run), None, kind.is_app()),
+        let (run, page, kind) = match &self.manifest.not_found {
+            Output::Function { run, kind } => (Some(run), None, *kind),
             Output::Prerender {
                 run, page, kind, ..
-            } => (run.as_ref(), page.as_ref(), kind.is_app()),
-            Output::Static { .. } => (None, None, false),
+            } => (run.as_ref(), page.as_ref(), *kind),
+            Output::Static { .. } => (None, None, Kind::Pages),
         };
         // The client router wants the RSC data of the page, which only the function makes.
         let is_rsc = rsc::is_rsc(headers);
+        // The not-found page can have a Server Action too, for example in the layout.
+        let must_run = is_rsc || rsc::may_be_action(request.method(), headers);
         if let Some(page) = page
             && (run.is_none()
-                || (!is_rsc && self.is_current(page, headers) && self.is_from_build(page).await))
+                || (!must_run && self.is_current(page, headers) && self.is_from_build(page).await))
         {
             let page = Page {
                 prerender: page,
                 status: Some(StatusCode::NOT_FOUND),
                 cached: run.is_some(),
                 config_headers: &config_headers,
+                kind,
             };
             return self.page(page, &request).await;
         }
@@ -592,7 +628,7 @@ impl Service {
                 "This page could not be found.",
             ));
         };
-        if is_app || is_rsc {
+        if kind.is_app() || is_rsc {
             config_headers.append(header::VARY, HeaderValue::from_static(VARY_RSC));
         }
         let invoke = Invoke {
@@ -673,8 +709,9 @@ fn copy_headers(from: &BTreeMap<String, Vec<String>>, to: &mut HeaderMap) -> Res
         let name = HeaderName::from_bytes(name.as_bytes())?;
         for (i, value) in values.iter().enumerate() {
             let value = HeaderValue::from_str(value)?;
-            if name == header::VARY {
-                // The value is a list, and a config header may have set one.
+            if name == header::VARY || name == header::LINK {
+                // The value is a list, and a config header may have set one. React makes a `link` for
+                // fonts and images, which `app-page-runtime` appends.
                 to.append(&name, value);
             } else if i == 0 && name != header::SET_COOKIE {
                 to.insert(&name, value);
@@ -714,13 +751,7 @@ fn without_repeated_slashes(request: &Request<Incoming>) -> Option<String> {
     if !path.contains("//") && !path.contains('\\') {
         return None;
     }
-    let mut out = String::with_capacity(path.len());
-    for c in path.chars() {
-        let c = if c == '\\' { '/' } else { c };
-        if !(c == '/' && out.ends_with('/')) {
-            out.push(c);
-        }
-    }
+    let mut out = next_rs_router::without_repeated_slashes(path);
     if let Some(query) = request.uri().query() {
         out.push('?');
         out.push_str(query);
@@ -753,27 +784,6 @@ fn rewritten_query(url: &Url, target: &Target) -> Option<Vec<(String, String)>> 
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect()
     })
-}
-
-/// Adds the query of the request to a redirect of `next.config` that has its own, as
-/// `prepareDestination` does. `@next/routing` keeps only the one of the destination.
-fn with_request_query(location: &str, url: &Url) -> String {
-    let Some((path, own)) = location.split_once('?') else {
-        return location.to_owned();
-    };
-    let (own, hash) = own
-        .split_once('#')
-        .map_or((own, None), |(q, h)| (q, Some(h)));
-    let own: Vec<_> = url::form_urlencoded::parse(own.as_bytes()).collect();
-    let before = url
-        .query_pairs()
-        .filter(|(key, _)| !own.iter().any(|(k, _)| k == key));
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(before)
-        .extend_pairs(&own)
-        .finish();
-    let hash = hash.map_or_default(|h| format!("#{h}"));
-    format!("{path}?{query}{hash}")
 }
 
 /// `location` as a path when it is on the same site, because we may not know our public address.

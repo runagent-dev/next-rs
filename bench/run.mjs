@@ -12,7 +12,7 @@ import { cpus, loadavg, release, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
-import { cpuList, order, percentile, table } from './lib/stats.mjs';
+import { cpuList, median, order, percentile, table } from './lib/stats.mjs';
 
 const exec = promisify(execFile);
 const self = fileURLToPath(import.meta.url);
@@ -117,16 +117,25 @@ async function measure(app, dir, system, seconds) {
       result.p50 = percentile(latencies, 50);
       result.p95 = percentile(latencies, 95);
     }
+    const samples = { pss: [], cgroup: [] };
     for (const users of USERS) {
       const before = cpu(child.pid);
-      const { latencies, inTime, errors: failed } = await load({ paths: mix, users, seconds }, GENERATORS);
+      const sampler = setInterval(() => {
+        try {
+          samples.pss.push(pss(child.pid));
+          samples.cgroup.push(cgroup(child.pid));
+        } catch {} // A process ended meanwhile.
+      }, 500);
+      const { latencies, inTime, errors: failed } = await load({ paths: mix, users, seconds }, GENERATORS).finally(() => clearInterval(sampler));
       errors += failed;
       result[`rps${users}`] = inTime / seconds;
       result[`p95at${users}`] = percentile(latencies, 95);
       result[`cpu${users}`] = (cpu(child.pid) - before) / latencies.length;
     }
-    result.pssActive = pss(child.pid);
-    result.cgroupActive = cgroup(child.pid);
+    if (samples.pss.length === 0) throw new Error(`${system}: no memory sample under load`);
+    result.pssActive = median(samples.pss);
+    result.pssPeak = Math.max(...samples.pss);
+    result.cgroupActive = scopes ? median(samples.cgroup) : undefined;
     await pause(5000);
     result.pssAfter = pss(child.pid);
     result.cgroupAfter = cgroup(child.pid);
@@ -149,7 +158,8 @@ function report({ about, results }) {
     `- ${about.runs} runs for each case, in turns, ${about.seconds} s for each load. Cells show the median, the range, and the median as a share of \`next start\`.`,
     `- Failed requests: ${failed.length === 0 ? 'none' : failed.map((r) => `${r.app} on ${r.system}: ${r.errors}`).join('; ')}.`,
     '',
-    part('Memory while busy (PERF-3), MiB of PSS', 'pssActive'),
+    part('Memory while busy (PERF-3), MiB of PSS, the median of samples each 0.5 s under load', 'pssActive'),
+    part('The highest of these samples, MiB of PSS', 'pssPeak'),
     part('Memory 5 s after the load (PERF-9), MiB of PSS', 'pssAfter'),
     part('Memory while busy as the cgroup counts it, with file cache, MiB', 'cgroupActive'),
     part('Memory 5 s after the load as the cgroup counts it, MiB', 'cgroupAfter'),

@@ -1,6 +1,7 @@
 //! Requests of the App Router client for RSC data instead of HTML.
 
-use http::{HeaderMap, Method};
+use http::{HeaderMap, HeaderValue, Method, Request};
+use next_rs_protocol::Kind;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
@@ -14,6 +15,17 @@ const PARAM: &str = "_rsc";
 
 pub fn is_rsc(headers: &HeaderMap) -> bool {
     text(headers, "rsc") == Some("1")
+}
+
+/// `handleRSCRequest` (`server/base-server.ts`): a path that ends in `.rsc` asks for RSC data too. The
+/// end stays a part of the path, so it names no other page.
+pub fn mark<T>(kind: Kind, request: &mut Request<T>) {
+    let path = request.uri().path();
+    // The build and the client use this case only.
+    if kind.is_app() && path.strip_suffix(".rsc").is_some() {
+        let one = HeaderValue::from_static("1");
+        request.headers_mut().insert("rsc", one);
+    }
 }
 
 /// `getIsPossibleServerAction` (`server/lib/server-action-request-meta.ts`): such a request reaches

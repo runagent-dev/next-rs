@@ -3,17 +3,21 @@
 //   node worker.mjs <build-dir> <http-socket> <control-socket>
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
-// { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query }.
-// `headers` and `query` are lists of [name, value]. The server removes any copy a client sent. Messages for the server go over <control-socket>:
+// { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
+// lists, params }. `headers` and `query` are lists of [name, value]; `lists` names the parameters of the
+// query that are lists. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { connect } from 'node:net';
+import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
-import { prepare, watchRevalidation } from './next-internals.mjs';
+import { addTags, prepare, properError, watchRevalidation } from './next-internals.mjs';
 
-const PROTOCOL = 2;
+const PROTOCOL = 3;
+/** `MAX_MESSAGE` in crates/next-rs-protocol/src/control.rs. */
+const MAX_MESSAGE = 16 * 1024 * 1024;
 const INVOKE_HEADER = 'x-next-rs';
 
 // The server decides when this process stops, also when a signal reaches the whole process group or
@@ -26,9 +30,24 @@ for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => signals.add(nam
  * already ran because the signal reached this process too.
  */
 function onSignal(name) {
-  // A moment later, because the same signal may be on its way.
-  setTimeout(() => signals.has(name) || process.emit(name, name), 50);
+  // Only our own listener: the app has none.
+  if (process.listenerCount(name) === 1) {
+    if (process.env.NEXT_MANUAL_SIG_HANDLE) send({ type: 'signal.unhandled' });
+    return;
+  }
+  handled = new Promise((resolve) => {
+    // A moment later, because the same signal may be on its way.
+    setTimeout(() => {
+      try {
+        if (!signals.has(name)) process.emit(name, name, constants.signals[name]);
+      } finally {
+        resolve();
+      }
+    }, 50);
+  });
 }
+/** Settles when the app has seen the last signal. */
+let handled;
 
 const [buildDir, httpSocket, controlSocket] = process.argv.slice(2).map((p) => resolve(p));
 const manifest = JSON.parse(readFileSync(join(buildDir, 'next-rs-manifest.json'), 'utf8'));
@@ -45,6 +64,7 @@ prepare(require);
 const control = connect(controlSocket);
 const send = (message) => {
   const body = Buffer.from(JSON.stringify(message));
+  if (body.length > MAX_MESSAGE) return console.error(`next-rs worker: a cache tag of ${body.length} bytes is too long to share`);
   const head = Buffer.alloc(4);
   head.writeUInt32BE(body.length);
   control.write(Buffer.concat([head, body]));
@@ -91,9 +111,9 @@ function sendPage(res, { run, page }) {
 async function render404(req, res) {
   const { run, page } = manifest.notFound;
   res.statusCode = 404;
-  // The client router wants the RSC data of the page, which only the handler makes.
-  if (run && (!page || req.headers.rsc === '1')) return invoke(run, req, res, {});
-  if (!page) return res.end('This page could not be found');
+  // The handler knows whether the version of the build is still the current one.
+  if (run) return invoke(run, req, res, {});
+  if (!page) return sendText(res, 'This page could not be found');
   sendPage(res, manifest.notFound);
 }
 
@@ -109,27 +129,72 @@ function isReadable(url) {
 }
 
 /** The page for an error that a handler threw (`renderToResponseImpl` in server/base-server.ts). */
-async function renderError(error, req, res) {
+async function renderError(thrown, req, res) {
+  const error = properError(require, thrown);
   const { run, own } = manifest.error;
   // A path that is not UTF-8 is an error of the client (`DecodeError`), whatever page it names.
   const isOurs = isReadable(req.url);
   res.statusCode = isOurs ? 500 : 400;
-  if (!isOurs) res.removeHeader('vary');
-  res.setHeader('cache-control', NO_STORE);
+  if (!isOurs) {
+    res.removeHeader('vary');
+    res.setHeader('cache-control', NO_STORE);
+  }
   const useOwn = own && isOurs;
   // `_error` runs also when it is not shown: its getInitialProps may report the error.
-  if (useOwn && run) await invoke(run, req, res, { invokeError: error, customErrorRender: true });
+  if (useOwn && run) {
+    try {
+      await invoke(run, req, res, { invokeError: error, customErrorRender: true });
+    } catch (second) {
+      // The page of the app may still work.
+      console.error(second);
+      if (res.headersSent) return res.destroy();
+    }
+  }
   if (useOwn && own.page) return sendPage(res, own);
   const handler = (useOwn && own.run) || run;
-  if (!handler) return res.end('Internal Server Error');
+  if (!handler) return sendText(res, 'Internal Server Error');
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });
 }
 
-/** As `url.parse(url, true).query`: a repeated name gives a list. */
-function toQuery(pairs) {
+function sendText(res, text) {
+  res.setHeader('content-type', 'text/plain');
+  res.end(text);
+}
+
+/**
+ * As `url.parse(url, true).query`: a repeated name gives a list. `lists` are parameters such as
+ * `:path*` of a rewrite, whose value has several segments or none.
+ */
+function toQuery(pairs, lists) {
   const query = Object.create(null);
-  for (const [name, value] of pairs) query[name] = name in query ? [query[name], value].flat() : value;
+  for (const [name, value] of pairs) {
+    if (lists.includes(name)) {
+      if (value !== '') query[name] = value.split('/');
+    } else query[name] = name in query ? [query[name], value].flat() : value;
+  }
   return query;
+}
+
+/** `res.revalidate()` of an API route: asks for the page through the server, which knows the routes. */
+async function revalidate({ urlPath, headers, opts }) {
+  const { status, headers: answer } = await fetch(new URL(urlPath, process.env.__NEXT_PRIVATE_ORIGIN), { headers, redirect: 'manual' });
+  if (answer.get('x-nextjs-cache') !== 'REVALIDATED' && status !== 200 && !(status === 404 && opts.unstable_onlyGenerated)) {
+    throw new Error(`Invalid response ${status}`);
+  }
+}
+
+/**
+ * Node writes a head and a complete body as one text. A header value with other letters than ASCII
+ * would arrive in the wrong encoding, so such a head goes first. The compression of `next start` does
+ * the same, so without it the values arrive as they do there.
+ */
+function sendHeadFirst(res) {
+  const { end } = res;
+  res.end = function (...args) {
+    const isPlain = (value) => /^[\0-\x7f]*$/.test(String(value));
+    if (!this.headersSent && !Object.values(this.getHeaders()).every(isPlain)) this.write(Buffer.alloc(0));
+    return end.apply(this, args);
+  };
 }
 
 /** What the server says about each request. A second handler, for an error page, needs it too. */
@@ -137,7 +202,7 @@ const metas = new WeakMap();
 
 async function invoke(file, req, res, meta) {
   const handler = await load(file);
-  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, ...metas.get(req), ...meta } });
+  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...metas.get(req), ...meta } });
 }
 
 /** Takes our message out of the request, so that the app never sees it. */
@@ -153,7 +218,8 @@ function takeMessage(req) {
 // The server limits the headers of clients. Its own message comes on top, and has no such limit.
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   try {
-    const { run, authority, status, headers, query } = takeMessage(req);
+    const { run, authority, status, headers, query, lists, params } = takeMessage(req);
+    if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
     if (status) res.statusCode = status;
     for (const [name, value] of headers) res.appendHeader(name, value);
@@ -161,7 +227,9 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
     const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}` };
     metas.set(req, meta);
-    await invoke(run, req, res, query ? { query: toQuery(query) } : {});
+    // The server says that it cannot decode a parameter.
+    if (params === false) throw new Error('Failed to decode a parameter of the path');
+    await invoke(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
   } catch (error) {
     console.error(error);
     if (res.headersSent) return res.destroy();
@@ -171,7 +239,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
       console.error(second);
       if (res.headersSent) return res.destroy();
       res.statusCode = 500;
-      res.end('Internal Server Error');
+      sendText(res, 'Internal Server Error');
     }
   }
 });
@@ -189,6 +257,8 @@ async function drain() {
   const closed = new Promise((resolve) => server.close(resolve));
   server.closeIdleConnections();
   await closed;
+  // Before the background work, which a handler of the app may add to.
+  await handled;
   while (background.size > 0) await Promise.all(background);
   process.exit(0);
 }
@@ -200,7 +270,7 @@ control.on('data', (chunk) => {
     const end = 4 + buffer.readUInt32BE(0);
     const message = JSON.parse(buffer.subarray(4, end).toString());
     buffer = buffer.subarray(end);
-    if (message.type === 'tags') revalidated.push(...message.tags);
+    if (message.type === 'tags') addTags(message.tags, revalidated);
     // The server connects many times at once when it wakes us. The system lowers the number to its own limit.
     if (message.type === 'start') server.listen({ path: httpSocket, backlog: 4096 }, () => send({ type: 'ready' }));
     if (message.type === 'signal') onSignal(message.signal);

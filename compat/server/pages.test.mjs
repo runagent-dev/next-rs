@@ -10,7 +10,9 @@ after(cleanup);
 const samePagesBase = [
   '/base/', '/base', '/', '/base/?a=1', '/base/about/', '/base/about', '/base/about/?x=1', '/base/post/a/b/', '/base/post/none/', '/base/home/ann/', '/base/home/ann/?a=1',
   '/base/old/', '/base/old', '/base/nope/', '/base/nope', '/nope', '/about/', '/base/404/', '/base/x.txt', '/x.txt', '/base/api/url/?q=1', '/base/api/url',
-  '/base/_next/data/BUILD/index.json?a=1', '/base/_next/data/BUILD/post/a.json', '/base/_next/data/BUILD/nope.json', '/base/index/', '/base//about/', '/base/boom/', '/base/500/', '/base/_next/data/BUILD/boom.json',
+  '/base/_next/data/BUILD/index.json?a=1', '/base/_next/data/BUILD/post/a.json', '/base/_next/data/BUILD/nope.json', '/base/index/', '/base//about/', '/base/boom/', '/base/500/',
+  '/base/p/a/', '/base/p/a/?id=zzz', '/base/p/%ff/', '/base/k/a/', '/base/k/b/?post-id=zzz', '/base/o/', '/base/o/x/y%20z/', '/base/any/', '/base/any/a/b/', '/base/home/caf%C3%A9/', '/b%61se/about/', '/b%61se/x.txt', '/base/%61bout/',
+  '/base/_next/data/BUILD/post/none.json', '/base/_next/data/BUILD/kept/a.json', '/base/_next/data/BUILD/boom.json',
 ].map((path) => ['GET', path]);
 
 describe('Pages Router apps', { concurrency: 3 }, () => {
@@ -22,7 +24,7 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
   test('BLD-1 RTE-3 an app of static pages, built by its own build script, equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-static');
     // `/made` exists only when the script of the app ran, not just `next build`.
-    const paths = ['/', '/?a=1', '/made', '/index', '/nope', '/boom', '/500', '/_next/static/nope.js', '/cdn/_next/static/nope.js', '/_next/static/service-worker/sw.js'];
+    const paths = ['/', '/?a=1', '/made', '/index', '/nope', '/boom', '/500', '/_next/static/nope.js', '/cdn/_next/static/nope.js', '/_next/static/service-worker/sw.js', '/_next/image?url=%2Fa.png&w=64&q=75'];
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
     assert.match((await fetchRaw(servers[1], '/made')).body, /made by the build script/);
@@ -30,8 +32,18 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
 
   test('RTE-3 CAC-1 custom error pages with data and paths with a timer equal next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-error');
-    const paths = ['/', '/boom', '/500', '/_error', '/nope', '/isr/1', '/isr/%C3%A9%201', '/isr/2', '/_next/data/BUILD/isr/1.json', '/_next/data/BUILD/isr/%C3%A9%201.json', '/_next/data/BUILD/boom.json'];
+    const paths = ['/', '/boom', '/500', '/_error', '/nope', '/isr/1', '/isr/%C3%A9%201', '/isr/2', '/_next/data/BUILD/isr/1.json', '/_next/data/BUILD/isr/%C3%A9%201.json', '/_next/data/BUILD/boom.json',
+      '/boom?cache=1', '/boom?text=1', '/_next/data/BUILD/isr/none.json'];
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
+    // Nothing is left to show. `next start` adds an ETag to the text.
+    const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, '/boom?report=1')));
+    assert.deepEqual([b.status, b.body, b.headers['content-type'], b.headers['cache-control']], [a.status, a.body, a.headers['content-type'], a.headers['cache-control']]);
+  });
+
+  test('RTE-3 the own page for errors shows also when nothing else renders', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/pages-own-500');
+    const paths = ['/', '/boom', '/?document=1', '/boom?document=1', '/boom?report=1', '/boom?cache=1', '/500'];
+    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), paths.map((path) => ['GET', path]));
   });
 });

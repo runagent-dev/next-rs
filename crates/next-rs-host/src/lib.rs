@@ -11,10 +11,11 @@ mod etag;
 mod files;
 mod forwarded;
 mod headers;
+mod params;
 mod proxy;
 mod rsc;
 mod server;
 mod service;
 
 pub use forwarded::{BadNetwork, Network};
-pub use server::{Options, Signal, serve};
+pub use server::{Options, serve};

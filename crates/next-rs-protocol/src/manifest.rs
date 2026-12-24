@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use next_rs_router::{Condition, RouterConfig, Routing};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 /// The manifest version that this server reads (BLD-4).
@@ -13,6 +14,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+// Each one is a setting of next.config.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Manifest {
     pub schema_version: u32,
     pub next_version: String,
@@ -31,6 +34,14 @@ pub struct Manifest {
     pub routing: Routing,
     /// By URL pathname, percent-encoded as in a request.
     pub outputs: BTreeMap<String, Output>,
+    /// The RSC data of pages, by the name that the build gives it. Not for URLs: `next start` knows
+    /// this data only by the headers of a request, and the rules for a page would not see it.
+    #[serde(default)]
+    pub data: BTreeMap<String, Output>,
+    /// Send `ETag` headers (`generateEtags` of next.config).
+    pub etags: bool,
+    /// The app wants `next/image`, which next-rs does not have yet.
+    pub images: bool,
 }
 
 /// What made an output.
@@ -80,6 +91,9 @@ pub enum Output {
         bypass_for: Vec<Condition>,
         /// Present when the server may send it without a worker.
         page: Option<Prerender>,
+        /// The dynamic route that this is a path of.
+        #[serde(default)]
+        route: Option<String>,
     },
 }
 
@@ -184,8 +198,9 @@ impl Manifest {
                 file: file.clone(),
             })
         };
+        let outputs = manifest.outputs.iter_mut().chain(&mut manifest.data);
         let not_found = (&String::from("not found"), &mut manifest.not_found);
-        for (name, output) in manifest.outputs.iter_mut().chain([not_found]) {
+        for (name, output) in outputs.chain([not_found]) {
             match output {
                 Output::Static { file, .. } => absolute(name, file)?,
                 // The worker finds `run` itself, so it stays relative.
@@ -213,7 +228,30 @@ impl Manifest {
         };
         let mut pathnames: BTreeSet<String> = self.outputs.keys().cloned().collect();
         pathnames.extend(self.outputs.iter().filter_map(with_slash));
+        let is_file = |(_, output): &(&String, &Output)| matches!(output, Output::Static { .. });
+        let files = self.outputs.iter().filter(is_file);
+        let prerendered = self
+            .outputs
+            .iter()
+            .filter_map(|(name, output)| match output {
+                Output::Prerender { route, .. } => Some((name.clone(), route.clone()?)),
+                _ => None,
+            });
         RouterConfig {
+            files: files
+                .filter_map(|(name, _)| {
+                    let plain = percent_decode_str(name).decode_utf8().ok()?;
+                    // The build does not encode the names of its own files.
+                    let is_ours = name.contains("/_next/static/");
+                    let plain = if is_ours {
+                        name.clone()
+                    } else {
+                        plain.into_owned()
+                    };
+                    Some((plain, name.clone()))
+                })
+                .collect(),
+            prerendered: prerendered.collect(),
             build_id: self.build_id.clone(),
             base_path: self.base_path.clone(),
             pathnames,

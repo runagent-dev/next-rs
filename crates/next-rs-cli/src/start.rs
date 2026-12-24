@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use next_rs_host::{Network, Options, Signal, serve};
+use next_rs_host::{Network, Options, serve};
 use next_rs_supervisor::{Config, Heap, log};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -146,7 +146,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
     };
     match start(args) {
-        Ok(signal) => ExitCode::from(signal.exit_code()),
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             log::error(format_args!("{e}"));
             ExitCode::FAILURE
@@ -169,7 +169,7 @@ fn raise_file_limit() {
     }
 }
 
-fn start(args: Args) -> Result<Signal, Box<dyn std::error::Error>> {
+fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     raise_file_limit();
     let build = args
         .build
@@ -208,6 +208,7 @@ fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Co
             .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
             .collect(),
         start_timeout: Duration::from_secs(30),
+        manual_signals: std::env::var_os("NEXT_MANUAL_SIG_HANDLE").is_some_and(|v| !v.is_empty()),
     }
 }
 

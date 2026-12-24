@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use regress::Match;
 use url::{Url, form_urlencoded};
 
@@ -29,6 +30,14 @@ impl Groups {
         }
     }
 
+    /// Whether a placeholder name means a group, and not a condition.
+    fn has(&self, key: &str) -> bool {
+        self.named.contains_key(key)
+            || key
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=self.numbered.len()).contains(&n))
+    }
+
     /// The value for a placeholder name: a group first, then a captured condition.
     fn get<'a>(&'a self, key: &str, captures: &'a Captures) -> Option<&'a str> {
         if let Ok(n) = key.parse::<usize>()
@@ -43,9 +52,24 @@ impl Groups {
     }
 }
 
+/// Where a filled text goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// As `@next/routing` fills everything: the value as it is.
+    Anywhere,
+    /// Into a URL. A value stays in its part of the URL and in its parameter: `prepareDestination`
+    /// fills each part on its own.
+    Url,
+}
+
+/// What would end the path that a value goes into. The value of a condition is plain text.
+const IN_PATH: &AsciiSet = &CONTROLS.add(b'?').add(b'\\');
+/// What would end the parameter or change in it: the page gets the value as the path has it.
+const IN_QUERY: &AsciiSet = &CONTROLS.add(b'&').add(b'+').add(b'#').add(b'%');
+
 /// `replaceDestination`: fills `$1` and `$name` in one pass, so that captured text such as `$2` is
 /// never filled again. The longest name wins; `$1` does not match in `$12`.
-pub fn replace(destination: &str, groups: &Groups, captures: &Captures) -> String {
+pub fn replace(destination: &str, groups: &Groups, captures: &Captures, place: Place) -> String {
     let mut keys: Vec<String> = captures.keys().cloned().collect();
     keys.extend((1..=groups.numbered.len()).map(|n| n.to_string()));
     keys.extend(groups.named.keys().cloned());
@@ -63,7 +87,17 @@ pub fn replace(destination: &str, groups: &Groups, captures: &Captures) -> Strin
             })
         });
         if let Some((key, value)) = key.and_then(|k| Some((k, groups.get(k, captures)?))) {
-            out.push_str(value);
+            // The question mark of the destination itself: that of a value is encoded.
+            let in_query = out.contains('?');
+            let encode = match (place, in_query, groups.has(key)) {
+                (Place::Anywhere, ..) | (_, false, true) => None,
+                (_, false, false) => Some(IN_PATH),
+                (_, true, _) => Some(IN_QUERY),
+            };
+            match encode {
+                Some(set) => out.extend(utf8_percent_encode(value, set)),
+                None => out.push_str(value),
+            }
             rest = &after[key.len()..];
         } else {
             out.push('$');
@@ -74,6 +108,16 @@ pub fn replace(destination: &str, groups: &Groups, captures: &Captures) -> Strin
     out
 }
 
+/// Whether a filled path has a segment that `Url` would resolve, such as `..` from the value of a
+/// condition. `next start` keeps it as text, which no route has.
+pub fn climbs(destination: &str) -> bool {
+    let path = destination.split(['?', '#']).next().unwrap_or_default();
+    path.split('/').any(|segment| {
+        let plain = segment.to_ascii_lowercase().replace("%2e", ".");
+        plain == "." || plain == ".."
+    })
+}
+
 /// `isExternalDestination`
 pub fn is_external(destination: &str) -> bool {
     destination.starts_with("http://") || destination.starts_with("https://")
@@ -82,7 +126,9 @@ pub fn is_external(destination: &str) -> bool {
 /// `applyDestination`, for a destination on this site: sets the path and merges the query.
 pub fn apply(url: &Url, destination: &str, repeat: bool) -> Url {
     let mut out = url.clone();
-    out.set_path(destination.split('?').next().unwrap_or_default());
+    // A `#` ends the path only when the text of a condition has one.
+    let end = if repeat { &['?', '#'][..] } else { &['?'] };
+    out.set_path(destination.split(end).next().unwrap_or_default());
     merge_query(&mut out, destination, repeat);
     out
 }

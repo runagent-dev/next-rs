@@ -1,5 +1,15 @@
-// Apps close their database connections and send their last telemetry in such a handler.
-export function POST() {
-  process.on('SIGTERM', () => console.log('the app saw SIGTERM'));
+// Apps close their database connections and send their last telemetry in such a handler. ?clean= waits
+// so many milliseconds and then exits with 3.
+export function POST(request) {
+  const clean = new URL(request.url).searchParams.get('clean');
+  for (const name of ['SIGTERM', 'SIGINT']) {
+    process.on(name, async (...args) => {
+      console.log(`the app saw ${args.join(' ')}`);
+      if (clean === null) return;
+      await new Promise((resolve) => setTimeout(resolve, Number(clean)));
+      console.log('the app is clean');
+      process.exit(3);
+    });
+  }
   return new Response('listening');
 }

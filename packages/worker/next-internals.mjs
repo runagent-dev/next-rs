@@ -1,5 +1,8 @@
 // The one place where the worker uses internals of Next.js (docs/prd.md, rule 3).
 
+/** `getProperError`: an error page gets an error, whatever the app threw. */
+export const properError = (require, thrown) => require('next/dist/lib/is-error').getProperError(thrown);
+
 /**
  * Sets the globals that every handler expects (`AsyncLocalStorage`, the crypto and date extensions).
  * The build traces this file into the output for adapters (build/adapter/build-complete.ts, 16.5.3),
@@ -15,9 +18,16 @@ export function prepare(require) {
 // which replaces the whole cache: that is CAC-3 and CAC-4, in Phase 3, and removes this file.
 
 let watched = false;
+/** Adds what another worker revalidated, once an app loaded the module. */
+let addEntry;
+
+export function addTags(tags, earlier) {
+  if (addEntry) for (const { tag, ...entry } of tags) addEntry(tag, entry);
+  else earlier.push(...tags);
+}
 
 /**
- * Adds the tags that earlier workers revalidated, then calls `onTag` for each new one. Does nothing
+ * Adds the tags that other workers revalidated, then calls `onTag` for each new one. Does nothing
  * until an app loads the module.
  */
 export function watchRevalidation(require, earlier, onTag) {
@@ -29,8 +39,9 @@ export function watchRevalidation(require, earlier, onTag) {
     return; // No output of this app uses it.
   }
   watched = true;
-  for (const { tag, ...entry } of earlier) manifest.set(tag, entry);
   const set = manifest.set;
+  addEntry = (tag, entry) => set.call(manifest, tag, entry);
+  addTags(earlier);
   manifest.set = function (tag, entry) {
     onTag(tag, entry);
     return set.call(this, tag, entry);

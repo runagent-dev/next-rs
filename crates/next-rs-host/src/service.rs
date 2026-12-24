@@ -20,7 +20,7 @@ use crate::body::{self, BadBody, Body, Error};
 use crate::forwarded::{self, Network};
 use crate::headers::{INVOKE, NO_STORE, cookie, remove_hop_by_hop, remove_internal, text};
 use crate::proxy::Proxy;
-use crate::{compress, etag, files, rsc};
+use crate::{compress, etag, files, params, rsc};
 
 /// `getCacheControlHeader` for a page that no timer revalidates.
 const ONE_YEAR: &str = "s-maxage=31536000";
@@ -29,6 +29,10 @@ const TAGS: &str = "x-next-cache-tags";
 /// `setVaryHeader` (`base-server.ts`).
 const VARY_RSC: &str =
     "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch";
+/// `clearPreviewData` (`server/api-utils/index.ts`)
+const FORGET: &str =
+    "Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None";
+const REVALIDATE: &str = "x-prerender-revalidate";
 const NEXT_URL: &str = "next-url";
 /// `http.maxHeaderSize` of Node, the limit of `next start`.
 const MAX_HEADER_SIZE: usize = 16 * 1024;
@@ -70,6 +74,10 @@ struct Invoke<'a> {
     headers: HeaderMap,
     /// The query after rewrites, when they changed it.
     query: Option<Vec<(String, String)>>,
+    /// The names in `query` whose value is a list, also with one value.
+    lists: Vec<String>,
+    /// The parameters of the dynamic route.
+    params: Option<Result<serde_json::Value, params::NotText>>,
     /// `_next/data` of a dynamic route or a page with `getStaticProps`.
     names_route: bool,
 }
@@ -110,8 +118,7 @@ impl Service {
         }
         let error_pages = ["/_error", "/_not-found"]
             .iter()
-            .flat_map(|page| [page.to_string(), format!("{page}.rsc")])
-            .map(|page| manifest.base_path.clone() + &page)
+            .map(|page| manifest.base_path.clone() + page)
             .collect();
         Self {
             manifest,
@@ -171,7 +178,7 @@ impl Service {
             return Ok(plain(StatusCode::BAD_REQUEST, "Bad Request"));
         };
         if let Some(location) = without_repeated_slashes(&request) {
-            return redirect(&location, StatusCode::PERMANENT_REDIRECT, &HeaderMap::new());
+            return redirect(&location, StatusCode::PERMANENT_REDIRECT);
         }
         forwarded::set(
             request.headers_mut(),
@@ -183,7 +190,7 @@ impl Service {
         let resolution = self.router.resolve(&url, request.headers());
         if let Some((location, status)) = &resolution.redirect {
             let status = StatusCode::from_u16(*status)?;
-            return redirect(&relative(location, &url), status, &resolution.headers);
+            return redirect(&relative(location, &url), status);
         }
         if let Some(external) = &resolution.external_rewrite {
             // `next-rs build` refuses such an app (BLD-3).
@@ -203,11 +210,7 @@ impl Service {
             (resolution.status, resolution.headers.get(header::LOCATION))
         {
             let location = with_request_query(location.to_str()?, &url);
-            return redirect(
-                &location,
-                StatusCode::from_u16(status)?,
-                &resolution.headers,
-            );
+            return redirect(&location, StatusCode::from_u16(status)?);
         }
         self.not_found(request, &resolution.headers).await
     }
@@ -222,39 +225,29 @@ impl Service {
     ) -> Result<Response<Body>, Error> {
         let status = resolution.status.map(StatusCode::from_u16).transpose()?;
         let readable = matches!(*request.method(), Method::GET | Method::HEAD);
-        let (kind, run, page) = match output {
+        let (kind, run, page, route) = match output {
             Output::Static {
                 file,
                 content_type,
                 immutable,
                 headers: extra,
             } => {
-                if !readable {
-                    let mut response = method_not_allowed();
-                    extend(response.headers_mut(), &resolution.headers);
-                    return Ok(response);
-                }
-                let (method, headers) = (request.method(), request.headers());
-                let mut response =
-                    files::send(method, headers, file, content_type, *immutable).await?;
-                let own = response.headers_mut();
-                if !resolution.headers.contains_key(header::CACHE_CONTROL) {
-                    copy_headers(extra, own)?;
-                }
-                for (name, value) in &resolution.headers {
-                    // `next start` keeps its own rule for files with a hash in the name.
-                    if !(*immutable && name == header::CACHE_CONTROL) {
-                        own.insert(name, value.clone());
-                    }
-                }
-                return Ok(response);
+                let headers = &resolution.headers;
+                return self
+                    .file(&request, headers, (file, content_type, *immutable, extra))
+                    .await;
             }
-            Output::Function { kind, run } => (*kind, Some(run), None),
+            Output::Function { kind, run } => (*kind, Some(run), None, None),
             Output::Prerender {
-                kind, run, page, ..
-            } => (*kind, run.as_ref(), page.as_ref()),
+                kind,
+                run,
+                page,
+                route,
+                ..
+            } => (*kind, run.as_ref(), page.as_ref(), route.as_deref()),
         };
 
+        rsc::mark(kind, &mut request);
         let is_rsc = rsc::is_rsc(request.headers());
         // Before `vary`, which can remove a header that the hash covers.
         if is_rsc
@@ -268,12 +261,16 @@ impl Service {
         let may_be_action = rsc::may_be_action(request.method(), request.headers());
         let bypass = self.bypass.get(name);
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
-        let is_prerender = matches!(output, Output::Prerender { .. });
+        let route = route.unwrap_or(name);
+        let is_data = request.uri().path().contains("/_next/data/");
         let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
         if read_only && !readable && !may_be_action {
             let mut response = method_not_allowed();
             extend(response.headers_mut(), &headers);
             return Ok(response);
+        }
+        if request.method() == Method::OPTIONS && matches!(kind, Kind::AppPage | Kind::Pages) {
+            return Ok(no_options(&headers));
         }
         // A page has data for RSC requests; the prerender of a route handler does not.
         let variant = if is_rsc && kind == Kind::AppPage && page.is_some() {
@@ -301,15 +298,83 @@ impl Service {
         let Some(run) = run else {
             return Ok(method_not_allowed());
         };
+        let revalidates = request.headers().contains_key(REVALIDATE);
+        let query = rewritten_query(url, target);
+        let lists = target.lists.iter();
+        let lists = lists.filter(|name| query.iter().flatten().any(|(k, _)| k == *name));
         let invoke = Invoke {
             run,
             status,
             headers,
-            query: rewritten_query(url, target),
-            names_route: (is_prerender || name.contains('['))
-                && request.uri().path().contains("/_next/data/"),
+            lists: lists.cloned().collect(),
+            query,
+            params: self.params(route, &target.url_pathname),
+            names_route: is_data && route.contains('['),
         };
-        self.invoke(request, invoke).await
+        let names_route = invoke.names_route;
+        let mut response = self.invoke(request, invoke).await?;
+        if revalidates {
+            self.replaced(name, response.headers());
+        }
+        if names_route
+            && response.status() == StatusCode::NOT_FOUND
+            && let Ok(page) = HeaderValue::from_str(self.page_of(route))
+        {
+            // The page for "not found" does not know it.
+            let headers = response.headers_mut();
+            headers.entry("x-nextjs-matched-path").or_insert(page);
+        }
+        Ok(response)
+    }
+
+    /// Sends a static file: its path, its type, whether its name has a hash, and its own headers.
+    async fn file(
+        &self,
+        request: &Request<Incoming>,
+        config_headers: &HeaderMap,
+        (file, content_type, immutable, extra): (&Path, &str, bool, &BTreeMap<String, Vec<String>>),
+    ) -> Result<Response<Body>, Error> {
+        let (method, headers) = (request.method(), request.headers());
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            let mut response = method_not_allowed();
+            extend(response.headers_mut(), config_headers);
+            return Ok(response);
+        }
+        let etags = self.manifest.etags;
+        let mut response =
+            files::send(method, headers, file, content_type, immutable, etags).await?;
+        let own = response.headers_mut();
+        if !config_headers.contains_key(header::CACHE_CONTROL) {
+            copy_headers(extra, own)?;
+        }
+        for (name, value) in config_headers {
+            // `next start` keeps its own rule for files with a hash in the name.
+            if !(immutable && name == header::CACHE_CONTROL) {
+                own.insert(name, value.clone());
+            }
+        }
+        Ok(response)
+    }
+
+    /// A pathname without the base path and without the address of `_next/data`.
+    fn page_of<'a>(&self, pathname: &'a str) -> &'a str {
+        let path = pathname
+            .strip_prefix(&self.manifest.base_path)
+            .unwrap_or(pathname);
+        path.strip_prefix("/_next/data/")
+            .and_then(|rest| rest.strip_prefix(&self.manifest.build_id))
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .unwrap_or(path)
+    }
+
+    /// The parameters that the path gives a dynamic route. The handler can find them itself, but not
+    /// for every path that a rewrite leads to.
+    fn params(
+        &self,
+        route: &str,
+        path: &str,
+    ) -> Option<Result<serde_json::Value, params::NotText>> {
+        params::of(self.page_of(route), self.page_of(path))
     }
 
     /// `setVaryHeader` (`base-server.ts`). The handlers leave it to the server.
@@ -335,7 +400,7 @@ impl Service {
     }
 
     fn prerender(&self, pathname: &str) -> Option<&Prerender> {
-        match self.manifest.outputs.get(pathname)? {
+        match self.manifest.data.get(pathname)? {
             Output::Prerender { page, .. } => page.as_ref(),
             _ => None,
         }
@@ -343,8 +408,10 @@ impl Service {
 
     /// Whether the build's version still answers: no draft mode, and nothing revalidated it.
     fn is_current(&self, page: &Prerender, headers: &HeaderMap) -> bool {
-        if page.bypass_token.is_some()
-            && cookie(headers, DRAFT_COOKIE) == page.bypass_token.as_deref()
+        // Draft mode, or `res.revalidate()` in an API route.
+        let token = page.bypass_token.as_deref();
+        if token.is_some()
+            && (cookie(headers, DRAFT_COOKIE) == token || text(headers, REVALIDATE) == token)
         {
             return false;
         }
@@ -360,6 +427,31 @@ impl Service {
                 .flatten()
                 .flat_map(|tags| tags.split(','))
                 .any(|tag| revalidated.contains(tag))
+    }
+
+    /// The worker made a page again because an API route asked for it. The page has no cache tag that
+    /// could say so, and its HTML and its data changed together.
+    fn replaced(&self, name: &str, headers: &HeaderMap) {
+        if text(headers, "x-nextjs-cache") != Some("REVALIDATED") {
+            return;
+        }
+        let base = &self.manifest.base_path;
+        let page = self.page_of(name);
+        let file = if page.is_empty() || page == "/" {
+            "/index"
+        } else {
+            page
+        };
+        let data = format!("{base}/_next/data/{}{file}.json", self.manifest.build_id);
+        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        for name in [format!("{base}{page}"), data] {
+            if let Some(Output::Prerender {
+                page: Some(page), ..
+            }) = self.manifest.outputs.get(&name)
+            {
+                checked.insert(page.file.clone(), false);
+            }
+        }
     }
 
     /// Whether the file is still the one that the build wrote. An earlier run of the server may have
@@ -401,6 +493,13 @@ impl Service {
         let headers = response.headers_mut();
         headers.extend(config_headers.clone());
         copy_headers(&page.headers, headers)?;
+        if page.bypass_token.is_some() && cookie(request.headers(), DRAFT_COOKIE).is_some() {
+            // The cookie is of another build (`tryGetPreviewData`).
+            for name in [DRAFT_COOKIE, "__next_preview_data"] {
+                let forget = format!("{name}=; {FORGET}");
+                headers.append(header::SET_COOKIE, HeaderValue::from_str(&forget)?);
+            }
+        }
         if cached {
             headers.insert("x-nextjs-cache", HeaderValue::from_static("HIT"));
             headers
@@ -432,9 +531,14 @@ impl Service {
     /// `router-server.ts`, at the end of `handleRequest`.
     async fn not_found(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         config_headers: &HeaderMap,
     ) -> Result<Response<Body>, Error> {
+        if let Output::Function { kind, .. } | Output::Prerender { kind, .. } =
+            &self.manifest.not_found
+        {
+            rsc::mark(*kind, &mut request);
+        }
         let headers = request.headers();
         let path = request.uri().path();
         let within = |prefix: &str| path.strip_prefix(prefix).filter(|p| p.starts_with('/'));
@@ -450,7 +554,7 @@ impl Service {
             text(headers, "sec-fetch-dest"),
             Some(dest) if !matches!(dest, "document" | "iframe" | "frame" | "embed" | "object" | "empty")
         );
-        if path == format!("{}/_next/image", self.manifest.base_path) {
+        if self.manifest.images && path == format!("{}/_next/image", self.manifest.base_path) {
             return Ok(plain(
                 StatusCode::NOT_IMPLEMENTED,
                 "next-rs does not optimize images yet. Set images.unoptimized in next.config.",
@@ -471,7 +575,8 @@ impl Service {
         // The client router wants the RSC data of the page, which only the function makes.
         let is_rsc = rsc::is_rsc(headers);
         if let Some(page) = page
-            && !(is_rsc && run.is_some())
+            && (run.is_none()
+                || (!is_rsc && self.is_current(page, headers) && self.is_from_build(page).await))
         {
             let page = Page {
                 prerender: page,
@@ -495,6 +600,8 @@ impl Service {
             status: Some(StatusCode::NOT_FOUND),
             headers: config_headers,
             query: None,
+            lists: vec![],
+            params: None,
             names_route: false,
         };
         self.invoke(request, invoke).await
@@ -527,6 +634,9 @@ impl Service {
             "status": invoke.status.map(|s| s.as_u16()),
             "headers": headers,
             "query": invoke.query,
+            "lists": invoke.lists,
+            // `false`: they cannot be decoded.
+            "params": invoke.params.map(|p| p.unwrap_or(false.into())),
             "authority": self.settings.authority,
         });
         let message = utf8_percent_encode(&message.to_string(), ESCAPE).to_string();
@@ -675,16 +785,12 @@ fn relative(location: &Url, url: &Url) -> String {
     }
 }
 
-/// A redirect with the address as its body, as `next start` sends it.
-fn redirect(
-    location: &str,
-    status: StatusCode,
-    config_headers: &HeaderMap,
-) -> Result<Response<Body>, Error> {
+/// A redirect with the address as its body, as `next start` sends it. The headers of next.config do
+/// not go with it (`resolve-routes.ts`).
+fn redirect(location: &str, status: StatusCode) -> Result<Response<Body>, Error> {
     let mut response = Response::new(body::full(location.to_owned()));
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.extend(config_headers.clone());
     headers.insert(header::LOCATION, HeaderValue::from_str(location)?);
     if status == StatusCode::PERMANENT_REDIRECT {
         // Old browsers do not know 308.
@@ -731,6 +837,14 @@ fn closing(status: StatusCode) -> Response<Body> {
     *response.status_mut() = status;
     let close = HeaderValue::from_static("close");
     response.headers_mut().insert(header::CONNECTION, close);
+    response
+}
+
+/// `base-server.ts`: only a route handler can answer OPTIONS.
+fn no_options(config_headers: &HeaderMap) -> Response<Body> {
+    let mut response = Response::new(body::empty());
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    extend(response.headers_mut(), config_headers);
     response
 }
 

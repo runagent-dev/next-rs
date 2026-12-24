@@ -3,10 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Both sides must speak the same version; the worker says it in `ready`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
-/// A longer message is a broken peer, not a message: the messages of this version are small.
-pub const MAX_MESSAGE: u32 = 1024 * 1024;
+/// A longer message is a broken peer, not a message. An app chooses the length of its cache tags.
+pub const MAX_MESSAGE: u32 = 16 * 1024 * 1024;
 
 /// A cache tag that the app revalidated, as Next.js keeps it (`TagManifestEntry` in
 /// `server/lib/incremental-cache/tags-manifest.external.ts`). The times are milliseconds since 1970.
@@ -31,12 +31,15 @@ pub enum FromWorker {
     /// The app revalidated a cache tag (`revalidateTag`, `revalidatePath`).
     #[serde(rename = "cache.revalidateTag")]
     RevalidateTag(Tag),
+    /// The app has no handler of its own for the signal, so nothing in it will end the worker.
+    #[serde(rename = "signal.unhandled")]
+    SignalUnhandled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ToWorker {
-    /// What earlier workers of this server revalidated: a new one must not serve it.
+    /// What other workers of this server revalidated: this one must not serve it.
     #[serde(rename = "tags")]
     Tags { tags: Vec<Tag> },
     /// Accept requests.
@@ -83,11 +86,11 @@ mod tests {
     fn run_1_messages_have_a_length_prefix_and_a_type() {
         let bytes = encode(&ToWorker::Drain).expect("encodes");
         assert_eq!(bytes, b"\x00\x00\x00\x10{\"type\":\"drain\"}");
-        let hello = decode(br#"{"type":"hello","protocol":2,"pid":7}"#).expect("decodes");
+        let hello = decode(br#"{"type":"hello","protocol":3,"pid":7}"#).expect("decodes");
         assert_eq!(
             hello,
             FromWorker::Hello {
-                protocol: 2,
+                protocol: 3,
                 pid: 7
             }
         );

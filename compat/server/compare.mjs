@@ -46,10 +46,11 @@ export function assertSame(ours, theirs, name) {
 
 /** Reviewed differences of one request, by its method and path. */
 const IGNORED_FOR = {
-  // The router reads the stale time only from RSC data, and that comes from the function.
-  ...Object.fromEntries(['GET /nope', 'HEAD /nope', 'GET /old/none', 'GET /500', 'GET /_error', 'GET /words/none', 'GET /words/x/y', 'GET /%2e%2e/%2e%2e/etc/passwd', 'GET /..%2f..%2fetc/passwd'].map((k) => [k, ['x-nextjs-stale-time']])),
-  // An address that nobody uses. We send it as any other missing page.
-  'GET /_not-found': ['x-nextjs-stale-time', 'cache-control'],
+  // `next start` finds a page under such a spelling and then has no route for it. We send the answer for
+  // any missing page, which no cache may keep.
+  ...Object.fromEntries(['/priv%61te', '/d%61sh', '/pl%61in', '/ap%69/echo', '/favicon%2Eico', '/robots%2Etxt', '/_next/data/BUILD/leg%61cy.json', '/base/%61bout/', '/_not-found'].map((path) => [`GET ${path}`, ['cache-control']])),
+  // The client router loads the page again after a 404, whatever it says.
+  'GET /_next/data/BUILD/isr/none.json': ['x-nextjs-matched-path'],
 };
 
 /** What the client router sends with `next-url: /`. */

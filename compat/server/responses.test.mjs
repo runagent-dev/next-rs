@@ -58,6 +58,29 @@ const same = [
   ['GET', '/old/4?nxtPid=x&nxtIid=x'], ['GET', '/api/hello', { 'transfer-encoding': 'chunked', 'content-type': 'text/plain' }, 'body of a GET'],
   ['GET', '/legacy?a=1'], ['GET', '/old/2'], ['GET', '/old/none'], ['GET', '/api/hello?a=1'], ['POST', '/api/hello', { 'content-type': 'application/json' }, '{"a":[1]}'],
   ['GET', '/_next/data/BUILD/legacy.json?a=1'], ['GET', '/_next/data/BUILD/old/1.json'], ['GET', '/_next/data/BUILD/old/3.json'],
+  // Another spelling of a page would get past the rules for it. Only files have some.
+  ...['/priv%61te', '/d%61sh', '/pl%61in', '/ap%69/echo', '/w%6Frds/a%20b', '/w%6Frds/caf%C3%A9', '/docs/%61', '/docs/%6Eew', '/favicon%2Eico', '/robots%2Etxt', '/hi%2Etxt', '/deep/%61%20b.svg', '/deep/a%2520b.svg',
+    '/_next/data/BUILD/leg%61cy.json', '/_next/data/BUILD/old/%31.json', '/_next/d%61ta/BUILD/old/1.json'].map((path) => ['GET', path]),
+  ['GET', '/private'], ['GET', '/private', { cookie: 'session=1' }],
+  // The names that the build gives to RSC data are not addresses.
+  ...['/private.rsc', '/dash.rsc', '/index.rsc', '/plain.rsc', '/legacy.rsc', '/api/echo.rsc', '/api/item/1.rsc', '/blog/x.rsc', '/files/b.rsc', '/old/1.rsc', '/docs/a.rsc'].map((path) => ['GET', `${path}?_rsc`]),
+  // Conditions of next.config.
+  ...['q=xadminx', 'q=a&q=admin', 'q=admin&q=a', 'q=admin&q=', 'q=', 'either=a', 'either=ax', 'either=xb', 'either=xa', 'any=1&any=', 'any='].map((query) => ['GET', `/api/item/1?${query}`]),
+  ...['admin', 'xadmin'].flatMap((role) => [['GET', '/api/item/1', { 'x-role': role }], ['GET', '/api/item/1', { cookie: `role=${role}` }]]),
+  ...['role=admin; role=b', 'role=b; role=admin', 'role=%61dmin', 'role = admin', 'role="admin"', 'role', 'role='].map((cookie) => ['GET', '/api/item/1', { cookie }]),
+  ['GET', '/api/item/1', { cookie: ['a=1', 'role=admin'] }], ['GET', '/api/item/1', { 'x-role': ['admin', 'b'] }],
+  ['GET', '/api/item/1', { host: 'xapp.test' }], ['GET', '/api/item/1', { host: 'APP.test:80' }],
+  // What a rewrite does with the text of a request.
+  ...['a', '../echo', '%252e%252e/echo', '..%5Cecho', '.%09./echo', '%23x', 'x%3Fq', 'a/b', 'caf%C3%A9', '%26a=b'].map((id) => ['GET', `/one?id=${id}`]),
+  ...['/rest', '/rest/x', '/rest/x/y%20z/caf%C3%A9', '/rest/x?p=1', '/maybe/x', '/maybe/1/x', '/ask/a&b=c', '/ask/a+b', '/ask/caf%C3%A9', '/ask/%23'].map((path) => ['GET', path]),
+  ...['/r/9?_rsc', '/r/9?_rsc&a=1', '/start?_rsc', '/ask/me?_rsc', '/start?_rsc=wrong'].map((path) => ['GET', path, RSC]),
+  // Methods.
+  ...['POST', 'PUT', 'DELETE', 'OPTIONS', 'HEAD'].flatMap((method) => ['/api/static', '/api/shared/a', '/docs/a', '/dash', '/plain', '/legacy'].map((path) => [method, path])),
+  // Statuses of prerendered pages, and of their data.
+  ...['/status/404', '/status/307'].flatMap((path) => [['GET', path], ['GET', `${path}?_rsc`, RSC]]),
+  // The cookie of an older build.
+  ...['/docs/a', '/old/1', '/robots.txt', '/plain'].map((path) => ['GET', path, { cookie: '__prerender_bypass=wrong' }]),
+  ['GET', '/api/static'], ['GET', '/api/shared/a'], ['GET', '/manifest.webmanifest'], ['GET', '/linked.txt'], ['GET', '/api/latin'], ['GET', '/kept'], ['GET', '/_next/data/BUILD/kept.json'],
   // next.config.
   ['GET', '/go/5?a=1'], ['GET', '/r/9?a=1'], ['GET', '/start'], ['GET', '/many?a=0&c=4'],
   // Not found, and paths to clean.
@@ -69,6 +92,11 @@ const same = [
 
 test('RTE-1 RTE-2 RTE-3 responses equal those of next start', { skip, concurrency: 8 }, async (t) => {
   await compare(t, dir, [theirs, ours], same);
+});
+
+test('RTE-1 the data of a part of a page has no address', { skip }, async () => {
+  const all = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/index.segments/_tree.segment.rsc?_rsc')));
+  assert.deepEqual(all.map((r) => r.status), [404, 404]);
 });
 
 test('RTE-2 a missing page as RSC data is the not-found page', { skip }, async () => {

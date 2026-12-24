@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Request, Response, Uri, header};
-use hyper::body::{Body as _, Incoming};
+use hyper::body::{Body as _, Frame, Incoming, SizeHint};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -102,7 +103,47 @@ impl Write for Socket {
     }
 }
 
-type Http = Client<Connect, Body>;
+/// A body that comes back when nobody read it: a request whose connection fails goes to the next
+/// worker, whole.
+struct Returning {
+    body: Option<Body>,
+    read: bool,
+    back: Arc<Mutex<Option<Body>>>,
+}
+
+impl Drop for Returning {
+    fn drop(&mut self) {
+        if !self.read {
+            *self.back.lock().unwrap_or_else(PoisonError::into_inner) = self.body.take();
+        }
+    }
+}
+
+impl hyper::body::Body for Returning {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        self.read = true;
+        match &mut self.body {
+            Some(body) => Pin::new(body).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.as_ref().map_or_default(Body::size_hint)
+    }
+}
+
+type Http = Client<Connect, Returning>;
 
 /// Whether the socket of the worker is not there any more.
 fn is_missing(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -161,24 +202,34 @@ impl Proxy {
             .path_and_query(target)
             .build()?;
         // A worker that just crashed may still count as ready for a moment. Nothing was sent when
-        // the connection fails, so a request without a body can try the next worker.
-        let mut retries = if body.is_end_stream() { 3 } else { 0 };
+        // the connection fails, so the request can try the next worker.
+        let mut retries = 3;
         let mut body = body::request(body, deadline);
         loop {
             let worker = self.supervisor.worker().await?;
-            let request = Request::from_parts(parts.clone(), body);
+            let back = Arc::new(Mutex::new(None));
+            let returning = Returning {
+                body: Some(body),
+                read: false,
+                back: Arc::clone(&back),
+            };
+            let request = Request::from_parts(parts.clone(), returning);
             match self.client(&worker).request(request).await {
                 Ok(response) => {
                     let (mut parts, body) = response.into_parts();
                     remove_hop_by_hop(&mut parts.headers);
                     return Ok(Response::from_parts(parts, body::incoming(body)));
                 }
-                Err(e) if e.is_connect() && retries > 0 => {
+                Err(e) if e.is_connect() => {
                     if is_missing(&e) {
                         self.supervisor.lost(worker.generation);
                     }
+                    let unread = back.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    match unread {
+                        Some(unread) if retries > 0 => body = unread,
+                        _ => return Err(e.into()),
+                    }
                     retries -= 1;
-                    body = body::empty();
                     sleep(Duration::from_millis(20)).await;
                 }
                 Err(e) => return Err(e.into()),

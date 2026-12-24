@@ -1,13 +1,14 @@
 //! `resolveRoutes` (`resolve-routes.ts`), without middleware and i18n.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
 
 use crate::conditions::{check_has, check_missing};
-use crate::destination::{self, Groups, is_external};
+use crate::destination::{self, Groups, Place, is_external};
 use crate::{Compiled, Resolution, Router, Target};
 
 /// What a rule does to a URL that it matches (`matchRoute`).
@@ -15,6 +16,8 @@ struct Matched {
     destination: Option<String>,
     headers: Vec<(String, String)>,
     groups: Groups,
+    /// The query that the author of a rewrite wrote in its destination.
+    own_query: String,
 }
 
 /// How a list of rules ends (`processRoutes`).
@@ -28,13 +31,19 @@ struct Request<'a> {
     headers: &'a HeaderMap,
     origin: url::Origin,
     is_data: bool,
+    /// A request for RSC data hears of rewrites. Holds its search.
+    rsc: Option<String>,
 }
+
+const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
+const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
 
 /// The state that rules change.
 struct State {
     url: Url,
     headers: HeaderMap,
     status: Option<u16>,
+    lists: BTreeSet<String>,
 }
 
 impl State {
@@ -54,6 +63,7 @@ impl State {
             url: self.url.clone(),
             headers: std::mem::take(&mut self.headers),
             status: self.status,
+            lists: std::mem::take(&mut self.lists),
         };
         Flow::Done(Box::new(state.done(change)))
     }
@@ -69,22 +79,45 @@ fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
     }
 }
 
-fn match_route(rule: &Compiled, url: &Url, headers: &HeaderMap) -> Option<Matched> {
+fn match_route(
+    rule: &Compiled,
+    url: &Url,
+    headers: &HeaderMap,
+    like_next_start: bool,
+) -> Option<Matched> {
     let path = url.path();
     let groups = Groups::new(&rule.regex.find(path)?, path);
     let captures = check_has(&rule.has, url, headers)?;
     if !check_missing(&rule.missing, url, headers) {
         return None;
     }
-    let fill = |text: &str| destination::replace(text, &groups, &captures);
+    let fill_in = |text: &str, place| destination::replace(text, &groups, &captures, place);
+    let fill = |text: &str| fill_in(text, Place::Anywhere);
+    let place = if like_next_start {
+        Place::Url
+    } else {
+        Place::Anywhere
+    };
+    let to = rule.route.destination.as_deref();
+    let written = to.and_then(|to| Some(to.split_once('?')?.1));
+    let own_query: Vec<_> = written
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .take(rule.route.own_query.unwrap_or(usize::MAX))
+        .collect();
     Some(Matched {
-        destination: rule.route.destination.as_deref().map(fill),
+        own_query: fill(&own_query.join("&")),
+        destination: to.map(|to| fill_in(to, place)),
         headers: rule
             .route
             .headers
             .iter()
             .flatten()
-            .map(|(k, v)| (fill(k), fill(v)))
+            .map(|(k, v)| {
+                let is_url = k.eq_ignore_ascii_case("location");
+                let place = if is_url { place } else { Place::Anywhere };
+                (fill(k), fill_in(v, place))
+            })
             .collect(),
         groups,
     })
@@ -109,11 +142,14 @@ impl Router {
             headers,
             origin: url.origin(),
             is_data: self.is_data_url(url),
+            rsc: (self.like_next_start && headers.get("rsc").is_some_and(|v| v == "1"))
+                .then(|| url.query().unwrap_or_default().to_owned()),
         };
         let mut state = State {
             url: url.clone(),
             headers: HeaderMap::new(),
             status: None,
+            lists: BTreeSet::new(),
         };
         if request.is_data {
             self.normalize_data(&mut state.url);
@@ -127,7 +163,8 @@ impl Router {
             self.denormalize_data(&mut state.url);
         }
         if let Some(target) = self.exact(&state, &request) {
-            return state.done(|r| self.set_target(r, target, &request));
+            let lists = std::mem::take(&mut state.lists);
+            return state.done(|r| self.set_target(r, Target { lists, ..target }, &request));
         }
         if request.is_data {
             self.normalize_data(&mut state.url);
@@ -137,7 +174,8 @@ impl Router {
             return *resolution;
         }
         if let Some(target) = self.dynamic(&state.url, &request, None) {
-            return state.done(|r| self.set_target(r, target, &request));
+            let lists = std::mem::take(&mut state.lists);
+            return state.done(|r| self.set_target(r, Target { lists, ..target }, &request));
         }
         if let Flow::Done(resolution) = self.apply_rewrites(&self.fallback, &mut state, &request) {
             return *resolution;
@@ -148,7 +186,9 @@ impl Router {
     /// `processRoutes`
     fn apply_rules(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
-            let Some(matched) = match_route(rule, &state.url, request.headers) else {
+            let Some(matched) =
+                match_route(rule, &state.url, request.headers, self.like_next_start)
+            else {
                 continue;
             };
             for (name, value) in &matched.headers {
@@ -170,7 +210,7 @@ impl Router {
                 return state.finish(|_| {});
             }
             if let Some(to) = &matched.destination
-                && let Some(done) = self.rewrite(state, to, request)
+                && let Some(done) = self.rewrite(state, to, rule, &matched, request)
             {
                 return done;
             }
@@ -189,12 +229,44 @@ impl Router {
     }
 
     /// Rewrites the URL. Returns the end of routing when the destination is another site.
-    fn rewrite(&self, state: &mut State, to: &str, request: &Request<'_>) -> Option<Flow> {
+    fn rewrite(
+        &self,
+        state: &mut State,
+        to: &str,
+        rule: &Compiled,
+        matched: &Matched,
+        request: &Request<'_>,
+    ) -> Option<Flow> {
         if is_external(to) {
             let url = Url::parse(to).ok();
             return Some(state.finish(|r| r.external_rewrite = url));
         }
-        state.url = destination::apply(&state.url, to, self.like_next_start);
+        if self.like_next_start && destination::climbs(to) {
+            return Some(state.finish(|_| {}));
+        }
+        let after = destination::apply(&state.url, to, self.like_next_start);
+        let before = std::mem::replace(&mut state.url, after);
+        for name in &rule.route.added {
+            // A parameter of the source that did not take part, such as `:a?`.
+            let is_empty = |(key, value): &(Cow<str>, Cow<str>)| key == name && value.is_empty();
+            if state.url.query_pairs().any(|pair| is_empty(&pair)) {
+                let kept = state.url.query_pairs().filter(|pair| !is_empty(pair));
+                let kept: Vec<_> = kept
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                state.url.query_pairs_mut().clear().extend_pairs(kept);
+            }
+        }
+        state.lists.extend(rule.route.lists.iter().cloned());
+        // The client router shows the parameters of the page, not those of the address.
+        if let Some(search) = &request.rsc {
+            if before.path() != state.url.path() {
+                set_header(&mut state.headers, REWRITTEN_PATH, state.url.path());
+            }
+            if *search != matched.own_query {
+                set_header(&mut state.headers, REWRITTEN_QUERY, &matched.own_query);
+            }
+        }
         if state.url.origin() != request.origin {
             let url = state.url.clone();
             return Some(state.finish(|r| r.external_rewrite = Some(url)));
@@ -205,7 +277,9 @@ impl Router {
     /// The `afterFiles` and `fallback` loops: each rewrite is followed by a look at the outputs.
     fn apply_rewrites(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
-            let Some(matched) = match_route(rule, &state.url, request.headers) else {
+            let Some(matched) =
+                match_route(rule, &state.url, request.headers, self.like_next_start)
+            else {
                 continue;
             };
             for (name, value) in &matched.headers {
@@ -218,11 +292,12 @@ impl Router {
             if destination::is_redirect(rule.route.status, &matched.headers) {
                 return self.redirect(state, to);
             }
-            if let Some(done) = self.rewrite(state, to, request) {
+            if let Some(done) = self.rewrite(state, to, rule, &matched, request) {
                 return done;
             }
             if let Some(target) = self.rewritten(&state.url, request) {
-                return state.finish(|r| self.set_target(r, target, request));
+                let lists = std::mem::take(&mut state.lists);
+                return state.finish(|r| self.set_target(r, Target { lists, ..target }, request));
             }
         }
         Flow::Continue
@@ -234,7 +309,7 @@ impl Router {
         if request.is_data {
             self.denormalize_data(&mut checked);
         }
-        let exact = self.output_named(checked.path()).cloned();
+        let exact = self.output_named(&checked).cloned();
         let required = exact.as_deref().filter(|p| !is_template(p));
         self.dynamic(&checked, request, required).or_else(|| {
             exact.map(|pathname| Target {
@@ -242,6 +317,7 @@ impl Router {
                 url_pathname: checked.path().to_owned(),
                 url: checked,
                 route_matches: None,
+                lists: BTreeSet::new(),
             })
         })
     }
@@ -254,11 +330,14 @@ impl Router {
     ) -> impl Iterator<Item = Matched> + 'a {
         self.dynamic_routes
             .iter()
-            .filter_map(move |rule| match_route(rule, url, request.headers))
+            .filter_map(move |rule| match_route(rule, url, request.headers, self.like_next_start))
     }
 
     /// `checkDynamicRoutes`, and the last look at dynamic routes in `resolveRoutes`.
     fn dynamic(&self, url: &Url, request: &Request<'_>, required: Option<&str>) -> Option<Target> {
+        if self.like_next_start {
+            return self.dynamic_or_prerendered(url, request, required);
+        }
         self.dynamic_matches(url, request).find_map(|matched| {
             let pathname = destination_path(&matched, url).to_owned();
             (self.pathnames.contains(&pathname) && required.is_none_or(|r| r == pathname))
@@ -266,23 +345,73 @@ impl Router {
         })
     }
 
-    /// The output that a path of a request names.
-    fn output_named(&self, path: &str) -> Option<&String> {
+    /// The same, with the prerender for this path when the first route that matches has one.
+    fn dynamic_or_prerendered(
+        &self,
+        url: &Url,
+        request: &Request<'_>,
+        required: Option<&str>,
+    ) -> Option<Target> {
+        let path = url.path();
+        let known = as_the_build_names(path.strip_suffix('/').unwrap_or(path))
+            .and_then(|name| self.prerendered.get_key_value(&name));
+        self.dynamic_routes.iter().find_map(|rule| {
+            rule.regex.find(path)?;
+            let to = rule.route.destination.as_deref().unwrap_or(path);
+            let route = to.split('?').next().unwrap_or_default();
+            if !self.pathnames.contains(route) || required.is_some_and(|r| r != route) {
+                return None;
+            }
+            if let Some((name, _)) = known.filter(|(_, of)| *of == route) {
+                // The build gives a route that has no other paths a condition. It is not about this one.
+                return Some(Target {
+                    pathname: name.clone(),
+                    url_pathname: path.to_owned(),
+                    url: url.clone(),
+                    route_matches: None,
+                    lists: BTreeSet::new(),
+                });
+            }
+            let matched = match_route(rule, url, request.headers, true)?;
+            Some(target(url, &matched, route.to_owned()))
+        })
+    }
+
+    /// The output that the path of a request names.
+    fn output_named(&self, url: &Url) -> Option<&String> {
+        let path = url.path();
         let exact = self.pathnames.get(path);
-        if exact.is_some() || !self.like_next_start {
+        if !self.like_next_start {
             return exact;
         }
-        let (named, encoded) = other_encodings(path)?;
-        // The name of a dynamic route is not a path that a request can ask for.
-        let is_path = |name: &&String| !is_template(name);
-        let find = |name: &str| self.pathnames.get(name).filter(is_path);
-        find(&named).or_else(|| find(&encoded))
+        let name = path.strip_suffix('/').unwrap_or(path);
+        exact
+            .filter(|_| !self.prerendered.contains_key(name))
+            .or_else(|| self.file(path))
+    }
+
+    /// `getItem` for files. It knows a file by its encoded name, and looks for the path as it is,
+    /// decoded and encoded.
+    fn file(&self, path: &str) -> Option<&String> {
+        let decode = |text: &str| {
+            let text = percent_decode_str(text).decode_utf8().ok();
+            text.map(Cow::into_owned)
+        };
+        path.strip_prefix(&self.base_path)?;
+        let decoded = decode(path)?;
+        let twice = decode(&decoded);
+        let candidates = [Some(&decoded), twice.as_ref()].into_iter().flatten();
+        candidates.into_iter().find_map(|plain| {
+            let pathname = self.files.get(plain)?;
+            let encoded = encode_uri_path(plain);
+            (path == encoded || decoded == encoded || path == plain).then_some(pathname)
+        })
     }
 
     /// The URL names an output. A dynamic route that leads to the same output adds its matches.
     fn exact(&self, state: &State, request: &Request<'_>) -> Option<Target> {
         let url = &state.url;
-        let exact = self.output_named(url.path())?;
+        let exact = self.output_named(url)?;
         let from_dynamic = self.dynamic_matches(url, request).find_map(|matched| {
             let pathname = destination_path(&matched, url).to_owned();
             if self.pathnames.contains(&pathname) {
@@ -297,13 +426,16 @@ impl Router {
             url_pathname: url.path().to_owned(),
             url: url.clone(),
             route_matches: None,
+            lists: BTreeSet::new(),
         }))
     }
 
     /// Sets the target and the headers of `onMatch` rules (`applyOnMatchHeaders`).
     fn set_target(&self, resolution: &mut Resolution, target: Target, request: &Request<'_>) {
         for rule in &self.on_match {
-            if let Some(matched) = match_route(rule, &target.url, request.headers) {
+            if let Some(matched) =
+                match_route(rule, &target.url, request.headers, self.like_next_start)
+            {
                 for (name, value) in &matched.headers {
                     set_header(&mut resolution.headers, name, value);
                 }
@@ -313,20 +445,11 @@ impl Router {
     }
 }
 
-/// The same path as the build names a prerender (`escapePathDelimiters(segment, true)`), and as the
-/// adapter names a public file. `None` when the path is not UTF-8.
-fn other_encodings(path: &str) -> Option<(String, String)> {
-    /// What `encodeURI` leaves as it is, without `?` and `#`.
-    const ENCODE: &AsciiSet = &NON_ALPHANUMERIC
-        .remove(b';')
-        .remove(b',')
+/// `encodeURIPath` (`shared/lib/encode-uri-path.ts`)
+fn encode_uri_path(path: &str) -> String {
+    /// What `encodeURIComponent` leaves as it is, and the slash.
+    const KEEP: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'/')
-        .remove(b':')
-        .remove(b'@')
-        .remove(b'&')
-        .remove(b'=')
-        .remove(b'+')
-        .remove(b'$')
         .remove(b'-')
         .remove(b'_')
         .remove(b'.')
@@ -336,12 +459,16 @@ fn other_encodings(path: &str) -> Option<(String, String)> {
         .remove(b'\'')
         .remove(b'(')
         .remove(b')');
+    utf8_percent_encode(path, KEEP).to_string()
+}
+
+/// The path as the build names a prerender (`escapePathDelimiters(segment, true)`). `None` when it is
+/// not UTF-8.
+fn as_the_build_names(path: &str) -> Option<String> {
     let mut named = String::with_capacity(path.len());
-    let mut encoded = String::with_capacity(path.len());
     for (i, segment) in path.split('/').enumerate() {
         if i > 0 {
             named.push('/');
-            encoded.push('/');
         }
         let segment = percent_decode_str(segment).decode_utf8().ok()?;
         for (at, c) in segment.char_indices() {
@@ -361,14 +488,8 @@ fn other_encodings(path: &str) -> Option<(String, String)> {
                 named.push(c);
             }
         }
-        // A `/` that was encoded does not separate segments.
-        encoded.push_str(
-            &utf8_percent_encode(&segment, ENCODE)
-                .to_string()
-                .replace('/', "%2F"),
-        );
     }
-    Some((named, encoded))
+    Some(named)
 }
 
 fn destination_path<'a>(matched: &'a Matched, url: &'a Url) -> &'a str {
@@ -392,29 +513,28 @@ fn target(url: &Url, matched: &Matched, pathname: String) -> Target {
         url_pathname: url.path().to_owned(),
         url: resolved,
         route_matches: Some(numbered.chain(named).collect::<BTreeMap<_, _>>()),
+        lists: BTreeSet::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_template, other_encodings};
+    use super::{as_the_build_names, is_template};
 
-    /// The names are from `escapePathDelimiters(value, true)` and `encodeURI` of Node.
+    /// The names are from `escapePathDelimiters(value, true)` of Node.
     #[test]
-    fn rte_1_other_encodings_of_a_path() {
-        for (path, named, encoded) in [
-            ("/a/caf%C3%A9", "/a/café", "/a/caf%C3%A9"),
-            ("/a%20b", "/a b", "/a%20b"),
-            ("/a%2fb", "/a%2Fb", "/a%2Fb"),
-            ("/a%252fb", "/a%252fb", "/a%252fb"),
-            ("/100%25", "/100%", "/100%25"),
-            ("/%5Bx%5D", "/[x]", "/%5Bx%5D"),
-            ("/[x].txt", "/[x].txt", "/%5Bx%5D.txt"),
+    fn rte_1_a_path_as_the_build_names_it() {
+        for (path, named) in [
+            ("/a/caf%C3%A9", "/a/café"),
+            ("/a%20b", "/a b"),
+            ("/a%2fb", "/a%2Fb"),
+            ("/a%252fb", "/a%252fb"),
+            ("/100%25", "/100%"),
+            ("/%5Bx%5D", "/[x]"),
         ] {
-            let expected = Some((named.to_owned(), encoded.to_owned()));
-            assert_eq!(other_encodings(path), expected, "{path}");
+            assert_eq!(as_the_build_names(path).as_deref(), Some(named), "{path}");
         }
-        assert_eq!(other_encodings("/%ff"), None);
+        assert_eq!(as_the_build_names("/%ff"), None);
     }
 
     #[test]

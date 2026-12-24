@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+percent-encoding = "2"
 next-rs-router = { path = "../next-rs-router" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -53,6 +53,16 @@ pub struct Route {
     pub missing: Vec<Condition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// Of a rewrite: how many parameters its author wrote in the destination. The build adds those of
+    /// the source behind them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_query: Option<usize>,
+    /// Of a rewrite: the parameters that the build added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// Those of them that are lists (`:path*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
 }
 
 /// The `routing` object of `onBuildComplete`, in the order Next.js applies it.
@@ -82,11 +92,20 @@ pub struct RouterConfig {
     /// Do as `next start` does where `@next/routing` differs from it. The goldens of
     /// `@next/routing` leave it off.
     ///
-    /// - An output is also found by another encoding of its path (`getItem` in
-    ///   `server/lib/router-utils/filesystem.ts`): the build names prerenders `/blog/café`.
+    /// - A file is also found by some other encodings of its path (`getItem` in
+    ///   `server/lib/router-utils/filesystem.ts`). A page has one spelling: the rules of next.config
+    ///   see the path as it is, so another would get past them.
+    /// - A prerendered path of a dynamic route is found through its route, after the rewrites.
     /// - A rewrite can give a query parameter several values (`prepareDestination`).
+    /// - Conditions follow `matchHas` (`shared/lib/router/utils/prepare-destination.ts`).
     #[serde(default)]
     pub like_next_start: bool,
+    /// The pathnames that are files, by their decoded form.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    /// The prerendered paths of dynamic routes, each with the pathname of its route.
+    #[serde(default)]
+    pub prerendered: BTreeMap<String, String>,
 }
 
 /// Why a build's routing cannot be used.
@@ -120,6 +139,8 @@ pub struct Target {
     pub url: Url,
     /// `routeMatches`: the groups of the dynamic route, by number and by name.
     pub route_matches: Option<BTreeMap<String, String>>,
+    /// The parameters of the query that are lists, whatever their number of values.
+    pub lists: BTreeSet<String>,
 }
 
 /// `ResolveRoutesResult`. With no target, redirect, rewrite or status, nothing matched (404).
@@ -174,6 +195,8 @@ pub struct Router {
     base_path: String,
     pathnames: BTreeSet<String>,
     like_next_start: bool,
+    files: BTreeMap<String, String>,
+    prerendered: BTreeMap<String, String>,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
     before_files: Vec<Compiled>,
@@ -218,7 +241,13 @@ impl Router {
                     let compiled = |list: &[Condition]| {
                         list.iter()
                             .cloned()
-                            .map(conditions::Compiled::new)
+                            .map(|c| {
+                                if config.like_next_start {
+                                    conditions::Compiled::like_next_start(c)
+                                } else {
+                                    conditions::Compiled::new(c)
+                                }
+                            })
                             .collect()
                     };
                     Ok(Compiled {
@@ -235,6 +264,8 @@ impl Router {
             base_path: config.base_path,
             pathnames: config.pathnames,
             like_next_start: config.like_next_start,
+            files: config.files,
+            prerendered: config.prerendered,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware)?,
             before_files: compile(routes.before_files)?,

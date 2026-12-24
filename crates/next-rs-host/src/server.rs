@@ -13,9 +13,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use next_rs_protocol::Manifest;
 use next_rs_router::Router;
-use next_rs_supervisor::{Supervisor, log};
+use next_rs_supervisor::{AfterSignal, Supervisor, log};
 use tokio::net::TcpListener;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal as UnixSignal, SignalKind, signal};
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -40,15 +40,14 @@ pub struct Options {
 
 /// The signal that stopped the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Signal {
+enum Signal {
     Interrupt,
     Terminate,
 }
 
 impl Signal {
     /// `128 + signal`, as `next start` exits (`server/lib/start-server.ts`).
-    #[must_use]
-    pub fn exit_code(self) -> u8 {
+    fn exit_code(self) -> u8 {
         match self {
             Self::Interrupt => 130,
             Self::Terminate => 143,
@@ -59,6 +58,47 @@ impl Signal {
         match self {
             Self::Interrupt => "SIGINT",
             Self::Terminate => "SIGTERM",
+        }
+    }
+}
+
+struct Signals {
+    terminate: UnixSignal,
+    interrupt: UnixSignal,
+    /// `NEXT_MANUAL_SIG_HANDLE`
+    manual: bool,
+    drain_timeout: Duration,
+    /// The signal that the app handles now, and how long it may take.
+    asked: Option<(Signal, Instant)>,
+}
+
+impl Signals {
+    /// Waits until the server has to stop, and gives its exit code. The caller may drop the future and
+    /// ask again.
+    async fn next(&mut self, supervisor: &Supervisor) -> u8 {
+        loop {
+            let asked = self.asked;
+            let app = async {
+                let Some((signal, until)) = asked else {
+                    return std::future::pending().await;
+                };
+                match timeout_at(until, supervisor.after_signal()).await {
+                    Ok(AfterSignal::Exited(code)) => code,
+                    Ok(AfterSignal::Unhandled) | Err(_) => signal.exit_code(),
+                }
+            };
+            let signal = tokio::select! {
+                _ = self.terminate.recv() => Signal::Terminate,
+                _ = self.interrupt.recv() => Signal::Interrupt,
+                code = app => return code,
+            };
+            supervisor.signal(signal.name());
+            // Without a worker there is no app that could do anything.
+            if !self.manual || supervisor.current().is_none() {
+                return signal.exit_code();
+            }
+            let until = Instant::now() + self.drain_timeout;
+            self.asked.get_or_insert((signal, until));
         }
     }
 }
@@ -91,16 +131,24 @@ fn own_address(hostname: &str, port: u16) -> [(OsString, OsString); 2] {
     ]
 }
 
-/// Serves `build` until SIGTERM or SIGINT, then finishes the open requests.
+/// Serves `build` until SIGTERM or SIGINT, then finishes the open requests. Gives the exit code.
+///
+/// With `NEXT_MANUAL_SIG_HANDLE` a signal goes to the app and the server goes on, until the app ends
+/// its process or the drain timeout is over.
 ///
 /// # Errors
 ///
 /// Returns an error when the build cannot be used or the address is taken.
-pub async fn serve(build: &Path, options: Options) -> Result<Signal, Box<dyn Error>> {
+pub async fn serve(build: &Path, options: Options) -> Result<u8, Box<dyn Error>> {
     let manifest = Manifest::load(build)?;
     let router = Router::new(manifest.router_config())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut signals = Signals {
+        terminate: signal(SignalKind::terminate())?,
+        interrupt: signal(SignalKind::interrupt())?,
+        manual: options.worker.manual_signals,
+        drain_timeout: options.drain_timeout,
+        asked: None,
+    };
     let listener = TcpListener::bind(options.address)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", options.address))?;
@@ -140,7 +188,7 @@ pub async fn serve(build: &Path, options: Options) -> Result<Signal, Box<dyn Err
         .max_headers(2000);
     let graceful = GracefulShutdown::new();
     let abort = CancellationToken::new();
-    let signal = loop {
+    let code = loop {
         let (stream, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
@@ -151,8 +199,7 @@ pub async fn serve(build: &Path, options: Options) -> Result<Signal, Box<dyn Err
                     continue;
                 }
             },
-            _ = terminate.recv() => break Signal::Terminate,
-            _ = interrupt.recv() => break Signal::Interrupt,
+            code = signals.next(&supervisor) => break code,
         };
         // Small parts of a stream must leave at once.
         let _ = stream.set_nodelay(true);
@@ -175,7 +222,6 @@ pub async fn serve(build: &Path, options: Options) -> Result<Signal, Box<dyn Err
         });
     };
     drop(listener);
-    supervisor.signal(signal.name());
     // One deadline for the requests and for the worker.
     let deadline = Instant::now() + options.drain_timeout;
     if timeout_at(deadline, graceful.shutdown()).await.is_err() {
@@ -187,5 +233,5 @@ pub async fn serve(build: &Path, options: Options) -> Result<Signal, Box<dyn Err
     supervisor
         .stop(deadline.max(Instant::now() + LAST_CALL))
         .await;
-    Ok(signal)
+    Ok(code)
 }

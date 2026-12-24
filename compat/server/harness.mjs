@@ -25,7 +25,7 @@ export async function build(fixture) {
   if (!existsSync(binary)) throw new Error(`${binary} is missing. Run: cargo build -p next-rs-cli`);
   const dir = mkdtempSync(join(oracle, '.work-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  cpSync(join(root, fixture), dir, { recursive: true });
+  cpSync(join(root, fixture), dir, { recursive: true, verbatimSymlinks: true });
   await promisify(execFile)(binary, ['build', dir], { env });
   return dir;
 }
@@ -58,9 +58,9 @@ async function start(command, args, options, port) {
   return server;
 }
 
-export async function nextStart(dir) {
+export async function nextStart(dir, { env: more = {} } = {}) {
   const port = await freePort();
-  return start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env }, port);
+  return start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
 }
 
 /** `files` is the limit of open files that the server starts with. */

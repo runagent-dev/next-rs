@@ -5,7 +5,7 @@
 //   <out>/files/                  every file the outputs need, at its path from the repository root
 //
 // Plain JavaScript, because Next.js loads it from the user's project without a build step.
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -41,21 +41,62 @@ function assetPath(prefix = '') {
   return path.replace(/\/+$/, '');
 }
 
+/**
+ * The rules as `next start` applies them.
+ *
+ * - Its own rules, such as the one for a trailing slash, come before those of the app.
+ * - The build lets dynamic routes end in `.rsc`, for hosts that ask for RSC data by name. In
+ *   `next start` that is part of the parameter.
+ * - Of a rewrite, the build keeps no difference between the query of the author and the parameters
+ *   that it adds from the source (`convertRewrites`).
+ */
+export function routingRules(routing, rewrites) {
+  const suffix = /\((\\\.rsc\|\\\.segments\/\.\+\\\.segment\\\.rsc)(\|?)\)/;
+  const dynamicRoutes = routing.dynamicRoutes.flatMap((route) => {
+    const found = suffix.exec(route.sourceRegex);
+    if (!found) return /\.segment\.rsc/.test(route.destination ?? '') ? [] : [route];
+    // Only for RSC data.
+    if (!found[2]) return [];
+    return [{ ...route, sourceRegex: route.sourceRegex.replace(found[0], ''), destination: route.destination.replace(/\$\d+(?=\?|$)/, '') }];
+  });
+  const withQuery = (phase) => routing[phase].map((route) => {
+    const written = rewrites[phase]?.find((r) => r.source === route.source && !r.internal)?.destination;
+    if (written === undefined) return route;
+    const ownQuery = [...new URLSearchParams(written.split('?')[1])].length;
+    const added = (route.destination.split('?')[1] ?? '').split('&').slice(ownQuery).map((pair) => decodeURIComponent(pair.split('=')[0]));
+    const isList = (name) => new RegExp(`:${name}(\\(.*\\))?[*+]`).test(route.source);
+    return { ...route, ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)) };
+  });
+  return {
+    ...routing,
+    beforeMiddleware: routing.beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)),
+    beforeFiles: withQuery('beforeFiles'),
+    afterFiles: withQuery('afterFiles'),
+    fallback: withQuery('fallback'),
+    dynamicRoutes,
+  };
+}
+
+const isDynamic = (pathname) => /\[[^/]+\]/.test(pathname);
+
 const posix = (path) => path.split(sep).join('/');
 
 function walk(dir, prefix = '') {
   if (!existsSync(dir)) return [];
   return readdirSync(join(dir, prefix), { withFileTypes: true }).flatMap((entry) => {
     const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    // `next build` skips a link to nothing.
+    if (entry.isSymbolicLink() && !existsSync(join(dir, path))) return [];
     const isDir = entry.isDirectory() || (entry.isSymbolicLink() && lstatSync(realpathSync(join(dir, path))).isDirectory());
     return isDir ? walk(dir, path) : [path];
   });
 }
 
 /** Copies a file, a folder or a link. A link stays a link: its target may come later. */
-export function copy(from, to) {
-  cpSync(from, to, { recursive: true, verbatimSymlinks: true });
-  const { atimeMs, mtimeMs } = lstatSync(from);
+export function copy(from, to, { follow = false } = {}) {
+  // `cpSync` with `dereference` still copies a link inside a folder as a link; this is one file.
+  cpSync(follow ? realpathSync(from) : from, to, { recursive: true, verbatimSymlinks: true });
+  const { atimeMs, mtimeMs } = follow ? statSync(from) : lstatSync(from);
   // The ETag of a file holds its time in whole milliseconds. `preserveTimestamps` can lose one.
   if (lstatSync(to).isFile()) utimesSync(to, atimeMs / 1000, Math.round(mtimeMs) / 1000);
 }
@@ -74,52 +115,78 @@ function write(ctx, out) {
 
   const copied = new Set();
   /** Copies a file to its path from the repository root, links as links, and returns that path. */
-  const add = (file) => {
+  const add = (file, options) => {
     const to = posix(relative(repoRoot, file));
     if (to.startsWith('../')) throw new Error(`next-rs: ${file} is outside the repository root ${repoRoot}`);
     if (!copied.has(to)) {
       copied.add(to);
-      copy(file, join(out, 'files', to));
+      copy(file, join(out, 'files', to), options);
     }
     return to;
   };
 
   const result = {};
+  /** What has no URL of its own: see `data` in crates/next-rs-protocol. */
+  const data = {};
   const byId = new Map();
+  /** An output of the build for RSC data. Its page has the same name without the end. */
+  const names = new Set(Object.values(outputs).flat().map((o) => o?.pathname));
+  const isData = ({ pathname }) => {
+    const page = /^(.*?)(\.segments\/.+\.segment)?\.rsc$/.exec(pathname)?.[1];
+    return page !== undefined && (names.has(page) || (page === `${config.basePath}/index` && names.has(config.basePath || '/')));
+  };
   // The build names the home page of the Pages Router after its file.
   const pagePath = (pathname) => (pathname === `${config.basePath}/index` ? config.basePath || '/' : pathname);
   const kinds = { pages: 'pages', pagesApi: 'pagesApi', appPages: 'appPage', appRoutes: 'appRoute' };
+  const dataPrefix = `${config.basePath}/_next/data/`;
   for (const [kind, o] of Object.keys(kinds).flatMap((list) => outputs[list].map((o) => [kinds[list], o]))) {
     for (const file of Object.values(o.assets)) add(file);
     const output = { type: 'function', kind, run: add(o.filePath) };
     const pathname = kind === 'pages' ? pagePath(o.pathname) : o.pathname;
     byId.set(o.id, { ...output, pathname });
-    result[pathname] = output;
+    // The worker knows from its headers that a request wants RSC data.
+    if (!isData(o)) result[pathname] = output;
   }
   for (const file of walk(join(projectDir, 'public'))) {
     const path = join(projectDir, 'public', file);
-    result[encodePath(`${config.basePath}/${file}`)] = { type: 'static', file: add(path), contentType: contentType(path), immutable: false };
+    result[encodePath(`${config.basePath}/${file}`)] = { type: 'static', file: add(path, { follow: true }), contentType: contentType(path), immutable: false };
   }
+  const previewId = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8')).preview.previewModeId;
   const etagOf = (file) => generateETag(readFileSync(file, 'utf8'));
+  const pageEtag = (file) => (config.generateEtags === false ? undefined : etagOf(file));
   const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
   // The error page of the app itself. The build also makes one for apps without it, which
   // `next start` never uses.
-  const ownErrorPage = '/500' in (existsSync(join(distDir, 'server/pages-manifest.json')) ? readJson(join(distDir, 'server/pages-manifest.json')) : {});
+  const pagesManifest = existsSync(join(distDir, 'server/pages-manifest.json')) ? readJson(join(distDir, 'server/pages-manifest.json')) : {};
+  // An app without a pages folder has only error pages in it, which are not its own.
+  const hasPages = '/_error' in pagesManifest || '/_app' in pagesManifest;
+  const ownErrorPage = hasPages && '/500' in pagesManifest;
   const errorPath = `${config.basePath}/500`;
   for (const o of outputs.staticFiles) {
+    if (isData(o)) continue; // Says to a host that a page of the Pages Router has no RSC data.
     if (o.pathname === errorPath && !ownErrorPage) continue;
     if (/\.html$/.test(o.filePath) && !o.pathname.startsWith(`${config.basePath}/_next/`)) {
       // A page without data: `next start` sends it as a page, not as a file.
       const headers = { 'content-type': ['text/html; charset=utf-8'] };
       const status = { [`${config.basePath}/404`]: 404, [errorPath]: 500 }[o.pathname] ?? 200;
-      result[pagePath(o.pathname)] = { type: 'prerender', kind: 'pages', readOnly: true, bypassFor: [], page: { file: add(o.filePath), status, headers, etag: etagOf(o.filePath) } };
+      result[pagePath(o.pathname)] = { type: 'prerender', kind: 'pages', readOnly: true, bypassFor: [], page: { file: add(o.filePath), status, headers, etag: pageEtag(o.filePath) } };
     } else if (o.filePath.endsWith('.body') && existsSync(o.filePath.replace(/body$/, 'meta'))) {
       // A file of the app folder, such as favicon.ico: `next start` sends it from its cache, as the
-      // answer of a route handler. It never changes, so its cache tags mean nothing.
+      // answer of a route handler. A real file never changes, so its cache tags mean nothing.
       const { status = 200, headers } = readJson(o.filePath.replace(/body$/, 'meta'));
       const kept = Object.entries(headers).filter(([k]) => k !== 'x-next-cache-tags').map(([k, v]) => [k, [v].flat()]);
       const page = { file: add(o.filePath), status, headers: { ...Object.fromEntries(kept), vary: [routing.rsc.varyHeader], 'x-nextjs-cache': ['HIT'] } };
-      result[o.pathname] = { type: 'prerender', kind: 'appRoute', readOnly: true, bypassFor: [], page };
+      const source = join(distDir, 'server/app', `${o.pathname.slice(config.basePath.length)}/route.js`);
+      // Code can make it, as robots.js does, and then it can change. The build gives its handler no
+      // output, also when it is only a file.
+      const generated = !config.cacheHandler && existsSync(`${source}.nft.json`);
+      if (generated) {
+        for (const file of readJson(`${source}.nft.json`).files) add(resolve(dirname(source), file));
+        page.headers['x-next-cache-tags'] = [headers['x-next-cache-tags']].flat();
+        page.hash = etagOf(o.filePath);
+        page.bypassToken = previewId;
+      }
+      result[o.pathname] = { type: 'prerender', kind: 'appRoute', ...(generated && { run: add(source) }), readOnly: true, bypassFor: [], page };
     } else {
       // The name of a service worker has no hash (`server/lib/router-server.ts`).
       const isWorker = o.pathname.startsWith(`${config.basePath}/_next/static/service-worker/`);
@@ -128,6 +195,11 @@ function write(ctx, out) {
       result[o.pathname] = { type: 'static', file: add(o.filePath), contentType: contentType(o.filePath), immutable, ...(isWorker && { headers }) };
     }
   }
+  const errorStatus = (pathname) => {
+    const page = /^(.*)\.rsc$/.exec(pathname)?.[1];
+    const status = outputs.prerenders.find((p) => p.pathname === page)?.fallback?.initialStatus;
+    return status >= 400 && status;
+  };
   for (const o of outputs.prerenders) {
     const f = o.fallback;
     const parent = byId.get(o.parentOutputId);
@@ -135,12 +207,13 @@ function write(ctx, out) {
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
     // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
     // its own cache, until the cache moves to the server (Phase 3).
-    const isStatic = Boolean(file) && f.initialRevalidate === false && !f.postponedState && !/\[[^/]+\]/.test(o.pathname);
+    const isStatic = Boolean(file) && f.initialRevalidate === false && !f.postponedState && !isDynamic(o.pathname);
     const headers = Object.fromEntries(Object.entries(f?.initialHeaders ?? {}).map(([k, v]) => [k, [v].flat()]));
     if (parent.kind === 'pages') {
       // The build adds the headers of the App Router to every prerender.
       delete headers.vary;
-      if (o.pathname.startsWith(`${config.basePath}/_next/data/`)) {
+      // `next start` names the route only when it has parameters.
+      if (o.pathname.startsWith(dataPrefix) && isDynamic(parent.pathname)) {
         headers['x-nextjs-matched-path'] = [parent.pathname.slice(config.basePath.length)];
       }
     }
@@ -149,23 +222,29 @@ function write(ctx, out) {
     if (isStatic && parent.kind === 'appPage' && o.pathname.endsWith('.rsc')) delete headers['cache-control'];
     // Next.js does not send it with a part of a page.
     if (o.pathname.endsWith('.segment.rsc')) delete headers['x-nextjs-stale-time'];
-    result[o.pathname] = {
+    // The data of a page that says "not found" has its status; a redirect is part of the data
+    // (`app-page-runtime`). With Cache Components the data always has 200.
+    const status = f?.initialStatus ?? (parent.kind === 'appPage' && !config.cacheComponents && o.config.renderingMode !== 'PARTIALLY_STATIC' && errorStatus(o.pathname));
+    const isPath = isDynamic(parent.pathname) && !isDynamic(o.pathname);
+    const route = o.pathname.startsWith(dataPrefix) ? `${dataPrefix}${ctx.buildId}${parent.pathname.slice(config.basePath.length)}.json` : parent.pathname;
+    (isData(o) ? data : result)[o.pathname] = {
       type: 'prerender',
       kind: parent.kind,
+      ...(isPath && !isData(o) && { route }),
       run: parent.run,
       // `base-server.ts` answers 405 to other methods, except for the pages of a dynamic App Router
       // route: it looks up their pattern, which is not a prerendered path.
-      readOnly: parent.kind === 'pages' || (parent.kind === 'appPage' && !/\[[^/]+\]/.test(parent.pathname)),
+      readOnly: parent.kind === 'pages' || !isDynamic(parent.pathname),
       bypassFor: o.config.bypassFor ?? [],
       // With a cache handler of its own the app may share its cache with others, and only the handler
       // knows when an entry is old.
       ...(isStatic && !config.cacheHandler && {
         page: {
           file: add(file),
-          status: f.initialStatus ?? 200,
+          status: status || 200,
           headers,
-          // Next.js sends no ETag with RSC data.
-          ...(/^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: etagOf(file) }),
+          // Next.js sends no ETag with RSC data and with the answer of a route handler.
+          ...(parent.kind !== 'appRoute' && /^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: pageEtag(file) }),
           hash: etagOf(file),
           bypassToken: o.config.bypassToken,
         },
@@ -177,10 +256,24 @@ function write(ctx, out) {
   const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
   const [appNotFound, page404, error] = ['/_not-found', '/404', '/_error'].map((p) => config.basePath + p);
   let notFound = result[appNotFound] ?? result[page404] ?? result[error];
-  if (result[appNotFound] && '/_not-found' in prerendered && result[page404]?.page) {
-    const headers = { ...result[page404].page.headers, vary: [routing.rsc.varyHeader], 'x-nextjs-prerender': ['1'] };
-    notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page: { ...result[page404].page, headers } };
+  // With a timer the handler has to look at it.
+  if (result[appNotFound] && prerendered['/_not-found']?.initialRevalidateSeconds === false && result[page404]?.page) {
+    let headers = result[page404].page.headers;
+    const page = { ...result[page404].page };
+    // `/404` is a copy of it, which no worker writes again.
+    const cache = join(distDir, 'server/route-cache');
+    const file = join(cache, walk(cache).find((path) => path.endsWith('/_not-found.html')) ?? '');
+    if (!config.cacheHandler && file.endsWith('.html')) {
+      const own = Object.entries(readJson(file.replace(/html$/, 'meta')).headers).map(([k, v]) => [k, [v].flat()]);
+      headers = { ...headers, ...Object.fromEntries(own) };
+      Object.assign(page, { file: add(file), hash: etagOf(file), bypassToken: previewId });
+    }
+    page.headers = { ...headers, vary: [routing.rsc.varyHeader], 'x-nextjs-prerender': ['1'] };
+    notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page };
   }
+  const ownError = result[errorPath];
+  // Without a pages folder both addresses show it.
+  if (result[appNotFound] && !hasPages) result[page404] = result[errorPath] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');
   // The caches that the build filled. Without them the first request for a page with a timer renders
   // it again, and values that the build cached are lost (`file-system-cache.ts`).
@@ -208,12 +301,14 @@ function write(ctx, out) {
     validateRsc: config.experimental?.validateRSCRequestHeaders !== false,
     notFound,
     // For the worker, when a page throws: `_error`, and the app's own page for 500.
-    error: { run: result[error]?.run, own: result[errorPath] },
+    error: { run: result[error]?.run, own: ownError },
     // Its path only: a request never has the host of a CDN.
     assetPrefix: assetPath(config.assetPrefix),
-    // `next start` applies its own rules, such as the one for a trailing slash, before the app's.
-    routing: { ...routing, beforeMiddleware: routing.beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)) },
+    etags: config.generateEtags !== false,
+    images: !config.images.unoptimized && config.images.loader === 'default',
+    routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites),
     outputs: result,
+    data,
   };
   writeFileSync(join(out, 'next-rs-manifest.json'), `${JSON.stringify(manifest, null, 1)}\n`);
 }

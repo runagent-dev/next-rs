@@ -1,7 +1,7 @@
 // How the server starts, restarts and stops its worker. Each test has a server of its own, so they
 // run at the same time.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +25,14 @@ function copyBuild(t) {
   t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
   cpSync(join(dir, '.next-rs'), join(elsewhere, '.next-rs'), { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
   return elsewhere;
+}
+
+/** A copy of the app next to it, for a test that lets `next start` change its files. */
+function cpNext(t) {
+  const copy = `${dir}-copy`;
+  t.after(() => rmSync(copy, { recursive: true, force: true }));
+  cpSync(dir, copy, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+  return copy;
 }
 
 /** Sends `text` as it is, and resolves with all that comes back before the server closes. */
@@ -159,6 +167,52 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal(server.log.match(/the app saw SIGTERM/g)?.length, 1, server.log);
   });
 
+  test('RUN-1 the app sees the signal also when the server is idle', { skip }, async () => {
+    for (const signal of ['SIGTERM', 'SIGINT']) {
+      const seen = await Promise.all([nextStart(dir), nextRs(dir)].map(async (starting) => {
+        const server = await starting;
+        await fetchRaw(server, '/api/on-signal', { method: 'POST' });
+        const code = await server.stop(signal);
+        return [code, server.log.match(/the app saw .*/g)];
+      }));
+      assert.deepEqual(seen[1], seen[0]);
+      assert.equal(seen[1][1].length, 1);
+    }
+  });
+
+  test('RUN-1 with NEXT_MANUAL_SIG_HANDLE the app decides when to stop', { skip }, async () => {
+    const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
+    await Promise.all([nextStart(dir, { env }), nextRs(dir, { env })].map(async (starting) => {
+      const server = await starting;
+      await fetchRaw(server, '/api/on-signal?clean=700', { method: 'POST' });
+      const exit = server.stop();
+      await pause(200);
+      // Until then it answers.
+      assert.equal((await fetchRaw(server, '/dash')).status, 200);
+      assert.equal(await exit, 3);
+      assert.match(server.log, /the app is clean/);
+    }));
+    // Without a handler in the app, and without a worker, the server stops as always.
+    for (const path of ['/dash', '/hi.txt']) {
+      const server = await nextRs(dir, { env });
+      await fetchRaw(server, path);
+      const began = Date.now();
+      assert.equal(await server.stop(), STOPPED);
+      assert.ok(Date.now() - began < 5000);
+    }
+  });
+
+  test('RUN-1 a signal for the whole cgroup while the worker starts loses no request', { skip }, async () => {
+    const server = await nextRs(dir);
+    const first = fetchRaw(server, '/dash');
+    let pid;
+    while (!pid) [pid] = await workers(server);
+    process.kill(pid, 'SIGTERM');
+    const exit = server.stop();
+    assert.equal((await first).status, 200, server.log);
+    assert.equal(await exit, STOPPED);
+  });
+
   test('RUN-1 a request that never ends delays a stop only for the drain timeout', { skip }, async () => {
     const server = await nextRs(dir, { args: ['--drain-timeout', '1'] });
     const hanging = assert.rejects(fetchRaw(server, '/api/hang'));
@@ -226,6 +280,79 @@ describe('lifecycle', { concurrency: 4 }, () => {
     rmSync(join(temporary, sockets[0]), { recursive: true });
     assert.ok((await burst()).every((r) => r.status === 200), server.log);
     assert.match(server.log, /lost its socket/);
+  });
+
+  /** A server whose worker lost its socket, with a request that keeps the old worker busy. */
+  async function withoutSocket(t, busy, build = dir) {
+    const temporary = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const server = await nextRs(build, { env: { TMPDIR: temporary } });
+    await fetchRaw(server, '/dash');
+    const open = busy(server);
+    await pause(100);
+    rmSync(join(temporary, readdirSync(temporary)[0]), { recursive: true });
+    return [server, open];
+  }
+
+  test('RUN-1 requests with a body also get the new worker, whole', { skip }, async (t) => {
+    const [server, slow] = await withoutSocket(t, (server) => fetchRaw(server, '/slow'));
+    const post = (body) => fetchRaw(server, '/api/echo', { method: 'POST', body });
+    const one = await post('first');
+    assert.deepEqual([one.status, JSON.parse(one.body || '{}').body], [201, 'first'], server.log);
+    const all = await Promise.all(Array.from({ length: 10 }, (_, i) => post('x'.repeat(i * 10_000))));
+    assert.deepEqual(all.map((r) => JSON.parse(r.body).body.length), all.map((_, i) => i * 10_000));
+    assert.match((await slow).body, /late content/);
+  });
+
+  test('CAC-1 the new worker hears what the old one still revalidates', { skip }, async (t) => {
+    const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/revalidate?path=/time&after=1500', { method: 'POST' }), copyBuild(t));
+    const time = async () => /t=\d+/.exec((await fetchRaw(server, '/time')).body)[0];
+    // The new worker loads the page before the revalidation.
+    await Promise.all([fetchRaw(server, '/dash'), fetchRaw(server, '/dash')]);
+    const old = await time();
+    assert.equal((await late).status, 200);
+    await pause(100);
+    assert.notEqual(await time(), old);
+  });
+
+  test('RUN-1 a stop waits for the work of a replaced worker', { skip }, async (t) => {
+    const [server, done] = await withoutSocket(t, (server) => Promise.all([fetchRaw(server, '/api/later', { method: 'POST' }), fetchRaw(server, '/slow')]));
+    await Promise.all([fetchRaw(server, '/dash'), fetchRaw(server, '/dash')]);
+    await done;
+    await server.stop();
+    assert.match(server.log, /lost its socket/);
+    assert.match(server.log, /work ends/);
+  });
+
+  test('CAC-1 many long tags do not stop the next worker', { skip }, async () => {
+    const server = await nextRs(dir);
+    assert.equal((await fetchRaw(server, '/api/tags?n=600&size=1000', { method: 'POST' })).status, 200);
+    await pause(300);
+    await fetchRaw(server, '/api/crash', { method: 'POST' });
+    await pause(100);
+    assert.equal((await fetchRaw(server, '/dash')).status, 200, server.log.slice(-500));
+  });
+
+  test('CAC-1 what the app revalidates is new, whoever serves it', { skip }, async (t) => {
+    const copies = [cpNext(t), copyBuild(t)];
+    for (const server of [await nextStart(copies[0]), await nextRs(copies[1])]) {
+      const time = async (path) => /t=\d+/.exec((await fetchRaw(server, path)).body)[0];
+      const change = async (path, ask, method = 'POST') => {
+        const old = await time(path);
+        assert.equal(await time(path), old, path);
+        const answer = await fetchRaw(server, ask, { method });
+        assert.equal(answer.status, 200, `${path}: ${answer.body}`);
+        // The first request after it may be the one that renders.
+        assert.notEqual(await time(path), old, path);
+      };
+      await change('/manifest.webmanifest', '/api/revalidate?path=/manifest.webmanifest');
+      const data = `/_next/data/${readFileSync(join(dir, '.next/BUILD_ID'), 'utf8')}/kept.json`;
+      const before = (await fetchRaw(server, data)).body;
+      await change('/kept', '/api/refresh?path=/kept');
+      assert.notEqual((await fetchRaw(server, data)).body, before);
+      // A page that says "not found" is an answer too.
+      assert.equal((await fetchRaw(server, '/api/refresh?path=/old/none')).status, 200);
+    }
   });
 
   test('RUN-2 a runtime that does not start gives 503 and a reason in the log', { skip }, async () => {

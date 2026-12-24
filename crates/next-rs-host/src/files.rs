@@ -18,6 +18,7 @@ pub async fn send(
     path: &Path,
     content_type: &str,
     immutable: bool,
+    etags: bool,
 ) -> io::Result<Response<Body>> {
     let mut file = File::open(path).await?;
     let meta = file.metadata().await?;
@@ -42,8 +43,10 @@ pub async fn send(
     );
     let last_modified = httpdate::fmt_http_date(modified);
     headers.insert(header::LAST_MODIFIED, value(&last_modified)?);
-    headers.insert(header::ETAG, value(&etag)?);
-    if not_modified(request, Some(&etag), Some(modified)) {
+    if etags {
+        headers.insert(header::ETAG, value(&etag)?);
+    }
+    if not_modified(request, etags.then_some(&*etag), Some(modified)) {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return Ok(response);
     }

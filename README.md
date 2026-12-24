@@ -11,7 +11,7 @@ With an app on Next.js 16.5.3 and Node 22+:
 
 ```sh
 cargo build --release
-target/release/next-rs build path/to/app          # runs `next build` with the next-rs adapter
+target/release/next-rs build path/to/app          # runs its build with the next-rs adapter
 target/release/next-rs start path/to/app/.next-rs # replaces `next start`
 ```
 

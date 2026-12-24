@@ -121,6 +121,15 @@ test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip
   await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), samePagesBase);
 });
 
+test('BLD-1 RTE-3 an app of static pages, built by its own build script, equals next start', { skip, concurrency: 8 }, async (t) => {
+  const app = await build('fixtures/apps/pages-static');
+  // `/made` exists only when the script of the app ran, not just `next build`.
+  const paths = ['/', '/?a=1', '/made', '/index', '/nope'];
+  const servers = await Promise.all([nextStart(app), nextRs(app)]);
+  await compare(t, app, servers, paths.map((path) => ['GET', path]));
+  assert.match((await fetchRaw(servers[1], '/made')).body, /made by the build script/);
+});
+
 test('RTE-2 a missing page as RSC data is the not-found page', { skip }, async () => {
   const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/nope?_rsc', { headers: RSC })));
   assert.deepEqual([b.status, b.headers['content-type'], b.headers['cache-control']], [a.status, a.headers['content-type'], a.headers['cache-control']]);

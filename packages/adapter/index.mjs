@@ -80,12 +80,13 @@ function write(ctx, out) {
 
   const result = {};
   const byId = new Map();
+  // The build names the home page of the Pages Router after its file.
+  const pagePath = (pathname) => (pathname === `${config.basePath}/index` ? config.basePath || '/' : pathname);
   const kinds = { pages: 'pages', pagesApi: 'pagesApi', appPages: 'appPage', appRoutes: 'appRoute' };
   for (const [kind, o] of Object.keys(kinds).flatMap((list) => outputs[list].map((o) => [kinds[list], o]))) {
     for (const file of Object.values(o.assets)) add(file);
     const output = { type: 'function', kind, run: add(o.filePath) };
-    // The build names the home page of the Pages Router after its file.
-    const pathname = kind === 'pages' && o.pathname === `${config.basePath}/index` ? config.basePath || '/' : o.pathname;
+    const pathname = kind === 'pages' ? pagePath(o.pathname) : o.pathname;
     byId.set(o.id, { ...output, pathname });
     result[pathname] = output;
   }
@@ -99,7 +100,7 @@ function write(ctx, out) {
       // A page without data: `next start` sends it as a page, not as a file.
       const headers = { 'content-type': ['text/html; charset=utf-8'] };
       const status = o.pathname === `${config.basePath}/404` ? 404 : 200;
-      result[o.pathname] = { type: 'prerender', kind: 'pages', bypassFor: [], page: { file: add(o.filePath), status, headers, etag: etagOf(o.filePath) } };
+      result[pagePath(o.pathname)] = { type: 'prerender', kind: 'pages', bypassFor: [], page: { file: add(o.filePath), status, headers, etag: etagOf(o.filePath) } };
     } else {
       const immutable = o.pathname.startsWith(`${config.basePath}/_next/static/`);
       result[o.pathname] = { type: 'static', file: add(o.filePath), contentType: contentType(o.filePath), immutable };

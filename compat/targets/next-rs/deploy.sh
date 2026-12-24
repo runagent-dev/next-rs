@@ -10,9 +10,8 @@ bin="${NEXT_RS_BIN:-$root/target/debug/next-rs}"
 : "${NEXT_RS_START_TIMEOUT:=60}"
 [[ -x "$bin" ]] || { echo "deploy: $bin is missing. Run: cargo build -p next-rs-cli"; exit 1; }
 pnpm install --no-frozen-lockfile --prefer-offline
-# The test app's build script is `next build && pnpm post-build`; ours replaces its first half.
+# Runs the build script of the test app, which ends with `pnpm post-build`.
 "$bin" build . 2>&1 | tee .adapter-build-output.log
-if node -e 'process.exit(require("./package.json").scripts?.["post-build"] ? 0 : 1)'; then pnpm post-build; fi
 
 {
   echo "BUILD_ID: $(node -p 'require("./.next-rs/next-rs-manifest.json").buildId')"

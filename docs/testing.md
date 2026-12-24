@@ -75,7 +75,8 @@ compat/targets/<target>/cleanup.sh   stop what deploy started
 
 - **`next-start`** is plain `next build` + `next start`. The PRD asks for this run first: its
   failures are the baseline, so they are never blamed on next-rs.
-- **`next-rs`** comes in Phase 1 with the same three scripts, so the two runs compare test by test.
+- **`next-rs`** is `next-rs build` + `next-rs start` (the binary in `NEXT_RS_BIN`). The two runs
+  compare test by test.
 - `compat/targets/targets.test.mjs` checks each target against the contract on a tiny app
   (`NEXT_RS_SLOW_TESTS=1`). It caught a real hang: a server started in the background kept the
   URL pipe open, so the harness would have waited forever.

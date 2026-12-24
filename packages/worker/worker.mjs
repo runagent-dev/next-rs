@@ -1,0 +1,147 @@
+// Runs the built Next.js handlers of one app. The next-rs server starts it, on Node or Bun:
+//
+//   node worker.mjs <build-dir> <http-socket> <control-socket>
+//
+// HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
+// { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query }.
+// `headers` and `query` are lists of [name, value]. The server removes any copy a client sent. Messages for the server go over <control-socket>:
+// a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { connect } from 'node:net';
+import { join, resolve } from 'node:path';
+import { prepare, watchRevalidation } from './next-internals.mjs';
+
+const PROTOCOL = 1;
+const INVOKE_HEADER = 'x-next-rs';
+
+const [buildDir, httpSocket, controlSocket] = process.argv.slice(2).map((p) => resolve(p));
+const manifest = JSON.parse(readFileSync(join(buildDir, 'next-rs-manifest.json'), 'utf8'));
+const files = join(buildDir, 'files');
+const projectDir = join(files, manifest.projectDir);
+
+// Handlers find their manifests from the working directory, as under `next start`.
+process.chdir(projectDir);
+process.env.NODE_ENV ??= 'production';
+createRequire(import.meta.url)('./env/index.cjs').loadEnvConfig(projectDir, false, { info() {}, error: console.error });
+
+const require = createRequire(join(projectDir, 'package.json'));
+prepare(require);
+const control = connect(controlSocket);
+const send = (message) => {
+  const body = Buffer.from(JSON.stringify(message));
+  const head = Buffer.alloc(4);
+  head.writeUInt32BE(body.length);
+  control.write(Buffer.concat([head, body]));
+};
+
+const handlers = new Map();
+/** The handler that a file exports, loaded on first use. */
+function load(file) {
+  let handler = handlers.get(file);
+  if (!handler) {
+    // A module with top-level await is a promise.
+    handler = Promise.resolve(require(join(files, file))).then((m) => {
+      watchRevalidation(require, (tag) => send({ type: 'cache.revalidateTag', tag }));
+      return m.handler ?? m.default?.handler ?? m.default;
+    });
+    handlers.set(file, handler);
+    // Try again next time: the failure may be one of start-up order (a database, for example).
+    handler.catch(() => handlers.delete(file));
+  }
+  return handler;
+}
+
+const background = new Set();
+function waitUntil(promise) {
+  const done = Promise.resolve(promise)
+    .catch((error) => console.error(error))
+    .finally(() => background.delete(done));
+  background.add(done);
+}
+
+/** The page for "not found", for handlers that ask for it (`notFound: true`). */
+async function render404(req, res) {
+  const { run, page } = manifest.notFound;
+  res.statusCode = 404;
+  // The client router wants the RSC data of the page, which only the handler makes.
+  if (run && (!page || req.headers.rsc === '1')) return invoke(run, req, res, {});
+  if (!page) return res.end('This page could not be found');
+  for (const [name, value] of Object.entries(page.headers)) res.setHeader(name, value);
+  if (run) res.setHeader('x-nextjs-cache', 'HIT');
+  if (manifest.poweredByHeader) res.setHeader('x-powered-by', 'Next.js');
+  res.setHeader('etag', page.etag);
+  res.end(readFileSync(join(files, page.file)));
+}
+
+/** As `url.parse(url, true).query`: a repeated name gives a list. */
+function toQuery(pairs) {
+  const query = Object.create(null);
+  for (const [name, value] of pairs) query[name] = name in query ? [query[name], value].flat() : value;
+  return query;
+}
+
+async function invoke(file, req, res, meta) {
+  const handler = await load(file);
+  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, ...meta } });
+}
+
+const server = createServer(async (req, res) => {
+  try {
+    const { run, authority, status, headers, query } = JSON.parse(decodeURIComponent(req.headers[INVOKE_HEADER]));
+    delete req.headers[INVOKE_HEADER];
+    // Before the handler runs, as `next start` does: a handler may keep or replace them.
+    if (status) res.statusCode = status;
+    for (const [name, value] of headers) res.appendHeader(name, value);
+    // What the server of Next.js passes to a handler (`handleRequest` in server/base-server.ts).
+    const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
+    const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}` };
+    if (query) meta.query = toQuery(query);
+    await invoke(run, req, res, meta);
+  } catch (error) {
+    // The handlers report errors of user code themselves; this is a last resort.
+    console.error(error);
+    if (res.headersSent) return res.destroy();
+    res.statusCode = 500;
+    res.end('Internal Server Error');
+  }
+});
+// The server keeps its connections open and closes them itself. A timeout here could close one just
+// as the server sends a request on it.
+server.keepAliveTimeout = 0;
+server.requestTimeout = 0;
+server.headersTimeout = 0;
+
+let draining = false;
+/** Finishes the active requests and background work, then exits. */
+async function drain() {
+  if (draining) return;
+  draining = true;
+  const closed = new Promise((resolve) => server.close(resolve));
+  server.closeIdleConnections();
+  await closed;
+  while (background.size > 0) await Promise.all(background);
+  process.exit(0);
+}
+
+let buffer = Buffer.alloc(0);
+control.on('data', (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0)) {
+    const end = 4 + buffer.readUInt32BE(0);
+    const message = JSON.parse(buffer.subarray(4, end).toString());
+    buffer = buffer.subarray(end);
+    if (message.type === 'drain') drain();
+  }
+});
+// Without its server, a worker has no purpose.
+control.on('close', () => process.exit(draining ? 0 : 1));
+control.on('error', (error) => {
+  console.error(`next-rs worker: control socket: ${error.message}`);
+  process.exit(1);
+});
+// Ctrl-C reaches the whole process group; the server decides when the worker stops.
+process.on('SIGINT', () => {});
+
+server.listen(httpSocket, () => send({ type: 'ready', protocol: PROTOCOL, pid: process.pid }));

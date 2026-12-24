@@ -1,0 +1,223 @@
+//! `next-rs start`: serves one build.
+
+use std::net::{SocketAddr, ToSocketAddrs as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use next_rs_host::{Network, Options, serve};
+use next_rs_supervisor::{Config, Heap};
+
+use crate::build::worker_script;
+
+pub const USAGE: &str = "\
+usage: next-rs start [<build>] [options]
+
+Serves a build of `next-rs build` (default: ./.next-rs), as a replacement for `next start`. Static
+files and prerendered pages need no JavaScript; the first other request starts the worker.
+
+  -p, --port <n>           the port (default: $PORT, or 3000)
+  -H, --hostname <name>    the address to listen on (default: 0.0.0.0)
+  --runtime <path>         the JavaScript runtime of the worker (default: node)
+  --memory-profile <name>  compact: least memory, more garbage collection
+                           balanced: in between
+                           performance: the runtime's own limits (default)
+  --max-heap <MiB>         the most JavaScript heap that a worker can grow to with the profiles
+                           compact and balanced (default: 2048)
+  --trusted-proxy <range>  believe the x-forwarded-* headers of this address or range, for example
+                           10.0.0.0/8. Repeat it for more. Default: believe nobody";
+
+struct Args {
+    build: PathBuf,
+    port: u16,
+    hostname: Option<String>,
+    runtime: PathBuf,
+    profile: Profile,
+    max_heap: u32,
+    trusted_proxies: Vec<Network>,
+}
+
+/// How a worker trades CPU for memory (RUN-3). Compact and balanced start with a small heap, and
+/// the supervisor makes it larger for an app that needs it (RUN-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Compact,
+    Balanced,
+    Performance,
+}
+
+impl Profile {
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "compact" => Ok(Self::Compact),
+            "balanced" => Ok(Self::Balanced),
+            "performance" => Ok(Self::Performance),
+            _ => Err(format!(
+                "{text} is not a memory profile: compact, balanced or performance"
+            )),
+        }
+    }
+
+    /// The first heap limit, and the limit of the space for new objects, in MiB. V8 lets that
+    /// space grow to 16 MiB, and three of them exist.
+    fn limits(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Compact => Some((128, 1)),
+            Self::Balanced => Some((256, 4)),
+            Self::Performance => None,
+        }
+    }
+}
+
+fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
+    let number = |text: &str| {
+        text.parse::<u16>()
+            .map_err(|_| format!("{text} is not a port"))
+    };
+    let mut out = Args {
+        build: PathBuf::from(".next-rs"),
+        port: port.map_or(Ok(3000), number)?,
+        hostname: None,
+        runtime: PathBuf::from("node"),
+        profile: Profile::Performance,
+        max_heap: 2048,
+        trusted_proxies: vec![],
+    };
+    let mut build = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        // `--name value` and `--name=value`.
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            _ => (*arg, None),
+        };
+        let mut value = || {
+            inline
+                .or_else(|| args.next().copied())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match name {
+            "-p" | "--port" => out.port = number(value()?)?,
+            "-H" | "--hostname" => out.hostname = Some(value()?.to_owned()),
+            "--runtime" => out.runtime = PathBuf::from(value()?),
+            "--memory-profile" => out.profile = Profile::parse(value()?)?,
+            "--max-heap" => {
+                let text = value()?;
+                out.max_heap = text
+                    .parse()
+                    .map_err(|_| format!("{text} is not a number of MiB"))?;
+            }
+            "--trusted-proxy" => {
+                let network = value()?.parse().map_err(|e| format!("{name}: {e}"))?;
+                out.trusted_proxies.push(network);
+            }
+            _ if name.starts_with('-') => return Err(format!("unknown option {name}")),
+            _ if build.is_some() => return Err(format!("unexpected argument {arg}")),
+            _ => build = Some(PathBuf::from(arg)),
+        }
+    }
+    if let Some(build) = build {
+        out.build = build;
+    }
+    Ok(out)
+}
+
+pub fn run(args: &[&str]) -> ExitCode {
+    let port = std::env::var("PORT").ok();
+    let args = match parse(args, port.as_deref()) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("next-rs: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match start(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("next-rs: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let build = args
+        .build
+        .canonicalize()
+        .map_err(|e| format!("cannot open the build {}: {e}", args.build.display()))?;
+    let options = Options {
+        address: resolve(args.hostname.as_deref().unwrap_or("0.0.0.0"), args.port)?,
+        hostname: args.hostname.unwrap_or_else(|| "localhost".to_owned()),
+        trusted_proxies: args.trusted_proxies,
+        drain_timeout: Duration::from_secs(30),
+        worker: worker(&build, args.runtime, args.profile, args.max_heap),
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(&build, options))
+}
+
+fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Config {
+    let limits = profile.limits();
+    Config {
+        runtime,
+        flags: limits
+            .map(|(_, young)| format!("--max-semi-space-size={young}").into())
+            .into_iter()
+            .collect(),
+        heap: limits.map(|(start, _)| Heap {
+            start: start.min(max_heap),
+            cap: max_heap,
+        }),
+        script: worker_script(build),
+        build: build.to_owned(),
+        // One app: our environment is its environment, except for what is only for us.
+        env: std::env::vars_os()
+            .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
+            .collect(),
+        start_timeout: Duration::from_secs(30),
+        drain_timeout: Duration::from_secs(30),
+    }
+}
+
+fn resolve(hostname: &str, port: u16) -> Result<SocketAddr, String> {
+    (hostname, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot find the address of {hostname}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("{hostname} has no address"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_2_options_of_start() {
+        let args = [
+            "b",
+            "-p",
+            "80",
+            "--runtime=bun",
+            "--trusted-proxy",
+            "10.0.0.0/8",
+        ];
+        let args = parse(&args, Some("1")).expect("parses");
+        assert_eq!((args.port, args.build), (80, PathBuf::from("b")));
+        assert_eq!(args.runtime, PathBuf::from("bun"));
+        assert_eq!(args.trusted_proxies.len(), 1);
+        let args = parse(&[], None).expect("parses");
+        assert_eq!((args.port, args.runtime), (3000, PathBuf::from("node")));
+        for bad in [
+            &["-p"][..],
+            &["-p", "x"],
+            &["--no"],
+            &["a", "b"],
+            &["--trusted-proxy", "x"],
+            &["--memory-profile", "tiny"],
+        ] {
+            assert!(parse(bad, None).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -1,0 +1,1 @@
+{ "name": "basic", "private": true, "scripts": { "build": "next build" } }

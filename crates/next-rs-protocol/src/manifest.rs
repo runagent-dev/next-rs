@@ -1,0 +1,199 @@
+//! `next-rs-manifest.json`, written by `packages/adapter/index.mjs`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use next_rs_router::{Condition, RouterConfig, Routing};
+use serde::Deserialize;
+
+/// The manifest version that this server reads (BLD-4).
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub next_version: String,
+    pub build_id: String,
+    pub base_path: String,
+    pub powered_by_header: bool,
+    /// Check the `_rsc` parameter of RSC requests (`experimental.validateRSCRequestHeaders`).
+    pub validate_rsc: bool,
+    /// The output for "not found".
+    pub not_found: Output,
+    pub routing: Routing,
+    /// By URL pathname, percent-encoded as in a request.
+    pub outputs: BTreeMap<String, Output>,
+}
+
+/// What made an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    AppPage,
+    AppRoute,
+    Pages,
+    PagesApi,
+}
+
+impl Kind {
+    /// Part of the App Router.
+    #[must_use]
+    pub fn is_app(self) -> bool {
+        matches!(self, Self::AppPage | Self::AppRoute)
+    }
+
+    /// Shows a page, so without a Server Action it can only be read.
+    #[must_use]
+    pub fn is_page(self) -> bool {
+        matches!(self, Self::AppPage | Self::Pages)
+    }
+}
+
+/// One output. Files are relative to `<build>/files`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Output {
+    /// A handler that a worker runs.
+    Function { kind: Kind, run: PathBuf },
+    Static {
+        file: PathBuf,
+        content_type: String,
+        /// The name holds a hash of the content, so browsers may keep it forever.
+        immutable: bool,
+    },
+    Prerender {
+        kind: Kind,
+        /// The handler that renders it. A page without data has none.
+        run: Option<PathBuf>,
+        /// Requests that must reach the handler: Server Actions, for example.
+        bypass_for: Vec<Condition>,
+        /// Present when the server may send it without a worker.
+        page: Option<Prerender>,
+    },
+}
+
+/// A complete prerender that no timer revalidates.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Prerender {
+    pub file: PathBuf,
+    pub status: u16,
+    pub headers: BTreeMap<String, Vec<String>>,
+    pub etag: Option<String>,
+    /// The value of the draft mode cookie.
+    pub bypass_token: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ManifestError {
+    Read(PathBuf, std::io::Error),
+    Parse(PathBuf, serde_json::Error),
+    /// The build is from another version of next-rs.
+    Version(u32),
+    /// A file of the manifest is outside the build, or missing.
+    BadFile {
+        output: String,
+        file: PathBuf,
+    },
+}
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(path, e) => write!(
+                f,
+                "cannot read {}: {e}. Run `next-rs build <app>` first, then start its .next-rs folder",
+                path.display()
+            ),
+            Self::Parse(path, e) => write!(f, "{} is not a next-rs manifest: {e}", path.display()),
+            Self::Version(v) => write!(
+                f,
+                "the build has manifest version {v}, and this next-rs reads version {SCHEMA_VERSION}. Build the app again with this next-rs"
+            ),
+            Self::BadFile { output, file } => write!(
+                f,
+                "the file {} of the output {output} is missing or outside the build. Build the app again",
+                file.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+impl Manifest {
+    /// Reads the manifest of `build` and checks that every file it names is inside the build
+    /// (SEC-4), also after links are followed. The files to send are
+    /// absolute in the result; the `run` files stay relative, for the worker.
+    ///
+    /// # Errors
+    ///
+    /// See [`ManifestError`].
+    pub fn load(build: &Path) -> Result<Self, ManifestError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Version {
+            schema_version: u32,
+        }
+        let path = build.join("next-rs-manifest.json");
+        let text = fs::read(&path).map_err(|e| ManifestError::Read(path.clone(), e))?;
+        let parse = |e| ManifestError::Parse(path.clone(), e);
+        // The version first: another version may not parse at all.
+        let Version { schema_version } = serde_json::from_slice(&text).map_err(parse)?;
+        if schema_version != SCHEMA_VERSION {
+            return Err(ManifestError::Version(schema_version));
+        }
+        let mut manifest: Self = serde_json::from_slice(&text).map_err(parse)?;
+        let files = build.join("files");
+        let root = files
+            .canonicalize()
+            .map_err(|e| ManifestError::Read(files.clone(), e))?;
+        let absolute = |output: &str, file: &mut PathBuf| {
+            let inside = file.components().all(|c| matches!(c, Component::Normal(_)));
+            let real = root.join(&*file).canonicalize().ok();
+            if inside && real.is_some_and(|real| real.starts_with(&root)) {
+                // The path as named, not `real`: Next.js may replace the file.
+                *file = root.join(&*file);
+                return Ok(());
+            }
+            Err(ManifestError::BadFile {
+                output: output.to_owned(),
+                file: file.clone(),
+            })
+        };
+        let not_found = (&String::from("not found"), &mut manifest.not_found);
+        for (name, output) in manifest.outputs.iter_mut().chain([not_found]) {
+            match output {
+                Output::Static { file, .. } => absolute(name, file)?,
+                // The worker finds `run` itself, so it stays relative.
+                Output::Function { run, .. } => absolute(name, &mut run.clone())?,
+                Output::Prerender { run, page, .. } => {
+                    if let Some(run) = run {
+                        absolute(name, &mut run.clone())?;
+                    }
+                    if let Some(page) = page {
+                        absolute(name, &mut page.file)?;
+                    }
+                }
+            }
+        }
+        Ok(manifest)
+    }
+
+    #[must_use]
+    pub fn router_config(&self) -> RouterConfig {
+        RouterConfig {
+            build_id: self.build_id.clone(),
+            base_path: self.base_path.clone(),
+            pathnames: self.outputs.keys().cloned().collect(),
+            routes: self.routing.clone(),
+        }
+    }
+}

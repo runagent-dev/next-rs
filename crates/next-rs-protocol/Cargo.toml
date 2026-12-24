@@ -1,0 +1,16 @@
+[package]
+name = "next-rs-protocol"
+description = "The build manifest and the control messages between the next-rs server and its workers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+next-rs-router = { path = "../next-rs-router" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

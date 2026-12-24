@@ -12,7 +12,7 @@ The PRD's five layers ("Compatibility and testing"), and where each one stands:
 | --- | --- | --- | --- |
 | 1. Unit and golden tests | Rust `cargo test`, script `node --test`, goldens from the oracle | `verify.sh`, every push | **Running** |
 | 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Set up**: baseline target `next-start` |
-| 3. Comparison tests | The same requests to `next start` and next-rs; compare status, headers, body, cookies, cache | PRs (subset), nightly | Phase 1, when a host exists |
+| 3. Comparison tests | `compat/server`: the same requests to `next start` and next-rs on one build; compare status, headers and body. Each allowed difference is listed in `responses.test.mjs` with its reason | `verify.sh`, every push | **Running** |
 | 4. Browser tests | Playwright: navigation, hydration, prefetch, Server Actions | Nightly | Phase 1 |
 | 5. Real apps | 20 open-source apps plus library fixtures | Nightly | Phase 0 (analyzer scan), Phase 4 |
 

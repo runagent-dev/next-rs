@@ -1,0 +1,93 @@
+// Builds a fixture and serves it with `next start` and with `next-rs start`.
+import { execFile, spawn } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+export const root = fileURLToPath(new URL('../..', import.meta.url));
+const oracle = join(root, 'compat/oracle');
+const next = join(oracle, 'node_modules/next/dist/bin/next');
+export const binary = process.env.NEXT_RS_BIN ?? join(root, 'target/debug/next-rs');
+export const skip = !existsSync(next) && 'the oracle is not installed (scripts/setup.sh)';
+
+const cleanups = [];
+export async function cleanup() {
+  for (const f of cleanups.splice(0).reverse()) await f();
+}
+
+const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1' };
+
+/** A build of a copy of `fixture`, for both servers. The copy lives in the oracle, for its `next`. */
+export async function build(fixture) {
+  if (!existsSync(binary)) throw new Error(`${binary} is missing. Run: cargo build -p next-rs-cli`);
+  const dir = mkdtempSync(join(oracle, '.work-'));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(join(root, fixture), dir, { recursive: true });
+  await promisify(execFile)(binary, ['build', dir], { env });
+  return dir;
+}
+
+export async function freePort() {
+  const server = createServer().listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+/** Starts a server and waits until it listens. */
+async function start(command, args, options, port) {
+  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], ...options });
+  const server = { child, port, log: '' };
+  child.stdout.on('data', (d) => (server.log += d));
+  child.stderr.on('data', (d) => (server.log += d));
+  server.exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve(code ?? signal)));
+  server.stop = async (signal = 'SIGTERM') => {
+    child.kill(signal);
+    return server.exited;
+  };
+  cleanups.push(() => server.stop('SIGKILL'));
+  const deadline = Date.now() + 30_000;
+  while (!/ready/i.test(server.log)) {
+    if (child.exitCode !== null || Date.now() > deadline) throw new Error(`${command} did not start:\n${server.log}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return server;
+}
+
+export async function nextStart(dir) {
+  const port = await freePort();
+  return start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env }, port);
+}
+
+export async function nextRs(dir, { args = [], env: more = {} } = {}) {
+  const port = await freePort();
+  return start(binary, ['start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), ...args], { cwd: root, env: { ...env, ...more } }, port);
+}
+
+/** One request, with the path exactly as given. Resolves with the whole response. */
+export function fetchRaw(server, path, { method = 'GET', headers = {}, body, onChunk, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port: server.port, path, method, agent: false, signal, headers: { host: 'app.test', ...headers } });
+    req.once('error', reject);
+    req.once('response', (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => {
+        chunks.push(chunk);
+        onChunk?.(chunk.toString());
+      });
+      res.once('error', reject);
+      res.once('end', () => resolve({ status: res.statusCode, headers: res.headersDistinct, body: Buffer.concat(chunks).toString() }));
+    });
+    req.end(body);
+  });
+}
+
+/** The processes that run the worker script of this build. */
+export async function workers(server) {
+  const { stdout } = await promisify(execFile)('ps', ['-o', 'pid=', '--ppid', String(server.child.pid)]).catch((e) => e);
+  return stdout.trim().split(/\s+/).filter(Boolean).map(Number);
+}

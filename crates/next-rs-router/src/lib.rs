@@ -126,6 +126,15 @@ pub struct Resolution {
     pub headers: HeaderMap,
 }
 
+/// Whether the request meets at least one condition.
+#[must_use]
+pub fn any_matches(list: &[Condition], url: &Url, headers: &HeaderMap) -> bool {
+    list.iter().any(|condition| {
+        let compiled = [conditions::Compiled::new(condition.clone())];
+        conditions::check_has(&compiled, url, headers).is_some()
+    })
+}
+
 /// A route with its pattern compiled.
 struct Compiled {
     route: Route,
@@ -149,6 +158,16 @@ pub struct Router {
 }
 
 impl Router {
+    /// `pathCouldBeIntercepted`: whether the answer for this URL can depend on the page that the
+    /// client comes from. The build makes such a rewrite for each interception route.
+    #[must_use]
+    pub fn could_be_intercepted(&self, url: &Url) -> bool {
+        self.before_files.iter().any(|compiled| {
+            let from_page = |c: &Condition| c.key.as_deref() == Some("next-url");
+            compiled.route.has.iter().any(from_page) && compiled.regex.find(url.path()).is_some()
+        })
+    }
+
     /// Compiles the routes.
     ///
     /// # Errors

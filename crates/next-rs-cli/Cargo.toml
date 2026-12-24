@@ -1,6 +1,6 @@
 [package]
 name = "next-rs-cli"
-description = "The next-rs command. Phase 0 has one subcommand: analyze."
+description = "The next-rs command: build, start and analyze."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 next-rs-analyzer = { path = "../next-rs-analyzer" }
+next-rs-host = { path = "../next-rs-host" }
+next-rs-supervisor = { path = "../next-rs-supervisor" }
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

@@ -2,8 +2,25 @@
 
 # next-rs
 
-A Rust host for Next.js apps: run existing apps with far less memory and CPU. Status: Phase 0
-(baseline and feasibility). See [the PRD](docs/prd.md).
+A Rust host for Next.js apps. The goal: run existing apps with far less memory and CPU. Status:
+Phase 1 (drop-in server), not ready for production. See [the PRD](docs/prd.md).
+
+## Try it
+
+With an app on Next.js 16.5.3 and Node 22+:
+
+```sh
+cargo build --release
+target/release/next-rs build path/to/app          # runs `next build` with the next-rs adapter
+target/release/next-rs start path/to/app/.next-rs # replaces `next start`
+```
+
+Rust sends static files and prerendered pages. The original Next.js handlers render the rest in a
+Node process that starts on the first request that needs it.
+
+Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
+servers, which `next-rs build` refuses by name; and `next/image` optimization, which answers 501.
+We have not measured memory and CPU of the server yet.
 
 ## Develop
 

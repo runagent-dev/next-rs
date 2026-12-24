@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 bytes = "1"
+flate2 = "1"
 http = "1"
 http-body-util = "0.1"
 httpdate = "1"

@@ -3,6 +3,7 @@
 # usage: scripts/suite.sh setup                      check out the pinned Next.js, install, build, get Chromium
 #        scripts/suite.sh run <target> [options] [test files...]
 #            --concurrency N   suites at a time (default 2)
+#            --retries N       tries again for a failing suite (default 2, the default of Next.js)
 #            --group I/N       run the I-th of N equal groups (sharding)
 #            test files        e.g. test/e2e/app-dir/rsc-basic/rsc-basic.test.ts; none = the whole suite
 #        scripts/suite.sh help                       this text
@@ -13,7 +14,7 @@
 # Chromium's system libraries: with sudo, `pnpm playwright install-deps chromium` in the checkout;
 # without it, setup extracts the missing ones from .deb files into ~/.cache/next-rs/syslibs.
 set -euo pipefail
-case "${1:-}" in help | -h | --help | "") sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [[ -n ${1:-} ]]; exit ;; esac
+case "${1:-}" in help | -h | --help | "") sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; [[ -n ${1:-} ]]; exit ;; esac
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 nextjs="${NEXT_RS_NEXTJS_DIR:-$HOME/.cache/next-rs/nextjs}"
 syslibs="$HOME/.cache/next-rs/syslibs"
@@ -68,11 +69,13 @@ case "$1" in
     check_pin
     [[ "$(cat "$nextjs/.next-rs-ready" 2>/dev/null)" == "$(pin commit)" ]] || { echo "suite: the checkout is not built. Run: scripts/suite.sh setup" >&2; exit 2; }
     concurrency=2
+    retries=2
     group=()
     files=()
     while (($#)); do
       case "$1" in
         --concurrency) concurrency="$2"; shift 2 ;;
+        --retries) retries="$2"; shift 2 ;;
         --group) group=(-g "$2"); shift 2 ;;
         *) files+=("$1"); shift ;;
       esac
@@ -88,7 +91,7 @@ case "$1" in
       echo "node: $(node -v)"
       echo "host: $(uname -srm), $(nproc) cpus"
       [[ ! -d "$syslibs/root" ]] || echo "chromium libs: $syslibs (extracted .debs, no system fonts)"
-      echo "args: --concurrency $concurrency ${group[*]} ${files[*]}"
+      echo "args: --concurrency $concurrency --retries $retries ${group[*]} ${files[*]}"
     } > "$run_dir/meta.txt"
     echo "suite: run dir $run_dir"
     rc=0
@@ -106,7 +109,7 @@ case "$1" in
         NEXT_TEST_DEPLOY_SCRIPT_PATH="$scripts_dir/deploy.sh" \
         NEXT_TEST_DEPLOY_LOGS_SCRIPT_PATH="$scripts_dir/logs.sh" \
         NEXT_TEST_CLEANUP_SCRIPT_PATH="$scripts_dir/cleanup.sh" \
-        node run-tests.js -c "$concurrency" "${group[@]}" --type e2e "${files[@]}"
+        node run-tests.js -c "$concurrency" --retries "$retries" "${group[@]}" --type e2e "${files[@]}"
     ) 2>&1 | tee "$run_dir/run.log" || rc=$?
     while IFS= read -r -d '' f; do
       rel="${f#"$nextjs"/}"

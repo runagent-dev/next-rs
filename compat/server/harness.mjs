@@ -80,7 +80,7 @@ export function fetchRaw(server, path, { method = 'GET', headers = {}, body, onC
         onChunk?.(chunk.toString());
       });
       res.once('error', reject);
-      res.once('end', () => resolve({ status: res.statusCode, headers: res.headersDistinct, body: Buffer.concat(chunks).toString() }));
+      res.once('end', () => resolve({ status: res.statusCode, headers: res.headersDistinct, raw: Buffer.concat(chunks), body: Buffer.concat(chunks).toString() }));
     });
     req.end(body);
   });

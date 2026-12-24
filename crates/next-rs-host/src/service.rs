@@ -17,7 +17,7 @@ use crate::body::{self, Body, Error};
 use crate::forwarded::{self, Network};
 use crate::headers::{INVOKE, NO_STORE, cookie, remove_internal, text};
 use crate::proxy::Proxy;
-use crate::{files, rsc};
+use crate::{compress, files, rsc};
 
 /// `getCacheControlHeader` for a page that no timer revalidates.
 const ONE_YEAR: &str = "s-maxage=31536000";
@@ -52,8 +52,8 @@ struct Invoke<'a> {
     headers: HeaderMap,
     /// The query after rewrites, when they changed it.
     query: Option<Vec<(String, String)>>,
-    /// `_next/data` of a page with `getStaticProps`.
-    is_static_data: bool,
+    /// `_next/data` of a dynamic route or a page with `getStaticProps`.
+    names_route: bool,
 }
 
 /// A page to send, with what the request changes about it.
@@ -100,7 +100,12 @@ impl Service {
     /// Answers a request. Never fails: an error is a response, and its details go to the log.
     pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
         let path = request.uri().path().to_owned();
+        let method = request.method().clone();
+        let accepts_gzip = compress::accepts_gzip(request.headers());
         match self.answer(request, peer).await {
+            Ok(response) if self.manifest.compress => {
+                compress::apply(&method, accepts_gzip, response)
+            }
             Ok(response) => response,
             Err(e) => {
                 let mut message = e.to_string();
@@ -146,11 +151,11 @@ impl Service {
             );
         }
         if let Some(target) = &resolution.target
-            && !self.error_pages.contains(&target.pathname)
-            && let Some(output) = self.manifest.outputs.get(&target.pathname)
+            && let Some((name, output)) = self.manifest.output(&target.pathname)
+            && !self.error_pages.contains(name)
         {
             return self
-                .output(request, &url, &resolution, target, output)
+                .output(request, &url, &resolution, target, (name, output))
                 .await;
         }
         if let (Some(status), Some(location)) =
@@ -172,7 +177,7 @@ impl Service {
         url: &Url,
         resolution: &Resolution,
         target: &Target,
-        output: &Output,
+        (name, output): (&str, &Output),
     ) -> Result<Response<Body>, Error> {
         let status = resolution.status.map(StatusCode::from_u16).transpose()?;
         let readable = matches!(*request.method(), Method::GET | Method::HEAD);
@@ -224,12 +229,8 @@ impl Service {
         }
         // A page has data for RSC requests; the prerender of a route handler does not.
         let variant = if is_rsc && kind == Kind::AppPage && page.is_some() {
-            rsc::output(
-                &target.pathname,
-                &self.manifest.base_path,
-                request.headers(),
-            )
-            .and_then(|name| self.prerender(&name))
+            rsc::output(name, &self.manifest.base_path, request.headers())
+                .and_then(|data| self.prerender(&data))
         } else {
             page
         };
@@ -254,7 +255,8 @@ impl Service {
             status,
             headers,
             query: rewritten_query(url, target),
-            is_static_data: is_prerender && request.uri().path().contains("/_next/data/"),
+            names_route: (is_prerender || name.contains('['))
+                && request.uri().path().contains("/_next/data/"),
         };
         self.invoke(request, invoke).await
     }
@@ -370,6 +372,12 @@ impl Service {
             text(headers, "sec-fetch-dest"),
             Some(dest) if !matches!(dest, "document" | "iframe" | "frame" | "embed" | "object" | "empty")
         );
+        if path == format!("{}/_next/image", self.manifest.base_path) {
+            return Ok(plain(
+                StatusCode::NOT_IMPLEMENTED,
+                "next-rs does not optimize images yet. Set images.unoptimized in next.config.",
+            ));
+        }
         if path.starts_with(&assets) || is_part {
             return Ok(plain(StatusCode::NOT_FOUND, "Not Found"));
         }
@@ -405,7 +413,7 @@ impl Service {
             status: Some(StatusCode::NOT_FOUND),
             headers: config_headers,
             query: None,
-            is_static_data: false,
+            names_route: false,
         };
         self.invoke(request, invoke).await
     }
@@ -415,7 +423,7 @@ impl Service {
         mut request: Request<Incoming>,
         invoke: Invoke<'_>,
     ) -> Result<Response<Body>, Error> {
-        if invoke.is_static_data {
+        if invoke.names_route {
             // Makes the handler name its route, for the client router. The client's own copy of
             // the header is gone.
             request

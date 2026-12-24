@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
 
@@ -31,9 +32,9 @@ function normalize(response) {
   for (const [name, values] of Object.entries(response.headers)) {
     if (IGNORED_HEADERS.has(name)) continue;
     // One list or several lines, repeated names: the same meaning (RFC 9110, 5.3). `next start`
-    // sends x-nextjs-prerender twice. It adds Accept-Encoding because it compresses; we do not yet.
+    // sends x-nextjs-prerender twice.
     const list = name === 'set-cookie' ? values : values.flatMap((v) => (['vary', 'allow', 'x-nextjs-prerender'].includes(name) ? v.split(/,\s*/) : [v]));
-    const set = [...new Set(list)].filter((v) => !(name === 'vary' && v === 'Accept-Encoding'));
+    const set = [...new Set(list)];
     if (set.length > 0) headers[name] = set.sort();
   }
   // A random id for each render (`metadata.tsx`).
@@ -88,20 +89,36 @@ const same = [
   ['GET', '/dash/'], ['GET', '/dash/?a=1'], ['GET', '//dash?x=1'], ['GET', '/blog//a'], ['GET', '/%2e%2e/%2e%2e/etc/passwd'], ['GET', '/..%2f..%2fetc/passwd'],
 ];
 
-test('RTE-1 RTE-2 RTE-3 responses equal those of next start', { skip, concurrency: 8 }, async (t) => {
-  const buildId = readFileSync(join(dir, '.next/BUILD_ID'), 'utf8');
-  await Promise.all(same.map(async ([method, path, headers = {}, body]) => {
+/** The same for a Pages Router app with a base path and trailing slashes. */
+const samePagesBase = [
+  '/base/', '/base', '/', '/base/?a=1', '/base/about/', '/base/about', '/base/about/?x=1', '/base/post/a/b/', '/base/post/none/', '/base/home/ann/', '/base/home/ann/?a=1',
+  '/base/old/', '/base/old', '/base/nope/', '/base/nope', '/nope', '/about/', '/base/404/', '/base/x.txt', '/x.txt', '/base/api/url/?q=1', '/base/api/url',
+  '/base/_next/data/BUILD/index.json?a=1', '/base/_next/data/BUILD/post/a.json', '/base/_next/data/BUILD/nope.json', '/base/index/', '/base//about/',
+].map((path) => ['GET', path]);
+
+async function compare(t, app, [a, b], requests) {
+  const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
+  await Promise.all(requests.map(([method, path, headers = {}, body]) => {
     const name = `${method} ${path} ${Object.entries(headers).map((h) => h.join('=')).join(' ')}`.trim();
-    await t.test(name, async () => {
+    return t.test(name, async () => {
       const target = path.replace('BUILD', buildId);
-      const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, target, { method, headers, body })));
+      const [wanted, got] = await Promise.all([a, b].map((s) => fetchRaw(s, target, { method, headers, body })));
       // The echo shows the port of each server.
-      b.body = b.body.replaceAll(String(ours.port), String(theirs.port));
+      got.body = got.body.replaceAll(String(b.port), String(a.port));
       // Our connection to the worker is another one.
-      a.body = a.body.replace('"connection":"close",', '');
-      assertSame(b, a, `${method} ${path}`);
+      wanted.body = wanted.body.replace('"connection":"close",', '');
+      assertSame(got, wanted, `${method} ${path}`);
     });
   }));
+}
+
+test('RTE-1 RTE-2 RTE-3 responses equal those of next start', { skip, concurrency: 8 }, async (t) => {
+  await compare(t, dir, [theirs, ours], same);
+});
+
+test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip, concurrency: 8 }, async (t) => {
+  const app = await build('fixtures/apps/pages-base');
+  await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), samePagesBase);
 });
 
 test('RTE-2 a missing page as RSC data is the not-found page', { skip }, async () => {
@@ -109,6 +126,21 @@ test('RTE-2 a missing page as RSC data is the not-found page', { skip }, async (
   assert.deepEqual([b.status, b.headers['content-type'], b.headers['cache-control']], [a.status, a.headers['content-type'], a.headers['cache-control']]);
   // Not equal as text: the flags for prefetching differ, because the worker renders it.
   for (const { body } of [a, b]) assert.match(body, /custom not found/);
+});
+
+test('RTE-2 RTE-4 gzip for a client that accepts it, also while streaming', { skip }, async () => {
+  const headers = { 'accept-encoding': 'gzip' };
+  const src = /\/_next\/static\/chunks\/[^"]+\.js/.exec((await fetchRaw(ours, '/')).body)[0];
+  for (const path of ['/', '/dash', '/hi.txt', '/api/item/1', '/nope', src]) {
+    const [a, b, plain] = await Promise.all([fetchRaw(theirs, path, { headers }), fetchRaw(ours, path, { headers }), fetchRaw(ours, path)]);
+    assert.deepEqual([b.headers['content-encoding'], b.headers.vary?.join(', ')], [a.headers['content-encoding'], a.headers.vary?.join(', ')], path);
+    const text = b.headers['content-encoding'] ? gunzipSync(b.raw).toString() : b.body;
+    if (path !== '/dash') assert.equal(text, plain.body, path);
+  }
+  const began = Date.now();
+  const chunks = [];
+  await fetchRaw(ours, '/slow', { headers, onChunk: () => chunks.push(Date.now() - began) });
+  assert.ok(chunks.at(-1) - chunks[0] > 500, chunks.join());
 });
 
 test('CAC-1 a hashed asset is immutable, equal and answers 304', { skip }, async () => {
@@ -122,6 +154,12 @@ test('CAC-1 a hashed asset is immutable, equal and answers 304', { skip }, async
     assert.equal(again[1].status, 304);
     assertSame(again[1], again[0], path);
   }
+});
+
+test('BLD-3 image optimization says that it is missing', { skip }, async () => {
+  const response = await fetchRaw(ours, '/_next/image?url=%2Fhi.txt&w=64&q=75');
+  assert.equal(response.status, 501);
+  assert.match(response.body, /images\.unoptimized/);
 });
 
 test('CAC-1 a range outside the file is 416 with its size', { skip }, async () => {

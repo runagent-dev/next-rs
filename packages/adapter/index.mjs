@@ -5,7 +5,7 @@
 //   <out>/files/                  every file the outputs need, at its path from the repository root
 //
 // Plain JavaScript, because Next.js loads it from the user's project without a build step.
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -46,6 +46,14 @@ function walk(dir, prefix = '') {
   });
 }
 
+/** Copies a file, a folder or a link. A link stays a link: its target may come later. */
+export function copy(from, to) {
+  cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+  const { atimeMs, mtimeMs } = lstatSync(from);
+  // The ETag of a file holds its time in whole milliseconds. `preserveTimestamps` can lose one.
+  if (lstatSync(to).isFile()) utimesSync(to, atimeMs / 1000, Math.round(mtimeMs) / 1000);
+}
+
 function write(ctx, out) {
   const { outputs, routing, config, repoRoot, projectDir, distDir } = ctx;
   const next = createRequire(join(projectDir, 'package.json'));
@@ -65,10 +73,7 @@ function write(ctx, out) {
     if (to.startsWith('../')) throw new Error(`next-rs: ${file} is outside the repository root ${repoRoot}`);
     if (!copied.has(to)) {
       copied.add(to);
-      cpSync(file, join(out, 'files', to), { recursive: true, verbatimSymlinks: true });
-      const { atimeMs, mtimeMs } = statSync(file);
-      // The ETag of a file holds its time in whole milliseconds. `preserveTimestamps` can lose one.
-      utimesSync(join(out, 'files', to), atimeMs / 1000, Math.round(mtimeMs) / 1000);
+      copy(file, join(out, 'files', to));
     }
     return to;
   };
@@ -79,8 +84,10 @@ function write(ctx, out) {
   for (const [kind, o] of Object.keys(kinds).flatMap((list) => outputs[list].map((o) => [kinds[list], o]))) {
     for (const file of Object.values(o.assets)) add(file);
     const output = { type: 'function', kind, run: add(o.filePath) };
-    byId.set(o.id, { ...output, pathname: o.pathname });
-    result[o.pathname] = output;
+    // The build names the home page of the Pages Router after its file.
+    const pathname = kind === 'pages' && o.pathname === `${config.basePath}/index` ? config.basePath || '/' : o.pathname;
+    byId.set(o.id, { ...output, pathname });
+    result[pathname] = output;
   }
   for (const file of walk(join(projectDir, 'public'))) {
     const path = join(projectDir, 'public', file);
@@ -157,6 +164,7 @@ function write(ctx, out) {
     basePath: config.basePath,
     projectDir: posix(relative(repoRoot, projectDir)),
     distDir: posix(relative(projectDir, distDir)),
+    compress: config.compress !== false,
     poweredByHeader: config.poweredByHeader !== false,
     // experimental.validateRSCRequestHeaders, on by default.
     validateRsc: config.experimental?.validateRSCRequestHeaders !== false,
@@ -180,5 +188,9 @@ export default {
     }
     mkdirSync(out, { recursive: true });
     write(ctx, out);
+    const { images } = ctx.config;
+    if (!images.unoptimized && images.loader === 'default') {
+      console.warn('next-rs: next/image does not work yet: the server answers /_next/image with 501. If the app uses it, set images.unoptimized in next.config.');
+    }
   },
 };

@@ -4,6 +4,7 @@
 //! to the worker, which runs the original Next.js handlers, and streams back.
 
 mod body;
+mod compress;
 mod files;
 mod forwarded;
 mod headers;

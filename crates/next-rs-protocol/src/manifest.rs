@@ -1,6 +1,6 @@
 //! `next-rs-manifest.json`, written by `packages/adapter/index.mjs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +19,8 @@ pub struct Manifest {
     pub build_id: String,
     pub base_path: String,
     pub powered_by_header: bool,
+    /// Compress responses (`compress` of next.config).
+    pub compress: bool,
     /// Check the `_rsc` parameter of RSC requests (`experimental.validateRSCRequestHeaders`).
     pub validate_rsc: bool,
     /// The output for "not found".
@@ -129,6 +131,15 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 impl Manifest {
+    /// The output with this pathname, also when it has a slash at the end, and its own pathname.
+    #[must_use]
+    pub fn output(&self, pathname: &str) -> Option<(&str, &Output)> {
+        let find = |name: &str| self.outputs.get_key_value(name);
+        find(pathname)
+            .or_else(|| find(pathname.strip_suffix('/')?))
+            .map(|(name, output)| (name.as_str(), output))
+    }
+
     /// Reads the manifest of `build` and checks that every file it names is inside the build
     /// (SEC-4), also after links are followed. The files to send are
     /// absolute in the result; the `run` files stay relative, for the worker.
@@ -187,12 +198,20 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// What the router needs. Pages are also there with a slash at the end: with `trailingSlash`
+    /// their address has one, and `@next/routing` compares the whole path.
     #[must_use]
     pub fn router_config(&self) -> RouterConfig {
+        let with_slash = |(path, output): (&String, &Output)| {
+            let is_file = matches!(output, Output::Static { .. });
+            (!is_file && !path.ends_with('/')).then(|| format!("{path}/"))
+        };
+        let mut pathnames: BTreeSet<String> = self.outputs.keys().cloned().collect();
+        pathnames.extend(self.outputs.iter().filter_map(with_slash));
         RouterConfig {
             build_id: self.build_id.clone(),
             base_path: self.base_path.clone(),
-            pathnames: self.outputs.keys().cloned().collect(),
+            pathnames,
             routes: self.routing.clone(),
         }
     }

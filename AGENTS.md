@@ -38,6 +38,8 @@ Every tool lives in `scripts/` and prints its usage with `help`.
 | `scripts/oracle.sh regen` / `check` | Write or check goldens against the pinned Next.js |
 | `node scripts/reqs.mjs coverage` | Which PRD requirements have tests |
 | `npm test` | The tests of the scripts themselves |
+| `scripts/suite.sh setup` / `run <target> [suites]` | The official Next.js suite (docs/testing.md) |
+| `node scripts/protected.mjs check` / `accept` | The protected set: passing tests stay passing |
 
 ## Rules
 

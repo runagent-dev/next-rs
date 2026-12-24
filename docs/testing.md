@@ -11,7 +11,7 @@ The PRD's five layers ("Compatibility and testing"), and where each one stands:
 | Layer | What | Runs in | Status |
 | --- | --- | --- | --- |
 | 1. Unit and golden tests | Rust `cargo test`, script `node --test`, goldens from the oracle | `verify.sh`, every push | **Running** |
-| 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | Nightly | Phase 0 task |
+| 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Set up**: baseline target `next-start` |
 | 3. Comparison tests | The same requests to `next start` and next-rs; compare status, headers, body, cookies, cache | PRs (subset), nightly | Phase 1, when a host exists |
 | 4. Browser tests | Playwright: navigation, hydration, prefetch, Server Actions | Nightly | Phase 1 |
 | 5. Real apps | 20 open-source apps plus library fixtures | Nightly | Phase 0 (analyzer scan), Phase 4 |
@@ -61,11 +61,50 @@ Each test names the PRD requirement it covers (`cmp_1_...`, `'RTE-1 ...'`).
 `verify.sh`) fails when a test names an ID the PRD does not have. A requirement without tests is
 not done, whatever its code says.
 
+## The official suite (layer 2)
+
+`scripts/suite.sh` runs Next.js's own e2e tests in deploy mode, the way the
+[Testing Adapters](https://nextjs.org/docs/app/api-reference/adapters/testing-adapters) page
+describes. The harness creates each test app, then calls a **target**'s three scripts:
+
+```text
+compat/targets/<target>/deploy.sh    install + build + start; print only the URL on stdout
+compat/targets/<target>/logs.sh      BUILD_ID / DEPLOYMENT_ID / NEXT_SUPPORTS_IMMUTABLE_ASSETS first, then logs
+compat/targets/<target>/cleanup.sh   stop what deploy started
+```
+
+- **`next-start`** is plain `next build` + `next start`. The PRD asks for this run first: its
+  failures are the baseline, so they are never blamed on next-rs.
+- **`next-rs`** comes in Phase 1 with the same three scripts, so the two runs compare test by test.
+- `compat/targets/targets.test.mjs` checks each target against the contract on a tiny app
+  (`NEXT_RS_SLOW_TESTS=1`). It caught a real hang: a server started in the background kept the
+  URL pipe open, so the harness would have waited forever.
+
+```sh
+scripts/suite.sh setup                                    # once: checkout at the pin, build, Chromium
+scripts/suite.sh run next-start test/e2e/app-dir/dynamic/dynamic.test.ts   # some suites
+scripts/suite.sh run next-start --group 1/16 --concurrency 4              # one shard of the whole suite
+```
+
+A run goes to `target/suite/<target>/<time>/`: `meta.txt` (versions, host, arguments),
+`run.log`, `raw/*.results.json` (Jest JSON), `tests.json` (one record per test) and
+`summary.json`. The filter `test/deploy-tests-manifest.json` applies, as the docs require.
+
+Chromium needs system libraries. With sudo, run `sudo pnpm playwright install-deps chromium` in the
+checkout. Without it, `setup` extracts the missing libraries from Ubuntu `.deb` files into
+`~/.cache/next-rs/syslibs`. That copy has no system fonts, so screenshot tests can differ;
+`meta.txt` records it.
+
 ## Regressions: passing tests stay passing
 
-From tsc-rs's "protected set": once a test passes, it must keep passing, by name. For layer 1 this
-is simple, because everything must pass. Layers 2 to 5 will have many failures at first (the
-official suite will start mostly red). When the first of them lands, it gets a committed list of
-passing test names, and a check that fails when a listed test stops passing. The list only grows,
-and every skip goes in `compat/skips.toml` with an ID, a reason, an owner and an issue (PRD
-"Rules").
+This is the "protected set" from tsc-rs. Once a test passes, it must keep passing, by name, and new
+passes never make up for lost ones.
+
+- `compat/protected/<target>.json` lists `"<suite> > <test name>"` for each protected test.
+- `scripts/suite.sh run` ends with `scripts/protected.mjs check`. It fails when a protected test
+  failed (**lost**) or did not run (**missing**). A run of only some suites checks only those
+  suites.
+- `node scripts/protected.mjs accept <target> <run-dir>` adds a run's passes. It never removes an
+  entry. Removing one, for example after an upstream rename at a pin bump, is a hand edit with the
+  reason in the commit, and it gets reviewed.
+- Every skip goes in `compat/skips.toml` with an ID, a reason, an owner and an issue (PRD "Rules").

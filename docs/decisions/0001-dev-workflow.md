@@ -30,8 +30,10 @@ nightly-only builds, multi-agent review rules. We leave those out.
    without a PRD requirement ID, unless a trailer gives the reason.
 4. **Traceability.** Test names carry requirement IDs; `scripts/reqs.mjs` reports coverage.
 5. **Toolchain.** `rust-toolchain.toml` pins Rust 1.100.1; `.nvmrc` pins Node 22.
-6. **Protected set** for layers 2 to 5 arrives with the first suite that can be red (the official
-   suite), not before.
+6. **Protected set** for layers 2 to 5: `compat/protected/<target>.json`, checked after every
+   official-suite run (`scripts/protected.mjs`). It only grows; a removal is a reviewed hand edit.
+7. **Official suite** through the documented adapter test contract, with plain `next start` as the
+   first target (`compat/targets/next-start`), so baseline failures are known before next-rs runs.
 
 ## Consequences
 

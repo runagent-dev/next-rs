@@ -25,7 +25,7 @@ run() {
 run fmt cargo fmt --all -- --check
 run clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 run cargo-test cargo test --workspace --locked
-run script-tests node --test 'scripts/**/*.test.mjs'
+run script-tests node --test 'scripts/**/*.test.mjs' 'compat/targets/*.test.mjs'
 run reqs node scripts/reqs.mjs check
 if [[ -d compat/oracle/node_modules/next ]]; then
   run oracle scripts/oracle.sh check

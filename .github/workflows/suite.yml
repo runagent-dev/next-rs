@@ -36,6 +36,9 @@ env:
   TARGET: ${{ inputs.target || 'next-start' }}
   SHARDS: 18
   NEXT_TELEMETRY_DISABLED: 1
+  # `packageManager` of the pinned Next.js. Not through corepack@0.31, as the Next.js docs do:
+  # it cannot start pnpm 12 (it looks for bin/pnpm.cjs).
+  PNPM_VERSION: 12.9.1
 
 jobs:
   build:
@@ -69,7 +72,7 @@ jobs:
           key: ${{ steps.key.outputs.key }}
           lookup-only: true
       - if: steps.cache.outputs.cache-hit != 'true'
-        run: npm i -g corepack@0.31 && corepack enable && scripts/suite.sh setup
+        run: npm i -g pnpm@$PNPM_VERSION && scripts/suite.sh setup
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
@@ -94,7 +97,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version-file: .nvmrc
-      - run: npm i -g corepack@0.31 && corepack enable
+      - run: npm i -g pnpm@$PNPM_VERSION
       - uses: actions/cache/restore@v4
         with:
           path: |

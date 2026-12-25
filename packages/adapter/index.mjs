@@ -222,8 +222,14 @@ function write(ctx, out) {
   const hasPages = '/_error' in pagesManifest || '/_app' in pagesManifest;
   const ownErrorPage = hasPages && '/500' in pagesManifest;
   const errorPath = `${config.basePath}/500`;
+  // The app folder can have a page or a handler at `/404` or `/500`. Without a pages folder, everything
+  // else there is the page for "not found", also when a dynamic route has such a path.
+  const statusPaths = ['/404', '/500'].map((path) => config.basePath + path);
+  const ownStatus = [...outputs.appPages, ...outputs.appRoutes].map((o) => o.pathname).filter((path) => statusPaths.includes(path));
+  const isHidden = (pathname) => !hasPages && statusPaths.some((path) => !ownStatus.includes(path) && (pathname === path || pathname === `${path}.rsc` || pathname.startsWith(`${path}.segments/`)));
   for (const o of outputs.staticFiles) {
     if (isData(o)) continue; // Says to a host that a page of the Pages Router has no RSC data.
+    if (ownStatus.includes(o.pathname)) continue;
     if (o.pathname === errorPath && !ownErrorPage) continue;
     if (/\.html$/.test(o.filePath) && !o.pathname.startsWith(`${config.basePath}/_next/`)) {
       // A page without data: `next start` sends it as a page, not as a file.
@@ -264,6 +270,7 @@ function write(ctx, out) {
     const f = o.fallback;
     const parent = byId.get(o.parentOutputId);
     if (parent === undefined) throw new Error(`next-rs: the prerender ${o.pathname} has no function ${o.parentOutputId}`);
+    if (isDynamic(parent.pathname) && isHidden(o.pathname)) continue;
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
     // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
     // its own cache, until the cache moves to the server (Phase 3).
@@ -323,10 +330,8 @@ function write(ctx, out) {
   const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
   const [appNotFound, page404, error] = ['/_not-found', '/404', '/_error'].map((p) => config.basePath + p);
   let notFound = result[appNotFound] ?? result[page404] ?? result[error];
-  // An app folder can have a page at `/404` or `/500`, which is not the one for "not found".
-  const isOwn = (output) => output?.kind === 'appPage' && output.run !== result[appNotFound]?.run;
   // With a timer, or a cache handler of the app, the handler has to look at it.
-  if (result[appNotFound] && !config.cacheHandler && !isOwn(result[page404]) && prerendered['/_not-found']?.initialRevalidateSeconds === false && result[page404]?.page) {
+  if (result[appNotFound] && !config.cacheHandler && !ownStatus.includes(page404) && prerendered['/_not-found']?.initialRevalidateSeconds === false && result[page404]?.page) {
     let headers = result[page404].page.headers;
     const page = { ...result[page404].page };
     // `/404` is a copy of it, which no worker writes again.
@@ -345,7 +350,7 @@ function write(ctx, out) {
   const errorData = `${dataPrefix}${ctx.buildId}/500.json`;
   if (result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };
   // Without a pages folder both addresses show it.
-  if (result[appNotFound] && !hasPages) for (const at of [page404, errorPath]) if (!isOwn(result[at])) result[at] = notFound;
+  if (result[appNotFound] && !hasPages) for (const at of [page404, errorPath]) if (!ownStatus.includes(at)) result[at] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');
   // The caches that the build filled. Without them the first request for a page with a timer renders
   // it again, and values that the build cached are lost (`file-system-cache.ts`).

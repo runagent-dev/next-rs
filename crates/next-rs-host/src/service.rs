@@ -1032,7 +1032,7 @@ fn refuse(
         return Some(response);
     }
     // The page for 404 answers, and any page for errors that is only a file.
-    let has_function = matches!(output, Output::Prerender { run: Some(_), .. });
+    let has_function = !matches!(output, Output::Prerender { run: None, .. });
     let answers = match error {
         Some(StatusCode::NOT_FOUND) => true,
         Some(_) => !has_function,

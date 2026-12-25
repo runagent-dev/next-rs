@@ -65,11 +65,17 @@ describe('caches', { concurrency: 4 }, () => {
     }
   });
 
-  test('RTE-1 RTE-3 an app has pages of its own at /404 and /500', { skip, concurrency: 8 }, async (t) => {
-    const app = await build('fixtures/apps/app-status-pages');
+  // Static pages, pages for each request, route handlers, and paths of a dynamic route.
+  for (const kind of ['pages', 'dynamic', 'routes', 'slugs']) test(`RTE-1 RTE-3 an app without a pages folder has /404 and /500 of its own: ${kind}`, { skip, concurrency: 8 }, async (t) => {
+    const app = await build(`fixtures/apps/app-status-${kind}`);
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
     const paths = ['/404', '/500', '/nope'];
-    await compare(t, app, servers, [...paths.map((path) => ['GET', path]), ...paths.map((path) => ['GET', `${path}?_rsc`, { rsc: '1' }]), ...methods(paths)]);
+    const requests = [...paths.map((path) => ['GET', path]), ...paths.map((path) => ['GET', `${path}?_rsc`, { rsc: '1' }]),
+      // Reviewed difference: methods other than GET for a path that a dynamic route does not list.
+      ...methods(kind === 'slugs' ? ['/404', '/500'] : paths)];
+    // Reviewed difference: `next start` never asks a handler at `/404` for an image. We do.
+    const isReviewed = ([method, path, headers]) => kind === 'routes' && path === '/404' && ['GET', 'HEAD'].includes(method) && headers?.['sec-fetch-dest'] === 'image';
+    await compare(t, app, servers, requests.filter((request) => !isReviewed(request)));
   });
 
   test('CAC-1 a page of an app with its own cache handler is new after a revalidation', { skip }, async () => {

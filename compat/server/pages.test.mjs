@@ -14,7 +14,7 @@ const samePagesBase = [
   '/base/old/', '/base/old', '/base/nope/', '/base/nope', '/nope', '/about/', '/base/404/', '/base/x.txt', '/x.txt', '/base/api/url/?q=1', '/base/api/url',
   '/base/_next/data/BUILD/index.json?a=1', '/base/_next/data/BUILD/post/a.json', '/base/_next/data/BUILD/nope.json', '/base/index/', '/base//about/', '/base/boom/', '/base/500/',
   '/base/p/a/', '/base/p/a/?id=zzz', '/base/p/%ff/', '/base/k/a/', '/base/k/b/?post-id=zzz', '/base/o/', '/base/o/x/y%20z/', '/base/any/', '/base/any/a/b/', '/base/home/caf%C3%A9/', '/b%61se/about/', '/b%61se/x.txt', '/base/%61bout/',
-  '/base/_next/data/BUILD/post/none.json', '/base/_next/data/BUILD/kept/a.json', '/base/_next/data/BUILD/boom.json',
+  '/base/_next/data/BUILD/post/none.json', '/base/_next/data/BUILD/kept/a.json', '/base/_next/data/BUILD/boom.json', '/base/markup/',
 ].map((path) => ['GET', path]);
 
 describe('Pages Router apps', { concurrency: 3 }, () => {

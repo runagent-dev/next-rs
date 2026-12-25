@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+brotli-decompressor = "5"
 bytes = "1"
 flate2 = "1"
 http = "1"
@@ -15,17 +16,26 @@ http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server-graceful", "service", "tokio"] }
+next-rs-image = { path = "../next-rs-image" }
 next-rs-protocol = { path = "../next-rs-protocol" }
 next-rs-router = { path = "../next-rs-router" }
 next-rs-supervisor = { path = "../next-rs-supervisor" }
 percent-encoding = "2"
+rustix = { version = "1", features = ["fs", "process"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 futures-util = { version = "0.3", default-features = false }
 tower-service = "0.3"
 url = "2"
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

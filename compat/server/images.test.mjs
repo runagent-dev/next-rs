@@ -1,0 +1,439 @@
+// `/_next/image` against the real thing: the same requests to `next start` and to next-rs.
+//
+// Our encoders are not those of sharp, so the bytes of an optimized image differ, and with them the ETag. The
+// test decodes both images and compares what they show. Everything else must be equal.
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createServer as createSecureServer } from 'node:https';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { brotliCompressSync, constants, crc32, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
+import { after, before, test } from 'node:test';
+import { build, cleanup, fetchRaw, nextRs, nextStart, root, skip, workers } from './harness.mjs';
+
+const require = createRequire(join(root, 'compat/oracle/package.json'));
+const sharp = skip ? undefined : require('sharp');
+
+/** Smooth areas, edges and texture, so that a wrong picture cannot look right. */
+async function photo(width, height, { alpha = false } = {}) {
+  const channels = alpha ? 4 : 3;
+  const data = Buffer.alloc(width * height * channels);
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const [u, v] = [x / width, y / height];
+      const inside = (u - 0.3) ** 2 + (v - 0.4) ** 2 < 0.04;
+      data[i++] = inside ? 230 : 255 * u;
+      data[i++] = inside ? 40 : 255 * v;
+      data[i++] = 128 + 100 * Math.sin(20 * u) * Math.cos(14 * v);
+      if (alpha) data[i++] = u > 0.7 ? 0 : 255 * Math.min(1, 1.4 - v);
+    }
+  }
+  return sharp(data, { raw: { width, height, channels } });
+}
+
+const files = {};
+async function prepare(dir) {
+  const [plain, alpha] = [await photo(800, 600), await photo(400, 300, { alpha: true })];
+  Object.assign(files, {
+    'photo.jpg': await plain.clone().jpeg({ quality: 92 }).toBuffer(),
+    'photo.webp': await plain.clone().webp({ quality: 92 }).toBuffer(),
+    'photo.avif': await plain.clone().avif({ quality: 70 }).toBuffer(),
+    'photo.gif': await plain.clone().resize(200).gif().toBuffer(),
+    'alpha.png': await alpha.clone().png().toBuffer(),
+    'alpha.webp': await alpha.clone().webp({ quality: 90 }).toBuffer(),
+    'gray.png': await plain.clone().grayscale().png().toBuffer(),
+    'deep.png': await plain.clone().toColourspace('rgb16').png().toBuffer(),
+    'cmyk.jpg': await plain.clone().toColourspace('cmyk').jpeg({ quality: 92 }).toBuffer(),
+    'p3.jpg': await plain.clone().withIccProfile('p3').jpeg({ quality: 92 }).toBuffer(),
+    'progressive.jpg': await plain.clone().jpeg({ progressive: true, chromaSubsampling: '4:4:4' }).toBuffer(),
+    'huge.jpg': await plain.clone().resize(4000).jpeg().toBuffer(),
+    'small.png': await (await photo(20, 10)).png().toBuffer(),
+    'animated.webp': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).webp().toBuffer(),
+    'animated.gif': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).gif().toBuffer(),
+    'picture.svg': Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>'),
+    'app.ico': Buffer.concat([Buffer.from([0, 0, 1, 0]), Buffer.alloc(60)]),
+    'picture.bmp': Buffer.concat([Buffer.from('BM'), Buffer.alloc(60)]),
+    'text.txt': Buffer.from('hello'),
+    'é ü.png': await (await photo(100, 80)).png().toBuffer(),
+  });
+  for (let n = 2; n <= 8; n++) files[`turned-${n}.jpg`] = await plain.clone().withMetadata({ orientation: n }).jpeg({ quality: 92 }).toBuffer();
+  files['cut.jpg'] = files['photo.jpg'].subarray(0, 9000);
+  files['cut.png'] = files['alpha.png'].subarray(0, 9000);
+  files['head.png'] = files['alpha.png'].subarray(0, 20);
+  // 100000 pixels wide, says the header.
+  files['wide.png'] = Buffer.from(files['small.png']);
+  files['wide.png'].writeUInt32BE(100_000, 16);
+  files['wide.png'].writeUInt32BE(crc32(files['wide.png'].subarray(12, 29)), 29);
+  mkdirSync(join(dir, 'public'), { recursive: true });
+  mkdirSync(join(dir, 'data'), { recursive: true });
+  mkdirSync(join(dir, 'app/static'), { recursive: true });
+  for (const [name, data] of Object.entries(files)) writeFileSync(join(dir, 'public', name), data);
+  for (const file of ['data/photo.png', 'app/static/photo.png']) writeFileSync(join(dir, file), files['alpha.png']);
+}
+
+/** Another server, and what it saw. */
+const remote = { seen: [], tag: '"one"', fail: false };
+const answers = {
+  '/ok/photo.jpg': (res) => res.writeHead(200, { 'content-type': 'image/jpeg' }).end(files['photo.jpg']),
+  '/ok/aged.jpg': (res) => res.writeHead(200, { 'cache-control': 'max-age=4321', etag: '"t"' }).end(files['photo.jpg']),
+  '/ok/gzip.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(gzipSync(files['photo.jpg'])),
+  '/ok/br.jpg': (res) => res.writeHead(200, { 'content-encoding': 'br' }).end(brotliCompressSync(files['photo.jpg'])),
+  '/ok/deflate.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate' }).end(deflateSync(files['photo.jpg'])),
+  '/ok/raw.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate' }).end(deflateRawSync(files['photo.jpg'])),
+  '/ok/twice.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip, br' }).end(brotliCompressSync(gzipSync(files['photo.jpg']))),
+  '/ok/many.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip, gzip, gzip, gzip, gzip, gzip' }).end('x'),
+  '/ok/unknown.jpg': (res) => res.writeHead(200, { 'content-encoding': 'zstd' }).end(files['photo.jpg']),
+  '/ok/bomb.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(gzipSync(Buffer.alloc(20_000_000))),
+  // What comes after the end does not count. For gzip, only zeros may come.
+  '/ok/ended.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate, br' }).end(brotliCompressSync(Buffer.concat([deflateSync(files['photo.jpg']), Buffer.from('more')]))),
+  '/ok/padded.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(Buffer.concat([gzipSync(files['photo.jpg']), Buffer.alloc(16)])),
+  '/ok/junk.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(Buffer.concat([gzipSync(files['photo.jpg']), Buffer.from('more')])),
+  '/ok/window.jpg': (res) => res.writeHead(200, { 'content-encoding': 'br' }).end(brotliCompressSync(files['photo.jpg'], { params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: 1, [constants.BROTLI_PARAM_LGWIN]: 28 } })),
+  // Empty blocks: 400 MB between the encodings, and nothing at the end.
+  '/ok/hollow.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate, gzip, gzip' }).end(gzipSync(gzipSync(Buffer.alloc(400_000_000, Buffer.from([0, 0, 0, 255, 255])), { level: 1 }))),
+  '/ok/headers.jpg': (res) => { for (let n = 0; n < 150; n++) res.setHeader(`x-${n}`, 'x'); res.writeHead(200).end(files['photo.jpg']); },
+  '/ok/large.jpg': (res) => res.writeHead(200).end(Buffer.alloc(3_000_001, 'x')),
+  '/ok/empty.jpg': (res) => res.writeHead(200).end(),
+  '/ok/gone.jpg': (res) => res.writeHead(410).end('gone'),
+  '/ok/teapot.jpg': (res) => res.writeHead(300).end('x'),
+  '/ok/page.jpg': (res) => res.writeHead(200, { 'content-type': 'image/png' }).end('<html>no</html>'),
+  '/ok/moved.jpg': (res) => res.writeHead(302, { location: '/ok/photo.jpg' }).end('x'),
+  // Only the first address must match a pattern.
+  '/ok/elsewhere.jpg': (res) => res.writeHead(302, { location: '/other/photo.jpg' }).end('x'),
+  '/other/photo.jpg': (res) => res.writeHead(200).end(files['photo.jpg']),
+  '/ok/loop.jpg': (res) => res.writeHead(302, { location: '/ok/loop.jpg' }).end(),
+  '/ok/scheme.jpg': (res) => res.writeHead(302, { location: 'file:///etc/passwd' }).end(),
+  '/ok/nowhere.jpg': (res) => res.writeHead(302).end(),
+  '/ok/cut.jpg': (res) => { res.writeHead(200, { 'content-length': '99999' }); res.write('x'); setTimeout(() => res.destroy(), 50); },
+  '/ok/changes.jpg': (res) => (remote.fail ? res.writeHead(500).end() : res.writeHead(200, { etag: remote.tag }).end(files['photo.jpg'])),
+};
+for (let n = 1; n <= 4; n++) answers[`/ok/hop${n}.jpg`] = (res) => res.writeHead(302, { location: n === 1 ? '/ok/photo.jpg' : `/ok/hop${n - 1}.jpg` }).end();
+
+let apps;
+let base;
+let secure;
+const env = { LOCAL: '1' };
+before(async () => {
+  if (skip) return;
+  const answer = (req, res) => {
+    remote.seen.push([req.url, req.headers]);
+    answers[req.url]?.(res);
+    // `/ok/slow.jpg` gets no answer.
+  };
+  const keys = mkdtempSync(join(tmpdir(), 'next-rs-keys-'));
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-addext', 'basicConstraints=critical,CA:FALSE', '-keyout', 'key.pem', '-out', 'cert.pem'], { cwd: keys, stdio: 'ignore' });
+  const [key, cert] = ['key.pem', 'cert.pem'].map((name) => readFileSync(join(keys, name)));
+  const listening = [createServer(answer), createSecureServer({ key, cert }, answer)];
+  await Promise.all(listening.map((server) => new Promise((resolve) => server.listen(0, '127.0.0.1', resolve).unref())));
+  remote.stop = () => {
+    for (const server of listening) { server.closeAllConnections(); server.close(); }
+    rmSync(keys, { recursive: true });
+  };
+  base = `http://127.0.0.1:${listening[0].address().port}`;
+  secure = `https://localhost:${listening[1].address().port}`;
+  const trust = { NODE_EXTRA_CA_CERTS: join(keys, 'cert.pem') };
+  const [open, closed] = await Promise.all([build('fixtures/apps/images', { prepare, env }), build('fixtures/apps/images', { prepare })]);
+  apps = { open: { dir: open, servers: await Promise.all([nextStart(open, { env: { ...env, ...trust } }), nextRs(open, { env: trust })]) }, closed: { dir: closed, servers: await Promise.all([nextStart(closed), nextRs(closed)]) } };
+}, { timeout: 180_000 });
+after(async () => {
+  if (process.env.DEBUG) for (const { servers } of Object.values(apps ?? {})) for (const s of servers) console.error(s.log);
+  remote.stop?.();
+  await cleanup();
+});
+
+const image = (url, { w = 640, q = 75 } = {}) => `/_next/image?url=${encodeURIComponent(url)}&w=${w}&q=${q}`;
+
+/** How far apart two pictures are, as PSNR in dB. Transparent pixels have no color. */
+async function likeness(a, b) {
+  const raw = (data) => sharp(data).ensureAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
+  const [x, y] = await Promise.all([raw(a), raw(b)]);
+  assert.deepEqual([x.info.width, x.info.height], [y.info.width, y.info.height], 'the size of the picture');
+  let sum = 0;
+  for (let i = 0; i < x.data.length; i += 4) {
+    for (let c = 0; c < 3; c++) sum += ((x.data[i + c] * x.data[i + 3] - y.data[i + c] * y.data[i + 3]) / 255) ** 2;
+    sum += (x.data[i + 3] - y.data[i + 3]) ** 2;
+  }
+  return 10 * Math.log10((255 ** 2 * x.data.length) / Math.max(sum, 1));
+}
+
+const IGNORED = ['date', 'connection', 'keep-alive', 'transfer-encoding'];
+/** The answers of both servers must be equal, but for the encoder. Gives them back. */
+async function same(app, path, options = {}, { optimized = false } = {}) {
+  const [theirs, ours] = await Promise.all(apps[app].servers.map((s) => fetchRaw(s, path, options)));
+  const shown = (r) => {
+    const headers = Object.fromEntries(Object.entries(r.headers).filter(([k]) => !IGNORED.includes(k)));
+    // A text says how long it is, or comes in chunks.
+    if (r.status >= 400) delete headers['content-length'];
+    if (optimized) for (const name of ['etag', 'content-length']) headers[name] &&= 'some';
+    return { status: r.status, headers, ...(!optimized && { body: r.raw.length < 500 ? r.body : `${r.raw.length} bytes` }) };
+  };
+  assert.deepEqual(shown(ours), shown(theirs));
+  if (!optimized) assert.ok(ours.raw.equals(theirs.raw), 'the bytes');
+  return { theirs, ours };
+}
+
+/** How near both answers come to `source` in the same size without a loss. */
+async function losses(source, theirs, ours) {
+  const { width } = await sharp(theirs).metadata();
+  const truth = await sharp(source).rotate().resize(width).png().toBuffer();
+  return Promise.all([theirs, ours].map((data) => likeness(data, truth)));
+}
+
+/**
+ * Like `same`, for an image that both servers optimize. Two lossy pictures can be further from each other than
+ * each is from the truth. So below `db`, ours must be as near to `source` as that of sharp is.
+ */
+async function sameImage(app, path, options, { db = 30, size = 1.35, slack = 400, source } = {}) {
+  const { theirs, ours } = await same(app, path, options, { optimized: true });
+  assert.equal(ours.status, 200, ours.body);
+  const db2 = await likeness(ours.raw, theirs.raw);
+  if (db2 < db) {
+    assert.ok(source, `the pictures differ: ${db2.toFixed(1)} dB`);
+    const [loss, own] = await losses(source, theirs.raw, ours.raw);
+    assert.ok(own >= loss - 0.5, `the pictures differ: ${db2.toFixed(1)} dB; ${own.toFixed(1)} dB from the source, and ${loss.toFixed(1)} from next start`);
+  }
+  assert.ok(ours.raw.length <= theirs.raw.length * size + slack, `${ours.raw.length} bytes, and ${theirs.raw.length} from next start`);
+  return ours;
+}
+
+const accepts = { avif: { accept: 'image/avif,image/webp,*/*' }, webp: { accept: 'image/webp,*/*' }, none: {} };
+
+test('CAC-7 images of every kind, as every browser wants them', { skip, timeout: 120_000 }, async (t) => {
+  const names = ['photo.jpg', 'photo.webp', 'photo.avif', 'photo.gif', 'alpha.png', 'alpha.webp', 'gray.png', 'deep.png', 'cmyk.jpg', 'p3.jpg', 'progressive.jpg', 'small.png'];
+  await Promise.all(names.flatMap((name) => Object.entries(accepts).map(([kind, headers]) => t.test(`${name} for ${kind}`, async () => {
+    await sameImage('open', image(`/${name}`, { w: 256 }), { headers }, { source: files[name] });
+  }))));
+});
+
+test('CAC-7 the picture stands upright', { skip }, async (t) => {
+  await Promise.all([2, 3, 4, 5, 6, 7, 8].map((n) => t.test(`orientation ${n}`, async () => {
+    const ours = await sameImage('open', image(`/turned-${n}.jpg`, { w: 256 }), { headers: accepts.webp });
+    const { orientation, exif } = await sharp(ours.raw).metadata();
+    assert.deepEqual([orientation, exif], [undefined, undefined]);
+  })));
+});
+
+test('CAC-7 sizes and qualities', { skip }, async () => {
+  for (const [w, q] of [[640, 50], [1080, 75], [3840, 75], [32, 75]]) await sameImage('open', image('/photo.jpg', { w, q }), { headers: accepts.webp });
+});
+
+test('CAC-7 what is not optimized comes as it is', { skip }, async (t) => {
+  for (const name of ['animated.webp', 'animated.gif', 'picture.svg', 'app.ico', 'picture.bmp', 'cut.png', 'head.png', 'wide.png']) {
+    await t.test(name, () => same('open', image(`/${name}`), { headers: accepts.webp }));
+  }
+});
+
+test('CAC-7 what is refused', { skip }, async (t) => {
+  const paths = [
+    image('/text.txt'), image('/none.png'), image('/_next/image'), image('/photo.jpg', { w: 7 }), image('/photo.jpg', { q: 7 }), '/_next/image', '/_next/image?url=/photo.jpg', image('ftp://a.test/a'),
+    ...['text', 'empty', 'missing', 'broken', 'throws', 'relative', 'protocol', 'self', 'loop'].map((kind) => image(`/img/${kind}`)),
+    ...['large', 'empty', 'gone', 'teapot', 'page', 'loop', 'scheme', 'nowhere', 'hop4', 'many', 'bomb', 'cut', 'junk', 'window'].map((name) => image(`${base}/ok/${name}.jpg`)),
+    image(`${base}/other/photo.jpg`), image('http://no-such-host.invalid/a.png'), image('http://localhost:1/a.png'),
+  ];
+  for (const path of paths) await t.test(path, () => same('open', path, { headers: accepts.webp }));
+  // `fetchInternalImage` means to answer 413, but the error of `MockedResponse.write` never reaches it: `next start`
+  // logs an unhandled rejection, and the client waits for ever.
+  await t.test('a large image of the app', async () => {
+    const { status, body } = await fetchRaw(apps.open.servers[1], image('/img/large'));
+    assert.deepEqual([status, body], [413, '"url" parameter is valid but internal response is invalid']);
+  });
+  await t.test('SVG without permission', () => same('closed', image('/picture.svg')));
+});
+
+test('CAC-7 methods, and conditional requests', { skip }, async (t) => {
+  const path = image('/photo.jpg');
+  await sameImage('open', path, {});
+  await t.test('HEAD', () => same('open', path, { method: 'HEAD' }, { optimized: true }));
+  // The file refuses these methods, and so does its image.
+  for (const method of ['POST', 'PUT', 'OPTIONS', 'DELETE']) await t.test(method, () => same('open', path, { method }, { optimized: true }));
+  for (const server of apps.open.servers) {
+    const first = await fetchRaw(server, path);
+    const etag = first.headers.etag[0];
+    assert.equal(first.headers['x-nextjs-cache'][0], 'HIT');
+    for (const [value, status] of [[etag, 304], [`W/${etag}`, 304], [`"${etag}"`, 200], [`"a", ${etag}`, 304], ['"other"', 200], ['*', 304]]) {
+      const again = await fetchRaw(server, path, { headers: { 'if-none-match': value } });
+      assert.equal(again.status, status, value);
+      if (status === 304) assert.deepEqual([again.headers.etag[0], again.headers.vary, again.headers['content-type']], [etag, ['Accept'], undefined]);
+    }
+  }
+});
+
+test('CAC-7 unusual requests', { skip }, async (t) => {
+  const accept = (value) => ({ headers: { accept: value } });
+  const [etag] = (await same('open', image('/animated.gif'))).ours.headers.etag;
+  for (const [name, path, options] of [
+    ['a quality of zero', image('/photo.jpg'), accept('image/webp;q=0')],
+    ['capitals', image('/photo.jpg'), accept('IMAGE/WEBP')],
+    ['any image', image('/photo.jpg'), accept('image/*')],
+    ['a wish that is no number', image('/photo.jpg'), accept('image/webp;q=abc')],
+    ['zeros', image('/photo.jpg', { w: '0640', q: '075' }), {}],
+    ['a hash', image('/photo.jpg#x'), {}],
+    ['a longer way', image('/x/../photo.jpg'), {}],
+    ['a range', image('/photo.jpg'), { headers: { range: 'bytes=0-9' } }],
+  ]) await t.test(name, () => sameImage('open', path, options));
+  for (const [name, path, options] of [
+    ['a fresh copy', image('/animated.gif'), { headers: { 'if-none-match': etag, 'cache-control': 'no-cache' } }],
+    ['the copy of the client', image('/animated.gif'), { headers: { 'if-none-match': etag } }],
+    ['a date', image('/animated.gif'), { headers: { 'if-modified-since': new Date().toUTCString() } }],
+    ['a compressed bitmap', image('/picture.bmp'), { headers: { 'accept-encoding': 'gzip' } }],
+    ['a hidden recursion', '/_next/image?url=/_next%252Fimage&w=640&q=75', {}],
+    ['a backslash', image('/\\evil.test/a.png'), {}],
+    ['a wrong number', image('/photo.jpg', { w: 99999999999999999999999 }), {}],
+    ['a list', `${image('/photo.jpg')}&q=50`, {}],
+  ]) await t.test(name, () => same('open', path, options));
+});
+
+test('CAC-7 the address of the optimizer goes through the rules of next.config', { skip }, async () => {
+  for (const path of ['/short/640', '/_next/image/', `/_next/image/?url=/photo.jpg&w=640&q=75`, '/_next/image/x', '/_next/images']) {
+    const [theirs, ours] = await Promise.all(apps.open.servers.map((s) => fetchRaw(s, path)));
+    assert.deepEqual([ours.status, ours.headers['content-type'], ours.headers.location], [theirs.status, theirs.headers['content-type'], theirs.headers.location], path);
+  }
+  await sameImage('open', image('/other.jpg'), {});
+  await sameImage('open', image('/moved.jpg'), {});
+  await sameImage('open', image('/é ü.png'), {});
+  await sameImage('open', image('/photo.jpg?v=1'), {});
+});
+
+test('CAC-7 images that the app makes', { skip }, async () => {
+  for (const kind of ['png', 'liar', 'aged', 'tagged', 'local', 'headers', `remote?to=${base}/ok/photo.jpg`, `remote?to=${base}/other/photo.jpg`]) {
+    await sameImage('open', image(`/img/${kind}`), { headers: { ...accepts.webp, cookie: 'secret=1', authorization: 'Basic eA==' } });
+  }
+});
+
+test('CAC-7 images of other servers', { skip }, async (t) => {
+  for (const name of ['photo', 'aged', 'gzip', 'br', 'deflate', 'raw', 'twice', 'moved', 'elsewhere', 'hop3', 'unknown', 'ended', 'padded', 'headers']) {
+    await t.test(name, () => sameImage('open', image(`${base}/ok/${name}.jpg`), { headers: { ...accepts.webp, cookie: 'secret=1', authorization: 'Basic eA==' } }));
+  }
+  const seen = remote.seen.filter(([url]) => url === '/ok/photo.jpg').map(([, headers]) => headers);
+  assert.ok(seen.length >= 2);
+  for (const headers of seen) {
+    const { connection, ...rest } = headers;
+    assert.deepEqual(rest, { accept: '*/*', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node', 'accept-encoding': 'gzip, deflate', host: base.slice(7) }, connection);
+  }
+});
+
+test('SEC-7 images over TLS, only from a server that proves its name', { skip }, async () => {
+  for (const name of ['photo', 'br', 'moved']) await sameImage('open', image(`${secure}/ok/${name}.jpg`), { headers: accepts.webp });
+  const [, headers] = remote.seen.findLast(([url]) => url === '/ok/br.jpg');
+  assert.equal(headers['accept-encoding'], 'br, gzip, deflate');
+  // The certificate is for `localhost`.
+  await same('open', image(`${secure.replace('localhost', '127.0.0.1')}/ok/photo.jpg`));
+  await same('open', image(`/img/remote?to=${secure.replace('localhost', '127.0.0.1')}/ok/photo.jpg`));
+});
+
+test('CAC-7 a server that does not answer', { skip, timeout: 30_000 }, () => same('open', image(`${base}/ok/slow.jpg`)));
+
+test('SEC-7 a source that is made to do harm does not stop the others', { skip }, async () => {
+  const [, server] = apps.open.servers;
+  const slow = Array.from({ length: 40 }, (_, n) => fetchRaw(server, image(`${base}/ok/slow.jpg?${n}`)));
+  const stop = new AbortController();
+  const endless = Array.from({ length: 20 }, (_, n) => fetchRaw(server, image(`/img/endless?${n}`), { signal: stop.signal }).catch(() => {}));
+  const hollow = fetchRaw(server, image(`${base}/ok/hollow.jpg`));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const start = performance.now();
+  const others = await Promise.all([fetchRaw(server, '/photo.jpg'), fetchRaw(server, image('/photo.jpg?others')), fetchRaw(server, image(`${base}/ok/photo.jpg`, { w: 828 }))]);
+  const time = performance.now() - start;
+  assert.deepEqual(others.map((r) => r.status), [200, 200, 200]);
+  assert.ok(time < 3000, `${time} ms`);
+  assert.equal((await hollow).status, 413);
+  stop.abort();
+  await Promise.all([...slow, ...endless]);
+});
+
+test('CAC-7 an image whose process someone ends is made again soon', { skip }, async () => {
+  const [, server] = apps.open.servers;
+  const answer = fetchRaw(server, image('/huge.jpg', { w: 3840 }), { headers: accepts.avif });
+  let child;
+  while (!child) child = await new Promise((resolve) => execFile('pgrep', ['-P', String(server.child.pid), '-f', 'optimize-image'], (_, out) => resolve(out.trim())));
+  process.kill(Number(child.split('\n')[0]), 'SIGTERM');
+  const { headers, raw } = await answer;
+  assert.deepEqual([headers['cache-control'][0], raw.equals(files['huge.jpg'])], ['public, max-age=10, must-revalidate', true]);
+});
+
+test('RUN-2 CAC-7 an image that nobody waits for does not hold the server', { skip, timeout: 20_000 }, async () => {
+  const server = await nextRs(apps.open.dir);
+  await fetchRaw(server, image('/img/never'), { signal: AbortSignal.timeout(700) }).catch(() => {});
+  const start = performance.now();
+  const ended = once(server.child, 'exit');
+  server.child.kill('SIGTERM');
+  await ended;
+  assert.ok(performance.now() - start < 5000);
+});
+
+test('SEC-7 no image from a private address', { skip }, async (t) => {
+  const count = remote.seen.length;
+  const port = base.split(':').pop();
+  // By number, by name, and after a redirect.
+  for (const url of [`${base}/ok/photo.jpg`, `http://localhost:${port}/ok/photo.jpg`, `/img/remote?to=${base}/ok/photo.jpg`, `/img/remote?to=http://[::ffff:127.0.0.1]:${port}/ok/photo.jpg`, `/img/remote?to=http://169.254.169.254/latest/meta-data`]) {
+    await t.test(url, () => same('closed', image(url)));
+  }
+  assert.equal(remote.seen.length, count, 'nobody asked the server');
+});
+
+test('CAC-7 an image is made once, and kept', { skip }, async () => {
+  const [theirs, ours] = apps.open.servers;
+  for (const server of [theirs, ours]) {
+    const path = image(`/img/count?${server === ours ? 'ours' : 'theirs'}`);
+    const before = Number((await fetchRaw(server, '/img/counted')).body);
+    const all = await Promise.all(Array.from({ length: 20 }, () => fetchRaw(server, path)));
+    assert.deepEqual([...new Set(all.map((r) => `${r.status} ${r.headers.etag} ${r.headers['x-nextjs-cache']}`))].length, 1);
+    assert.equal(all[0].headers['x-nextjs-cache'][0], 'MISS');
+    assert.equal((await fetchRaw(server, path)).headers['x-nextjs-cache'][0], 'HIT');
+    assert.equal(Number((await fetchRaw(server, '/img/counted')).body), before + 1);
+  }
+});
+
+/** Makes the images that a server keeps look older. */
+function age(dir, ms) {
+  const folder = join(dir, '.next-rs/cache/images');
+  for (const name of readdirSync(folder)) {
+    const file = join(folder, name);
+    const data = readFileSync(file);
+    const end = data.indexOf('\n');
+    const head = JSON.parse(data.subarray(0, end));
+    writeFileSync(file, Buffer.concat([Buffer.from(JSON.stringify({ ...head, expireAt: head.expireAt - ms })), data.subarray(end)]));
+  }
+}
+
+test('CAC-7 an old image comes at once, and a new one is made', { skip }, async () => {
+  const { dir, servers: [, server] } = apps.open;
+  const path = image(`${base}/ok/changes.jpg`);
+  const asked = () => remote.seen.filter(([url]) => url === '/ok/changes.jpg').length;
+  const get = async () => (await fetchRaw(server, path)).headers;
+  const until = async (count) => { while (asked() < count) await new Promise((resolve) => setTimeout(resolve, 20)); };
+  const fresh = async () => { for (;;) { const headers = await get(); if (headers['x-nextjs-cache'][0] === 'HIT') return headers; await new Promise((resolve) => setTimeout(resolve, 20)); } };
+  const first = await get();
+  assert.equal(first['x-nextjs-cache'][0], 'MISS');
+  const start = asked();
+  age(dir, 61_000);
+  const old = await get();
+  assert.deepEqual([old['x-nextjs-cache'][0], old.etag], ['STALE', first.etag]);
+  await until(start + 1);
+  assert.deepEqual((await fresh()).etag, first.etag);
+  // The other server fails: the old image stays.
+  remote.fail = true;
+  age(dir, 61_000);
+  assert.equal((await get())['x-nextjs-cache'][0], 'STALE');
+  await until(start + 2);
+  const kept = await fresh();
+  assert.deepEqual([kept.etag, kept['cache-control'][0]], [first.etag, 'public, max-age=30, must-revalidate']);
+  remote.fail = false;
+});
+
+test('CAC-7 an image needs no worker, and stays after a restart', { skip }, async () => {
+  const { dir, servers: [theirs] } = apps.closed;
+  const html = (await fetchRaw(theirs, '/')).body;
+  const [, media] = html.match(/url=(%2F_next%2Fstatic%2Fmedia[^&]+)/);
+  const path = `/_next/image?url=${media}&w=640&q=75`;
+  const ours = await sameImage('closed', path, { headers: accepts.avif });
+  assert.equal(ours.headers['cache-control'][0], 'public, max-age=315360000, immutable');
+  const server = await nextRs(dir);
+  const again = await fetchRaw(server, path, { headers: accepts.avif });
+  assert.deepEqual([again.headers['x-nextjs-cache'][0], again.headers.etag, again.raw.equals(ours.raw)], ['HIT', ours.headers.etag, true]);
+  assert.equal((await fetchRaw(server, image('/photo.jpg', { w: 828 }))).status, 200);
+  assert.deepEqual(await workers(server), []);
+});

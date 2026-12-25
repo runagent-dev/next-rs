@@ -3,6 +3,7 @@
 
 mod analyze;
 mod build;
+mod optimize;
 mod start;
 
 use std::process::ExitCode;
@@ -28,6 +29,8 @@ fn main() -> ExitCode {
         Some(&"analyze") => (analyze::run, analyze::USAGE),
         Some(&"build") => (build::run, build::USAGE),
         Some(&"start") => (start::run, start::USAGE),
+        // Not in the usage: `start` runs it, once for each image.
+        Some(&next_rs_image::COMMAND) => return optimize::run(&args[1..]),
         Some(other) => {
             eprintln!("next-rs: unknown command {other}\n\n{USAGE}");
             return ExitCode::from(2);

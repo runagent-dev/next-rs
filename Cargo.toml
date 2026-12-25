@@ -17,3 +17,11 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# The tests make images, which takes minutes without optimization.
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.dev.package.next-rs-image]
+opt-level = 3

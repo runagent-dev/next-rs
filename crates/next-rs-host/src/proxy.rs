@@ -11,16 +11,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Request, Response, Uri, header};
-use hyper::body::{Body as _, Frame, Incoming, SizeHint};
+use hyper::body::{Body as _, Frame, SizeHint};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use next_rs_supervisor::{Supervisor, Worker};
 use tokio::net::UnixStream;
-use tokio::time::{Instant, sleep};
+use tokio::time::sleep;
 
-use crate::body::{self, Body, Error};
+use crate::body::{self, Body, Error, RequestBody};
 use crate::headers::remove_hop_by_hop;
 
 /// Connects to one worker, whatever the URL.
@@ -106,9 +106,9 @@ impl Write for Socket {
 /// A body that comes back when nobody read it: a request whose connection fails goes to the next
 /// worker, whole.
 struct Returning {
-    body: Option<Body>,
+    body: Option<RequestBody>,
     read: bool,
-    back: Arc<Mutex<Option<Body>>>,
+    back: Arc<Mutex<Option<RequestBody>>>,
 }
 
 impl Drop for Returning {
@@ -135,11 +135,11 @@ impl hyper::body::Body for Returning {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.as_ref().is_none_or(Body::is_end_stream)
+        self.body.as_ref().is_none_or(RequestBody::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.as_ref().map_or_default(Body::size_hint)
+        self.body.as_ref().map_or_default(RequestBody::size_hint)
     }
 }
 
@@ -191,11 +191,10 @@ impl Proxy {
     /// and Next.js aborts the request (RTE-5).
     pub async fn send(
         &self,
-        request: Request<Incoming>,
+        request: Request<RequestBody>,
         target: PathAndQuery,
-        deadline: Instant,
     ) -> Result<Response<Body>, Error> {
-        let (mut parts, body) = request.into_parts();
+        let (mut parts, mut body) = request.into_parts();
         // Without a length, HTTP/1.1 needs to hear that there is a body, whatever the method.
         if !body.is_end_stream() && !parts.headers.contains_key(header::CONTENT_LENGTH) {
             let chunked = HeaderValue::from_static("chunked");
@@ -210,7 +209,6 @@ impl Proxy {
         // A worker that just crashed may still count as ready for a moment. Nothing was sent when
         // the connection fails, so the request can try the next worker.
         let mut retries = 3;
-        let mut body = body::request(body, deadline);
         loop {
             let worker = self.supervisor.worker().await?;
             let back = Arc::new(Mutex::new(None));

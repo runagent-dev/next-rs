@@ -1,0 +1,34 @@
+[package]
+name = "next-rs-image"
+description = "The image optimizer of next-rs: what a request may ask for, and the image it gets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+next-rs-protocol = { path = "../next-rs-protocol" }
+percent-encoding = "2"
+avif-serialize = "=0.8.9"
+fast_image_resize = "=6.2.0"
+gif = { version = "=0.14.2", default-features = false, features = ["std"] }
+heifer = { version = "=1.10.0", default-features = false, features = ["avif"] }
+heifer-av1-enc = "=1.10.0"
+image-webp = "=0.2.5"
+mozjpeg = { version = "=0.10.13", default-features = false, features = ["parallel"] }
+moxcms = "=0.9.3"
+png = "=0.18.1"
+quantizr = "=1.4.3"
+webpx = { version = "=0.5.1", default-features = false, features = ["encode", "std"] }
+zune-core = "=0.5.6"
+zune-jpeg = "=0.5.19"
+regress = "0.12"
+url = "2"
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
+
+[lints]
+workspace = true

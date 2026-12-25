@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ pub struct Options {
     /// The time that open requests and background work get when the server stops.
     pub drain_timeout: Duration,
     pub worker: next_rs_supervisor::Config,
+    /// This program. With `next_rs_image::COMMAND` it makes one image (SEC-7).
+    pub program: PathBuf,
 }
 
 /// The signal that stopped the server.
@@ -180,6 +182,8 @@ pub async fn serve(build: &Path, options: Options) -> Result<u8, Box<dyn Error>>
             request_timeout: options.request_timeout,
             authority: authority(&options.hostname, port),
             port,
+            build: build.to_owned(),
+            program: options.program,
         },
     ));
     log::info(format_args!("ready on http://{address}"));
@@ -233,6 +237,7 @@ pub async fn serve(build: &Path, options: Options) -> Result<u8, Box<dyn Error>>
         abort.cancel();
     }
     // With the last connection to the worker closed, it has nothing to wait for but its own work.
+    service.stop();
     drop(service);
     let own = supervisor
         .stop(deadline.max(Instant::now() + LAST_CALL))

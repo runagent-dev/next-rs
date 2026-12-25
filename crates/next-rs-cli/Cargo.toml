@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 next-rs-analyzer = { path = "../next-rs-analyzer" }
+next-rs-image = { path = "../next-rs-image" }
 next-rs-host = { path = "../next-rs-host" }
 next-rs-supervisor = { path = "../next-rs-supervisor" }
 rustix = { version = "1", features = ["process"] }

@@ -15,7 +15,7 @@ use hyper::body::{Body as _, Frame, Incoming, SizeHint};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use next_rs_supervisor::{Supervisor, Worker};
 use tokio::net::UnixStream;
 use tokio::time::{Instant, sleep};
@@ -173,6 +173,12 @@ impl Proxy {
             Some((generation, client)) if *generation == worker.generation => client.clone(),
             _ => {
                 let client = Client::builder(TokioExecutor::new())
+                    // The timer closes what a burst leaves. Idle for 5 seconds, as
+                    // `keepAliveTimeout` of Node.
+                    .pool_timer(TokioTimer::new())
+                    .pool_idle_timeout(Duration::from_secs(5))
+                    // `maxHeadersCount` of Node. The default is 100.
+                    .http1_max_headers(2000)
                     .build(Connect(Arc::new(worker.socket.clone())));
                 *slot = Some((worker.generation, client.clone()));
                 client

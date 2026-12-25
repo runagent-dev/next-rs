@@ -16,6 +16,8 @@ export default {
     ...conditions,
     { source: '/:path(dash|docs/a|hi.txt|legacy)', headers: [{ key: 'Set-Cookie', value: 'first=1' }] },
     { source: '/:path(dash|docs/a|hi.txt|legacy)', headers: [{ key: 'Set-Cookie', value: 'second=2' }] },
+    // Of what the server and next.config both set.
+    { source: '/:path*', has: [{ type: 'header', key: 'x-own-cache' }], headers: [{ key: 'cache-control', value: 'max-age=77' }, { key: 'vary', value: 'x-own' }] },
     { source: '/preload', headers: [{ key: 'Link', value: '<https://cdn.test>; rel=preconnect' }] },
     { source: '/api/item/:id', missing: [{ type: 'header', key: 'x-forwarded-host' }], headers: [{ key: 'x-no-proxy', value: 'yes' }] },
     { source: '/api/item/:id', has: [{ type: 'host', value: 'app.test' }], headers: [{ key: 'x-has-host', value: 'yes' }] },
@@ -28,6 +30,9 @@ export default {
     // What a client writes must not become the host.
     { source: '/en:rest(.*)', destination: '/:rest', permanent: false },
     { source: '/login', has: [{ type: 'query', key: 'next', value: '(?<next>.+)' }], destination: '/:next', permanent: false },
+    { source: '/letters/:a', destination: '/café d/:a?q=1#日本', permanent: false },
+    { source: '/letters', destination: '/日本', permanent: true },
+    { source: '/letters-in-query', destination: '/dash?q=é', permanent: false },
     { source: '/tenant', has: [{ type: 'query', key: 'tenant', value: '(?<tenant>.*)' }], destination: 'https://:tenant.example.com/', permanent: false },
     { source: '/search/:q', destination: '/find?q=:q', permanent: false },
     { source: '/out/:q', destination: 'https://example.com?q=:q&b=a%20b#:q', permanent: false },

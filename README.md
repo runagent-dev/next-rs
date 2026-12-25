@@ -19,8 +19,9 @@ Rust sends static files and prerendered pages. The original Next.js handlers ren
 Node process that starts on the first request that needs it.
 
 Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
-servers, which `next-rs build` refuses by name; and `next/image` optimization, which answers 501.
-We have not measured memory and CPU of the server yet.
+servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name; and
+`next/image` optimization, which answers 501. Measurements of memory, CPU and latency are in
+[bench/results/phase1.md](bench/results/phase1.md).
 
 ## Develop
 

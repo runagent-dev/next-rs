@@ -75,7 +75,10 @@ pub fn wrong_param(url: &Url, headers: &HeaderMap) -> Option<String> {
         .query()
         .unwrap_or_default()
         .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with(PARAM))
+        .filter(|pair| {
+            let value = pair.strip_prefix(PARAM);
+            !pair.is_empty() && !value.is_some_and(|rest| rest.starts_with('='))
+        })
         .map(str::to_owned)
         .collect();
     pairs.push(if expected.is_empty() {

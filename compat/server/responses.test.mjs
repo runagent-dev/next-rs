@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, inflateSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
 import { assertSame, compare } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
@@ -90,6 +90,16 @@ const same = [
   ...['/by-user', '/by-user/own', '/by-user/of/7'].map((path) => ['GET', path, { 'x-user': 'ann' }]), ['GET', '/by-query?user1=ann'], ['GET', '/preload'],
   // The request keeps a parameter whose name the source has too.
   ['GET', '/maybe/x?a=hello'], ['GET', '/maybe/1/x?a=hello'], ['GET', '/rest?p=1'],
+  // Letters outside ASCII in next.config.
+  ...['/letters', '/letters/x', '/letters/%C3%A9?a=%C3%A9'].map((path) => ['GET', path]),
+  // A cache must keep the page apart from the one that shows within /feed.
+  ...['/photo', '/feed'].flatMap((path) => [['GET', path], ['GET', path, { 'next-url': '/feed' }], ['GET', `${path}?_rsc`, RSC]]),
+  // next.config against the headers of the server, for each kind of answer.
+  ...['/', '/docs/a', '/isr', '/photo', '/plain', '/old/1', '/dash', '/hi.txt', '/nope', '/legacy', '/api/item/1', '/robots.txt'].map((path) => ['GET', path, { 'x-own-cache': '1' }]),
+  ['GET', '/docs/a?_rsc', { ...RSC, 'x-own-cache': '1' }], ['GET', '/old/1', RSC], ['GET', '/old/1', { ...RSC, 'x-own-cache': '1' }],
+  // Only `_rsc` itself is ours.
+  ['GET', '/dash?_rscfoo=1&_rsc=bad&_rsc&a=1', RSC],
+  ['GET', '/api/many-headers'],
   // The case of a page counts, that of a rule does not.
   ...['/BLOG/a', '/API/item/1', '/R/9', '/Docs/a', '/blog/A'].map((path) => ['GET', path]),
   // `.rsc` alone redirects nobody.
@@ -116,6 +126,13 @@ test('SEC-2 a tab in a redirect cannot name another server', { skip }, async () 
   const answers = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/login?next=%09/evil.test')));
   assert.deepEqual(answers.map((a) => a.status), [307, 307]);
   assert.deepEqual(answers.flatMap((a) => a.headers.location), ['/\t/evil.test?next=%09%2Fevil.test', '/%09/evil.test?next=%09%2Fevil.test']);
+});
+
+test('RTE-1 a letter in the query of a redirect is encoded', { skip }, async () => {
+  // Reviewed difference: `next start` sends `é` as one byte in Latin-1, which is no URL. (It fails for
+  // letters that Latin-1 does not have.)
+  const answers = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/letters-in-query')));
+  assert.deepEqual(answers.map((a) => [a.status, ...a.headers.location]), [[307, '/dash?q=é'], [307, '/dash?q=%C3%A9']]);
 });
 
 test('SEC-2 a path from a client cannot send the secret of res.revalidate() to another server', { skip }, async (t) => {
@@ -153,6 +170,14 @@ test('RTE-2 RTE-4 gzip for a client that accepts it, also while streaming', { sk
     const text = b.headers['content-encoding'] ? gunzipSync(b.raw).toString() : b.body;
     if (path !== '/dash') assert.equal(text, plain.body, path);
   }
+  // What the client prefers, and what it refuses.
+  const accepted = ['deflate', 'deflate, identity;q=0', 'gzip;q=0, *', 'gzip;q=0, *;q=1', 'gzip;Q=0', '*', '*;q=0', 'identity, gzip', 'gzip, identity', 'gzip;q=0.5, identity;q=0.9', 'gzip;q=0.1, deflate;q=0.9', 'deflate, gzip;q=0', 'br', '', 'gzip;q=0.5;x=1', 'gzip ;q=0', 'identity;q=0.5, gzip;q=0.5', 'x-gzip'];
+  await Promise.all(accepted.map(async (value) => {
+    const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, src, { headers: { 'accept-encoding': value } })));
+    assert.deepEqual([value, b.headers['content-encoding']], [value, a.headers['content-encoding']]);
+  }));
+  const deflated = await fetchRaw(ours, src, { headers: { 'accept-encoding': 'deflate' } });
+  assert.equal(inflateSync(deflated.raw).toString(), (await fetchRaw(ours, src)).body);
   const began = Date.now();
   const chunks = [];
   await fetchRaw(ours, '/slow', { headers, onChunk: () => chunks.push(Date.now() - began) });
@@ -182,6 +207,30 @@ test('CAC-1 a range outside the file is 416 with its size', { skip }, async () =
   const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/hi.txt', { headers: { range: 'bytes=99-' } })));
   // `next start` renders an error page around it.
   assert.deepEqual([b.status, b.headers['content-range'], b.headers['cache-control']], [a.status, a.headers['content-range'], a.headers['cache-control']]);
+});
+
+test('CAC-1 a file that is not the one the client expects is 412', { skip }, async () => {
+  const src = /\/_next\/static\/chunks\/[^"]+\.js/.exec((await fetchRaw(ours, '/')).body)[0];
+  const { headers: { etag: [etag], 'last-modified': [date] } } = await fetchRaw(ours, '/hi.txt');
+  const old = 'Thu, 01 Jan 2015 00:00:00 GMT';
+  const cases = [
+    ['/hi.txt', { 'if-match': '"other"' }], ['/hi.txt', { 'if-match': `"other", ${etag}` }], ['/hi.txt', { 'if-match': etag.replace('W/', '') }], ['/hi.txt', { 'if-match': '*' }],
+    ['/hi.txt', { 'if-unmodified-since': old }], ['/hi.txt', { 'if-unmodified-since': date }], ['/hi.txt', { 'if-unmodified-since': 'never' }],
+    ['/hi.txt', { 'if-match': '"other"', 'if-none-match': etag }], ['/hi.txt', { 'if-match': '"other"', range: 'bytes=0-1' }], [src, { 'if-match': '"other"' }],
+  ];
+  const all = await Promise.all(cases.map(async ([path, headers]) => {
+    const pair = await Promise.all([theirs, ours].map((s) => fetchRaw(s, path, { headers })));
+    // `next start` renders an error page around a 412.
+    return pair.map((r) => [path, headers, r.status, r.headers['cache-control'], r.status !== 412 && r.headers.etag]);
+  }));
+  assert.deepEqual(all.map(([, b]) => b), all.map(([a]) => a));
+  assert.ok(all.some(([a]) => a[2] === 412));
+});
+
+test('CAC-1 a hashed asset has the cache header of next.config, if any', { skip }, async () => {
+  const src = /\/_next\/static\/chunks\/[^"]+\.js/.exec((await fetchRaw(ours, '/')).body)[0];
+  const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, src, { headers: { 'x-own-cache': '1' } })));
+  assertSame(b, a);
 });
 
 test('RTE-4 the first bytes arrive before a slow Suspense boundary', { skip }, async () => {
@@ -252,6 +301,9 @@ test('SEC-3 forwarded headers count only from a trusted proxy', { skip }, async 
 
 test('SEC-2 the app does not see our message to the worker in any form', { skip }, async () => {
   assert.doesNotMatch((await fetchRaw(ours, '/api/raw')).body, /x-next-rs/i);
+  // A value with the name of the header is not the header.
+  const { raw } = JSON.parse((await fetchRaw(ours, '/api/raw', { headers: { 'x-a': 'x-next-rs', 'x-b': 'b' } })).body);
+  assert.deepEqual([raw[raw.indexOf('x-a') + 1], raw[raw.indexOf('x-b') + 1], raw.join().includes('"run"')], ['x-next-rs', 'b', false]);
 });
 
 test('SEC-2 SEC-3 a client cannot remove what the server adds', { skip }, async () => {

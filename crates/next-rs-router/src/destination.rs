@@ -182,8 +182,10 @@ pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &
     let path = if path.is_empty() { "/" } else { path };
     let filled = fill(&format!("{path}#{}", hash.unwrap_or_default()), Place::Path);
     let mut parts = filled.split('#');
-    let path = without_repeated_slashes(parts.next().unwrap_or_default());
-    let hash = parts.next().filter(|h| !h.is_empty());
+    // next.config can have letters that a header cannot.
+    let ascii = |text: &str| utf8_percent_encode(text, CONTROLS).to_string();
+    let path = ascii(&without_repeated_slashes(parts.next().unwrap_or_default()));
+    let hash = parts.next().filter(|h| !h.is_empty()).map(ascii);
 
     let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
     let mut query: Vec<(String, Vec<String>)> = vec![];
@@ -223,7 +225,7 @@ pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &
     }
     if let Some(hash) = hash {
         out.push('#');
-        out.push_str(hash);
+        out.push_str(&hash);
     }
     out
 }

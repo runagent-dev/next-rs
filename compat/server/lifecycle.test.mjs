@@ -47,6 +47,60 @@ function sendRaw(server, text) {
 }
 
 describe('lifecycle', { concurrency: 4 }, () => {
+  test('CAC-1 no client gets a part of a page while res.revalidate() replaces it', { skip }, async (t) => {
+    const server = await nextRs(copyBuild(t));
+    // Each page, because the worker answers for it after the first time.
+    for (const id of [1, 2, 3, 4, 5]) {
+      const path = `/big/${id}`;
+      const seen = [await fetchRaw(server, path)];
+      let done = false;
+      const clients = Array.from({ length: 4 }, async () => {
+        while (!done) seen.push(await fetchRaw(server, path));
+      });
+      const answer = await fetchRaw(server, `/api/refresh?path=${path}`);
+      done = true;
+      await Promise.all(clients);
+      seen.push(await fetchRaw(server, path));
+      assert.equal(answer.status, 200);
+      const versions = new Map();
+      for (const { status, headers, body } of seen) {
+        assert.equal(status, 200);
+        const [, at] = /t=(\d+)/.exec(body) ?? [];
+        assert.ok(at && body.includes(`end=${at}`), `${path}: ${body.length} bytes`);
+        versions.set(at, new Set(versions.get(at)).add(headers.etag[0]));
+      }
+      assert.equal(versions.size, 2, 'the old version and the new one');
+      for (const [at, etags] of versions) assert.equal(etags.size, 1, `${path} ${at}: ${[...etags]}`);
+    }
+  });
+
+  test('RTE-5 the connections of a burst close when it is over', { skip }, async () => {
+    const server = await nextRs(dir);
+    await fetchRaw(server, '/dash');
+    const [pid] = await workers(server);
+    const open = () => readdirSync(`/proc/${pid}/fd`).length;
+    const before = open();
+    await Promise.all(Array.from({ length: 200 }, () => fetchRaw(server, '/slow')));
+    assert.ok(open() > before + 100, `${open()} files, ${before} before`);
+    // Some traffic goes on.
+    for (let i = 0; i < 16; i++) {
+      await fetchRaw(server, '/dash');
+      await pause(500);
+    }
+    assert.ok(open() < before + 20, `${open()} files, ${before} before`);
+  });
+
+  test('RTE-2 a request without a host is as in next start', { skip }, async () => {
+    const [a, b] = await Promise.all([nextStart(dir), nextRs(dir)]);
+    for (const head of ['GET /api/echo HTTP/1.1\r\nconnection: close', 'GET /api/echo HTTP/1.0', 'GET /hi.txt HTTP/1.0']) {
+      const status = (text) => text.split('\r\n')[0].split(' ')[1];
+      const [wanted, got] = await Promise.all([a, b].map((s) => sendRaw(s, `${head}\r\n\r\n`)));
+      assert.equal(status(got), status(wanted), head);
+      // Our name for the worker means nothing to the app.
+      assert.doesNotMatch(got, /"host":"worker"/);
+    }
+  });
+
   test('CAC-1 no worker starts for files and prerenders', { skip }, async () => {
     const server = await nextRs(dir);
     const src = /\/_next\/static\/chunks\/[^"]+\.js/.exec((await fetchRaw(server, '/')).body)[0];

@@ -43,6 +43,16 @@ impl FromStr for Network {
         if bits > all {
             return Err(bad());
         }
+        // `::ffff:10.0.0.1` is 10.0.0.1, and addresses of clients are compared in that form.
+        if let (IpAddr::V4(address), 96..=128, true) =
+            (address.to_canonical(), bits, address.is_ipv6())
+        {
+            let address = IpAddr::V4(address);
+            return Ok(Self {
+                address,
+                bits: bits - 96,
+            });
+        }
         Ok(Self { address, bits })
     }
 }
@@ -140,6 +150,8 @@ mod tests {
         for (peer, network) in [
             ("10.1.2.3:1", "10.0.0.0/8"),
             ("[::ffff:10.1.2.3]:1", "10.1.2.3"),
+            ("10.1.2.3:1", "::ffff:10.1.2.3"),
+            ("[::ffff:10.1.2.3]:1", "::ffff:10.0.0.0/104"),
             ("[fd00::1]:1", "fd00::/8"),
             ("8.8.8.8:1", "0.0.0.0/0"),
         ] {

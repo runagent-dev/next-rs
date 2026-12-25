@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::forwarded::Network;
 use crate::proxy::Proxy;
-use crate::service::{Revalidated, Service, Settings};
+use crate::service::{self, Revalidated, Service, Settings};
 
 /// How to serve one build.
 pub struct Options {
@@ -159,11 +159,15 @@ pub async fn serve(build: &Path, options: Options) -> Result<u8, Box<dyn Error>>
     let revalidated = Revalidated::default();
     let supervisor = {
         let revalidated = Arc::clone(&revalidated);
+        // An app can revalidate any number of names. Only those of our pages mean something here.
+        let known = service::tags(&manifest);
         Arc::new(Supervisor::new(worker, move |tag| {
-            revalidated
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(tag.to_owned());
+            if known.contains(tag) {
+                revalidated
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(tag.to_owned());
+            }
         })?)
     };
     let service = Arc::new(Service::new(

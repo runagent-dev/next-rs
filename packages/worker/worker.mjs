@@ -218,7 +218,8 @@ function takeMessage(req) {
   delete req.headers[INVOKE_HEADER];
   // Node makes this object from `rawHeaders` on first use, and expects the full list then.
   delete req.headersDistinct[INVOKE_HEADER];
-  req.rawHeaders.splice(req.rawHeaders.indexOf(INVOKE_HEADER), 2);
+  // Names and values take turns, and a value of the client can be the same text.
+  req.rawHeaders.splice(req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text === INVOKE_HEADER), 2);
   return JSON.parse(decodeURIComponent(text));
 }
 

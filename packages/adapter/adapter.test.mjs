@@ -88,6 +88,9 @@ test('BLD-3 a rewrite to another server and middleware are refused by name', () 
   assert.equal(found.length, 2);
   assert.match(found[0], /^next\.config rewrite \/ph\/:p\*: goes to another server/);
   assert.match(found[1], /^proxy: is middleware/);
+  // Its pages have no address, so serving them could show what the app hides.
+  const hidden = unsupported({ outputs: none, config: { useFileSystemPublicRoutes: false }, routing: { ...routing, afterFiles: [] } });
+  assert.deepEqual(hidden, ['next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet']);
 });
 
 test('RTE-1 a parameter from a condition has the name that next start gives it', () => {

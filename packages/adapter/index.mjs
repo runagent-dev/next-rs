@@ -28,6 +28,8 @@ export function unsupported({ outputs, config, routing }) {
       if (/^https?:/.test(route.destination ?? '')) found.add(`next.config rewrite ${route.source}: goes to another server, planned for Phase 4`);
     }
   }
+  // Its pages have no address of their own, only rewrites lead to them.
+  if (config.useFileSystemPublicRoutes === false) found.add('next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet');
   if (config.i18n) found.add('next.config i18n: planned for Phase 4');
   return [...found].sort();
 }
@@ -104,6 +106,9 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     beforeFiles: withQuery('beforeFiles'),
     afterFiles: withQuery('afterFiles'),
     fallback: withQuery('fallback'),
+    // Without the rule of the build for files with a hash in the name. The server has it, and then
+    // knows which headers are those of the app, which win.
+    ...(routing.onMatch && { onMatch: routing.onMatch.filter((route) => route.source || !/_next\/static/.test(route.sourceRegex)) }),
     dynamicRoutes,
   };
 }

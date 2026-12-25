@@ -1,11 +1,13 @@
 //! What to do with one request.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
@@ -50,8 +52,8 @@ pub struct Service {
     revalidated: Revalidated,
     /// For each prerender, the requests that must reach its handler, by the name of the output.
     bypass: HashMap<String, Arc<Bypass>>,
-    /// Whether a page file is still the one of the build, by path. See `is_from_build`.
-    checked: Mutex<HashMap<PathBuf, bool>>,
+    /// What we know about the page files, by path. See `is_from_build`.
+    files: Mutex<HashMap<PathBuf, Version>>,
     settings: Settings,
 }
 
@@ -66,6 +68,38 @@ pub struct Settings {
 
 /// What a header cannot hold; anything outside ASCII comes on top. Routes can have any name.
 const ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
+
+/// What a page file has.
+enum Version {
+    /// What the build wrote.
+    Build,
+    /// The worker may write to the file now. Until it is done, this copy of the build's version answers,
+    /// for the number of revalidations that run.
+    Held(Bytes, usize),
+    /// Something newer. The worker answers.
+    Newer,
+}
+
+/// The files of a page that the worker makes again.
+struct Held<'a> {
+    service: &'a Service,
+    files: Vec<PathBuf>,
+    /// Also when nobody knows how it ended.
+    is_newer: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut files = self.service.lock();
+        for file in self.files.drain(..) {
+            match files.get_mut(&file) {
+                Some(Version::Held(_, count)) if !self.is_newer && *count > 1 => *count -= 1,
+                Some(Version::Held(..)) if !self.is_newer => drop(files.remove(&file)),
+                _ => drop(files.insert(file, Version::Newer)),
+            }
+        }
+    }
+}
 
 /// How the worker should answer.
 struct Invoke<'a> {
@@ -89,6 +123,8 @@ struct Page<'a> {
     /// `false` for a page without data, which Next.js sends without cache headers.
     cached: bool,
     config_headers: &'a HeaderMap,
+    /// Of `Service::vary`.
+    vary: Option<HeaderValue>,
     kind: Kind,
 }
 
@@ -128,7 +164,7 @@ impl Service {
             proxy,
             revalidated,
             bypass,
-            checked: Mutex::default(),
+            files: Mutex::default(),
             settings,
         }
     }
@@ -137,11 +173,9 @@ impl Service {
     pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
         let path = request.uri().path().to_owned();
         let method = request.method().clone();
-        let accepts_gzip = compress::accepts_gzip(request.headers());
+        let coding = compress::Coding::accepted(request.headers());
         match self.answer(request, peer).await {
-            Ok(response) if self.manifest.compress => {
-                compress::apply(&method, accepts_gzip, response)
-            }
+            Ok(response) if self.manifest.compress => compress::apply(&method, coding, response),
             Ok(response) => response,
             Err(e) => {
                 let e: &(dyn std::error::Error + 'static) = &*e;
@@ -172,6 +206,15 @@ impl Service {
         if header_size(&request) >= MAX_HEADER_SIZE {
             return Ok(closing(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
         }
+        if !request.headers().contains_key(header::HOST) {
+            if request.version() == http::Version::HTTP_11 {
+                // `requireHostHeader` of Node.
+                return Ok(closing(StatusCode::BAD_REQUEST));
+            }
+            // HTTP/1.0 has none, and the app would see our name for the worker.
+            let host = HeaderValue::from_str(&self.settings.authority)?;
+            request.headers_mut().insert(header::HOST, host);
+        }
         // First, so that nothing that a client says can remove what we add.
         remove_hop_by_hop(request.headers_mut());
         remove_internal(request.headers_mut());
@@ -183,9 +226,7 @@ impl Service {
         }
         forwarded::distrust(request.headers_mut(), peer, &self.settings.trusted);
         // The rules of next.config see the headers as they came.
-        let is_revalidation = self.manifest.preview_id.is_some()
-            && text(request.headers(), REVALIDATE) == self.manifest.preview_id.as_deref();
-        let resolution = if is_revalidation {
+        let resolution = if self.is_revalidation(request.headers()) {
             // `res.revalidate()` names a page. In `next start` no rule applies to its request, and only
             // the server and the app know the ID.
             Resolution {
@@ -265,7 +306,8 @@ impl Service {
         rsc::mark(kind, &mut request);
         let is_rsc = rsc::is_rsc(request.headers());
         let mut headers = resolution.headers.clone();
-        self.vary(url, kind, is_rsc, &mut headers, request.headers_mut());
+        let vary = self.vary(url, kind, is_rsc, request.headers_mut());
+        headers.extend(vary.clone().map(|vary| (header::VARY, vary)));
         let may_be_action = rsc::may_be_action(request.method(), request.headers());
         let bypass = self.bypass.get(name);
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
@@ -300,14 +342,16 @@ impl Service {
                 status,
                 cached: run.is_some(),
                 config_headers: &resolution.headers,
+                vary,
                 kind,
             };
-            return self.page(page, &request).await;
+            if let Some(response) = self.page(page, &request).await? {
+                return Ok(response);
+            }
         }
         let Some(run) = run else {
             return Ok(method_not_allowed());
         };
-        let revalidates = request.headers().contains_key(REVALIDATE);
         let query = rewritten_query(url, target);
         let lists = target.lists.iter();
         let lists = lists.filter(|name| query.iter().flatten().any(|(k, _)| k == *name));
@@ -321,19 +365,22 @@ impl Service {
             names_route: is_data && route.contains('['),
         };
         let names_route = invoke.names_route;
-        let mut response = self.invoke(request, invoke).await?;
-        if revalidates {
-            self.replaced(name, response.headers());
-        }
-        if names_route
-            && response.status() == StatusCode::NOT_FOUND
-            && let Ok(page) = HeaderValue::from_str(self.page_of(route))
-        {
-            // The page for "not found" does not know it.
-            let headers = response.headers_mut();
-            headers.entry("x-nextjs-matched-path").or_insert(page);
+        let mut response = if self.is_revalidation(request.headers()) {
+            self.replace(name, request, invoke).await?
+        } else {
+            self.invoke(request, invoke).await?
+        };
+        if names_route && response.status() == StatusCode::NOT_FOUND {
+            self.name_route(route, response.headers_mut());
         }
         Ok(response)
+    }
+
+    /// The page for "not found" does not know which route it answers for.
+    fn name_route(&self, route: &str, headers: &mut HeaderMap) {
+        if let Ok(page) = HeaderValue::from_str(self.page_of(route)) {
+            headers.entry("x-nextjs-matched-path").or_insert(page);
+        }
     }
 
     /// Sends a static file: its path, its type, whether its name has a hash, and its own headers.
@@ -357,10 +404,9 @@ impl Service {
             copy_headers(extra, own)?;
         }
         for (name, value) in config_headers {
-            // `next start` keeps its own rule for files with a hash in the name.
             if name == header::SET_COOKIE {
                 own.append(name, value.clone());
-            } else if !(immutable && name == header::CACHE_CONTROL) {
+            } else {
                 own.insert(name, value.clone());
             }
         }
@@ -388,26 +434,25 @@ impl Service {
         params::of(self.page_of(route), self.page_of(path))
     }
 
-    /// `setVaryHeader` (`base-server.ts`). The handlers leave it to the server.
+    /// Whether this is `res.revalidate()` of the app: only the server and the app know the ID.
+    fn is_revalidation(&self, headers: &HeaderMap) -> bool {
+        let id = self.manifest.preview_id.as_deref();
+        id.is_some() && text(headers, REVALIDATE) == id
+    }
+
+    /// `setVaryHeader` (`base-server.ts`): what to add to `vary`. The handlers leave it to the server.
     fn vary(
         &self,
         url: &Url,
         kind: Kind,
         is_rsc: bool,
-        response: &mut HeaderMap,
         request: &mut HeaderMap,
-    ) {
+    ) -> Option<HeaderValue> {
         if kind.is_app() && self.router.could_be_intercepted(url) {
-            let vary = format!("{VARY_RSC}, {NEXT_URL}");
-            if let Ok(vary) = HeaderValue::from_str(&vary) {
-                response.append(header::VARY, vary);
-            }
-            return;
-        }
-        if kind.is_app() || is_rsc {
-            response.append(header::VARY, HeaderValue::from_static(VARY_RSC));
+            return HeaderValue::from_str(&format!("{VARY_RSC}, {NEXT_URL}")).ok();
         }
         request.remove(NEXT_URL);
+        (kind.is_app() || is_rsc).then_some(HeaderValue::from_static(VARY_RSC))
     }
 
     fn prerender(&self, pathname: &str) -> Option<&Prerender> {
@@ -440,12 +485,49 @@ impl Service {
                 .any(|tag| revalidated.contains(tag))
     }
 
-    /// The worker made a page again because an API route asked for it. The page has no cache tag that
-    /// could say so, and its HTML and its data changed together.
-    fn replaced(&self, name: &str, headers: &HeaderMap) {
-        if text(headers, "x-nextjs-cache") != Some("REVALIDATED") {
-            return;
+    fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, Version>> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets the worker make a page again because an API route asked for it. The page has no cache tag
+    /// that could say so, and its HTML and its data change together.
+    ///
+    /// The worker writes over the files of the build. A reader could get a part of one, so copies answer
+    /// until it is done. The worker does not answer meanwhile: it could read an old file just before
+    /// the new version is there, and then keep the old one.
+    async fn replace(
+        &self,
+        name: &str,
+        request: Request<Incoming>,
+        invoke: Invoke<'_>,
+    ) -> Result<Response<Body>, Error> {
+        let mut held = Held {
+            service: self,
+            files: vec![],
+            is_newer: true,
+        };
+        for page in self.pages_of(name) {
+            if !self.is_from_build(page).await {
+                continue;
+            }
+            let content = tokio::fs::read(&page.file).await?;
+            let mut files = self.lock();
+            match files.get_mut(&page.file) {
+                Some(Version::Held(_, count)) => *count += 1,
+                Some(Version::Newer) => continue,
+                Some(Version::Build) | None => {
+                    files.insert(page.file.clone(), Version::Held(content.into(), 1));
+                }
+            }
+            held.files.push(page.file.clone());
         }
+        let response = self.invoke(request, invoke).await?;
+        held.is_newer = text(response.headers(), "x-nextjs-cache") == Some("REVALIDATED");
+        Ok(response)
+    }
+
+    /// The prerenders that change together with the output `name`: HTML and data.
+    fn pages_of(&self, name: &str) -> Vec<&Prerender> {
         let base = &self.manifest.base_path;
         let page = self.page_of(name);
         let file = if page.is_empty() || page == "/" {
@@ -467,38 +549,48 @@ impl Service {
             .range(segments.clone()..)
             .take_while(|(name, _)| name.starts_with(&segments));
         let rsc = data.get(&whole).into_iter().chain(segments.map(|(_, o)| o));
-        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        for output in html.chain(rsc) {
-            if let Output::Prerender {
-                page: Some(page), ..
-            } = output
-            {
-                checked.insert(page.file.clone(), false);
-            }
-        }
+        html.chain(rsc)
+            .filter_map(|output| match output {
+                Output::Prerender { page, .. } => page.as_ref(),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// Whether the file is still the one that the build wrote. An earlier run of the server may have
+    /// Whether the build's version of a page still answers. An earlier run of the server may have
     /// revalidated the page: the worker then wrote the new version to the same file, and its status
-    /// and headers to another, which the worker reads. While this server runs, `is_current` says
-    /// it, so one look is enough.
+    /// and headers to another, which the worker reads. While this server runs, `is_current` and
+    /// `replace` say it, so one look is enough.
     async fn is_from_build(&self, page: &Prerender) -> bool {
         let Some(hash) = &page.hash else {
             return true;
         };
-        let known = |checked: &HashMap<PathBuf, bool>| checked.get(&page.file).copied();
-        if let Some(known) = known(&self.checked.lock().unwrap_or_else(PoisonError::into_inner)) {
-            return known;
+        if let Some(version) = self.lock().get(&page.file) {
+            return !matches!(version, Version::Newer);
         }
         let same = tokio::fs::read(&page.file)
             .await
             .is_ok_and(|content| etag::generate(&content) == *hash);
-        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        checked.insert(page.file.clone(), same);
-        same
+        let version = if same { Version::Build } else { Version::Newer };
+        // `replace` may have been here meanwhile, and it knows better.
+        let mut files = self.lock();
+        let version = files.entry(page.file.clone()).or_insert(version);
+        !matches!(version, Version::Newer)
     }
 
-    /// Sends a prerender as `sendRenderResult` does (`server/send-payload.ts`).
+    /// The build's version of a page, whole. `None` when a newer one came meanwhile.
+    async fn content(&self, page: &Prerender) -> io::Result<Option<Bytes>> {
+        let content = tokio::fs::read(&page.file).await;
+        // `replace` comes before the worker writes. So without it, what we read is whole.
+        match self.lock().get(&page.file) {
+            Some(Version::Held(copy, _)) => Ok(Some(copy.clone())),
+            Some(Version::Newer) => Ok(None),
+            Some(Version::Build) | None => content.map(|content| Some(content.into())),
+        }
+    }
+
+    /// Sends a prerender as `sendRenderResult` does (`server/send-payload.ts`). `None` when a
+    /// newer version came meanwhile.
     async fn page(
         &self,
         Page {
@@ -506,10 +598,11 @@ impl Service {
             status,
             cached,
             config_headers,
+            vary,
             kind,
         }: Page<'_>,
         request: &Request<Incoming>,
-    ) -> Result<Response<Body>, Error> {
+    ) -> Result<Option<Response<Body>>, Error> {
         let mut response = Response::new(body::empty());
         *response.status_mut() = match status {
             Some(status) => status,
@@ -518,6 +611,14 @@ impl Service {
         let headers = response.headers_mut();
         headers.extend(config_headers.clone());
         copy_headers(&page.headers, headers)?;
+        if let Some(vary) = vary {
+            if kind == Kind::AppPage {
+                // `app-page-runtime` replaces what is there, also from next.config.
+                headers.insert(header::VARY, vary);
+            } else if !page.headers.contains_key("vary") {
+                headers.append(header::VARY, vary);
+            }
+        }
         if kind == Kind::AppRoute {
             // `sendResponse` keeps what is set already, except of the headers that can have more values.
             for (name, value) in config_headers {
@@ -550,15 +651,17 @@ impl Service {
             if files::not_modified(request.headers(), Some(etag), None) {
                 headers.remove(header::CONTENT_TYPE);
                 *response.status_mut() = StatusCode::NOT_MODIFIED;
-                return Ok(response);
+                return Ok(Some(response));
             }
         }
-        let content = tokio::fs::read(&page.file).await?;
+        let Some(content) = self.content(page).await? else {
+            return Ok(None);
+        };
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content.len()));
         if request.method() != Method::HEAD {
             *response.body_mut() = body::full(content);
         }
-        Ok(response)
+        Ok(Some(response))
     }
 
     /// `router-server.ts`, at the end of `handleRequest`.
@@ -607,6 +710,7 @@ impl Service {
         };
         // The client router wants the RSC data of the page, which only the function makes.
         let is_rsc = rsc::is_rsc(headers);
+        let vary = (kind.is_app() || is_rsc).then_some(HeaderValue::from_static(VARY_RSC));
         // The not-found page can have a Server Action too, for example in the layout.
         let must_run = is_rsc || rsc::may_be_action(request.method(), headers);
         if let Some(page) = page
@@ -618,9 +722,12 @@ impl Service {
                 status: Some(StatusCode::NOT_FOUND),
                 cached: run.is_some(),
                 config_headers: &config_headers,
+                vary: vary.clone(),
                 kind,
             };
-            return self.page(page, &request).await;
+            if let Some(response) = self.page(page, &request).await? {
+                return Ok(response);
+            }
         }
         let Some(run) = run else {
             return Ok(plain(
@@ -628,8 +735,8 @@ impl Service {
                 "This page could not be found.",
             ));
         };
-        if kind.is_app() || is_rsc {
-            config_headers.append(header::VARY, HeaderValue::from_static(VARY_RSC));
+        if let Some(vary) = vary {
+            config_headers.append(header::VARY, vary);
         }
         let invoke = Invoke {
             run,
@@ -690,6 +797,21 @@ impl Service {
     }
 }
 
+/// The cache tags of the pages that the build made.
+pub fn tags(manifest: &Manifest) -> HashSet<String> {
+    let outputs = manifest.outputs.values().chain(manifest.data.values());
+    outputs
+        .chain([&manifest.not_found])
+        .filter_map(|output| match output {
+            Output::Prerender { page, .. } => page.as_ref()?.headers.get(TAGS),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|tags| tags.split(','))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Adds headers without those that the response has already, except for lists.
 fn extend(own: &mut HeaderMap, more: &HeaderMap) {
     for name in more.keys() {
@@ -725,11 +847,7 @@ fn copy_headers(from: &BTreeMap<String, Vec<String>>, to: &mut HeaderMap) -> Res
 
 /// The URL as the router needs it. `None` when the request has no usable host or path.
 fn url_of(request: &Request<Incoming>) -> Option<Url> {
-    let host = match request.headers().get(header::HOST) {
-        Some(host) => host.to_str().ok()?,
-        // HTTP/1.0 has no Host header.
-        None => "localhost",
-    };
+    let host = text(request.headers(), "host")?;
     // A host is only a name and a port: nothing that could change the path.
     if host.is_empty() || host.contains(['/', '\\', '?', '#', '@', ' ']) {
         return None;

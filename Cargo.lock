@@ -714,6 +714,7 @@ name = "next-rs-supervisor"
 version = "0.0.0"
 dependencies = [
  "next-rs-protocol",
+ "rustix",
  "tempfile",
  "tokio",
  "tokio-util",

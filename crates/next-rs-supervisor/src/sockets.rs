@@ -3,7 +3,7 @@
 use std::fs::{self, File, Permissions, TryLockError};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,14 +80,17 @@ pub fn remove_abandoned(parent: &Path) {
 }
 
 fn is_abandoned(dir: &Path) -> bool {
-    // Not through a link: another user could have made it.
+    // Not through a link, and only what `within` could have made: in a folder of another user, `lock`
+    // could be a link, or a pipe that waits for ever.
     let is_old = fs::symlink_metadata(dir).is_ok_and(|meta| {
         meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o777 == 0o700
             && meta
                 .modified()
                 .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SETTLED))
     });
-    // Only our folders have the file, and only their owner can open it.
+    // Only our folders have the file.
     is_old
         && File::options()
             .write(true)
@@ -124,6 +127,7 @@ mod tests {
         let make = |name: &str, with_lock: bool| {
             let dir = base.path().join(name);
             fs::create_dir(&dir).expect("folder");
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("mode");
             if with_lock {
                 File::create(dir.join(LOCK)).expect("lock");
             }
@@ -131,12 +135,16 @@ mod tests {
         };
         let (dead, new) = (make("next-rs-dead", true), make("next-rs-new", true));
         let (foreign, other) = (make("next-rs-foreign", false), make("other", true));
-        for dir in [alive.dir.path(), &dead, &foreign, &other] {
+        // Ours are closed to others. In an open one, `lock` could be a pipe, and opening it would wait
+        // for ever.
+        let open = make("next-rs-open", true);
+        fs::set_permissions(&open, Permissions::from_mode(0o755)).expect("mode");
+        for dir in [alive.dir.path(), &dead, &foreign, &other, &open] {
             age(dir);
         }
         remove_abandoned(base.path());
         assert!(!dead.exists());
-        for dir in [alive.dir.path(), &new, &foreign, &other] {
+        for dir in [alive.dir.path(), &new, &foreign, &other, &open] {
             assert!(dir.exists(), "{}", dir.display());
         }
     }

@@ -46,6 +46,12 @@ pub async fn send(
     if etags {
         headers.insert(header::ETAG, value(&etag)?);
     }
+    if precondition_failed(request, etags.then_some(&*etag), modified) {
+        headers.clear();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+        *response.status_mut() = StatusCode::PRECONDITION_FAILED;
+        return Ok(response);
+    }
     if not_modified(request, etags.then_some(&*etag), Some(modified)) {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return Ok(response);
@@ -105,6 +111,20 @@ pub fn not_modified(request: &HeaderMap, etag: Option<&str>, modified: Option<Sy
         (Some(since), Some(modified)) => !newer(modified, since),
         _ => false,
     }
+}
+
+/// `isPreconditionFailure` of `send`: the client wants an answer only about the file it knows.
+fn precondition_failed(request: &HeaderMap, etag: Option<&str>, modified: SystemTime) -> bool {
+    if let Some(wanted) = text(request, "if-match") {
+        let strong = |tag: &str| tag.trim_start_matches("W/").to_owned();
+        return etag.is_none_or(|etag| {
+            let mut tags = wanted.split(',').map(str::trim);
+            wanted != "*" && !tags.any(|tag| strong(tag) == strong(etag))
+        });
+    }
+    // A date that we cannot read asks for nothing.
+    text(request, "if-unmodified-since")
+        .is_some_and(|since| httpdate::parse_http_date(since).is_ok() && newer(modified, since))
 }
 
 /// Whether `modified` is after the HTTP date `since`, which has no fractions of a second.

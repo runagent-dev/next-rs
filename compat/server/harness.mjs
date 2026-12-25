@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -13,6 +13,7 @@ const next = join(oracle, 'node_modules/next/dist/bin/next');
 export const binary = process.env.NEXT_RS_BIN ?? join(root, 'target/debug/next-rs');
 /** The runtime of the worker, for the same tests on Bun. `next start` always runs on Node: it is the reference. */
 export const runtime = process.env.NEXT_RS_RUNTIME ?? 'node';
+export const isBun = /^bun/.test(basename(runtime));
 export const skip = !existsSync(next) && 'the oracle is not installed (scripts/setup.sh)';
 
 const cleanups = [];

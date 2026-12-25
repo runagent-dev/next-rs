@@ -19,10 +19,12 @@ files and prerendered pages need no JavaScript; the first other request starts t
 
   -p, --port <n>           the port (default: $PORT, or 3000)
   -H, --hostname <name>    the address to listen on (default: 0.0.0.0)
-  --runtime <path>         the JavaScript runtime of the worker (default: node)
+  --runtime <path>         the JavaScript runtime of the worker: node (default) or bun. Test an app
+                           on Bun before you serve it there
   --memory-profile <name>  compact: least memory, more garbage collection
                            balanced: in between
                            performance: the runtime's own limits (default)
+                           Bun has no such limits, so these profiles do nothing there
   --max-heap <MiB>         the most JavaScript heap that a worker can grow to with the profiles
                            compact and balanced (default: 2048)
   --request-timeout <s>    the time that a client gets to send a request (default: 300)
@@ -189,8 +191,19 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         .block_on(serve(&build, options))
 }
 
+/// Bun accepts the flags of V8 and ignores them.
+fn is_bun(runtime: &Path) -> bool {
+    runtime.file_stem().is_some_and(|name| name == "bun")
+}
+
 fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Config {
-    let limits = profile.limits();
+    let mut limits = profile.limits();
+    if is_bun(&runtime) && limits.take().is_some() {
+        let name = format!("{profile:?}").to_lowercase();
+        log::error(format_args!(
+            "Bun has no limit for its heap, so --memory-profile {name} does nothing"
+        ));
+    }
     Config {
         runtime,
         flags: limits
@@ -223,6 +236,24 @@ fn resolve(hostname: &str, port: u16) -> Result<SocketAddr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_3_bun_gets_no_flags_of_v8() {
+        let config = |runtime: &str| {
+            worker(
+                Path::new("b"),
+                PathBuf::from(runtime),
+                Profile::Compact,
+                2048,
+            )
+        };
+        for bun in ["bun", "/opt/bun/bin/bun"] {
+            assert!(config(bun).flags.is_empty() && config(bun).heap.is_none());
+        }
+        for node in ["node", "/home/bun/node"] {
+            assert!(!config(node).flags.is_empty() && config(node).heap.is_some());
+        }
+    }
 
     #[test]
     fn run_2_options_of_start() {

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { gunzipSync, inflateSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
 import { assertSame, compare, methods } from './compare.mjs';
-import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
+import { build, cleanup, fetchRaw, isBun, nextRs, nextStart, skip, workers } from './harness.mjs';
 
 let dir;
 let theirs;
@@ -323,7 +323,8 @@ test('SEC-8 the limit for headers is that of next start, whatever we add', { ski
   }));
   for (const [path, size, a, b] of all) assert.equal(b, a, `${path} ${size}`);
   const many = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`x-${i}`, '1']));
-  assert.equal((await fetchRaw(ours, '/api/item/1', { headers: many })).status, 200);
+  // Bun takes at most 200 headers, also under `next start`.
+  assert.equal((await fetchRaw(ours, '/api/item/1', { headers: many })).status, isBun ? 431 : 200);
 });
 
 test('SEC-5 only this user can reach the sockets of the worker', { skip }, async () => {

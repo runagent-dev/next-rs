@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Compares next-rs with `next start` on the benchmark apps (PRD, "Benchmark method").
-// usage: node bench/run.mjs run [--apps a,b] [--runs 5] [--seconds 5] [--out <file.json>]
+// usage: node bench/run.mjs run [--apps a,b] [--runs 5] [--seconds 5] [--bun] [--out <file.json>]
+//        --bun compares the runtimes instead of the memory profiles: both servers, on Node and on Bun
 //        node bench/run.mjs report <file.json>     the tables of an earlier run, as Markdown
 //        node bench/run.mjs help                   this text
 // The servers get CPUs 0 and 1, as on a small VPS. The load comes from the other CPUs of the same
@@ -19,7 +20,7 @@ const self = fileURLToPath(import.meta.url);
 const root = join(dirname(self), '..');
 const { positionals: [command, file], values: options } = parseArgs({
   allowPositionals: true,
-  options: { apps: { type: 'string' }, runs: { type: 'string', default: '5' }, seconds: { type: 'string', default: '5' }, out: { type: 'string' } },
+  options: { apps: { type: 'string' }, runs: { type: 'string', default: '5' }, seconds: { type: 'string', default: '5' }, out: { type: 'string' }, bun: { type: 'boolean' } },
 });
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -37,11 +38,14 @@ const oracle = join(root, 'compat/oracle');
 const next = join(oracle, 'node_modules/next/dist/bin/next');
 const binary = join(root, 'target/release/next-rs');
 const rs = (...args) => (dir) => ({ cwd: dir, argv: [binary, 'start', '.next-rs', '-H', '127.0.0.1', '-p', String(PORT), ...args] });
+const nextStart = (runtime) => (dir) => ({ cwd: dir, argv: [runtime, next, 'start', '-H', '127.0.0.1', '-p', String(PORT)] });
+const bun = join(root, 'compat/bun/node_modules/.bin/bun');
 const SYSTEMS = {
-  'next start': (dir) => ({ cwd: dir, argv: [process.execPath, next, 'start', '-H', '127.0.0.1', '-p', String(PORT)] }),
+  'next start': nextStart(process.execPath),
   'next-rs performance': rs(),
-  'next-rs balanced': rs('--memory-profile', 'balanced'),
-  'next-rs compact': rs('--memory-profile', 'compact'),
+  ...(options.bun
+    ? { 'next start on Bun': nextStart(bun), 'next-rs on Bun': rs('--runtime', bun) }
+    : { 'next-rs balanced': rs('--memory-profile', 'balanced'), 'next-rs compact': rs('--memory-profile', 'compact') }),
 };
 
 /** The server process and everything that it started. */
@@ -153,7 +157,7 @@ function report({ about, results }) {
   const part = (title, measure, format) => `### ${title}\n\n${table(results, measure, format)}\n`;
   const failed = results.filter((r) => r.errors > 0);
   return [
-    `- Date: ${about.date}. Commit: \`${about.commit}\`. Next.js ${about.next}, Node ${about.node}.`,
+    `- Date: ${about.date}. Commit: \`${about.commit}\`. Next.js ${about.next}, Node ${about.node}${about.bun ? `, Bun ${about.bun}` : ''}.`,
     `- Machine: ${about.cpu}, Linux ${about.kernel}, ${about.memory} GiB. The server had CPUs ${SERVER_CPUS}; the load came from other cores of the **same** machine. Other work on it before each case: load average ${Math.min(...results.map((r) => r.load)).toFixed(1)} to ${Math.max(...results.map((r) => r.load)).toFixed(1)}, which includes the case before.`,
     `- ${about.runs} runs for each case, in turns, ${about.seconds} s for each load. Cells show the median, the range, and the median as a share of \`next start\`.`,
     `- Failed requests: ${failed.length === 0 ? 'none' : failed.map((r) => `${r.app} on ${r.system}: ${r.errors}`).join('; ')}.`,
@@ -207,6 +211,7 @@ if (command === 'report' && file) {
     commit: (await exec('git', ['describe', '--always', '--dirty'], { cwd: root })).stdout.trim(),
     next: JSON.parse(readFileSync(join(oracle, 'node_modules/next/package.json'), 'utf8')).version,
     node: process.version,
+    bun: options.bun && JSON.parse(readFileSync(join(root, 'compat/bun/package.json'), 'utf8')).dependencies.bun,
     cpu: cpus()[0].model,
     kernel: release(),
     memory: Math.round(totalmem() / 2 ** 30),
@@ -219,6 +224,6 @@ if (command === 'report' && file) {
   console.log(report({ about, results }));
   console.error(`raw results: ${out}`);
 } else {
-  console.log(readFileSync(self, 'utf8').split('\n').slice(1, 8).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+  console.log(readFileSync(self, 'utf8').split('\n').slice(1, 9).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
   process.exit(['help', undefined].includes(command) ? 0 : 2);
 }

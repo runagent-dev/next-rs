@@ -6,7 +6,7 @@ import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
+import { build, cleanup, fetchRaw, isBun, nextRs, nextStart, skip, workers } from './harness.mjs';
 
 let dir;
 before(async () => {
@@ -145,7 +145,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     }
   });
 
-  test('RUN-3 RUN-4 a worker that runs out of heap starts again with more, up to the cap', { skip }, async () => {
+  test('RUN-3 RUN-4 a worker that runs out of heap starts again with more, up to the cap', { skip: skip || (isBun && 'Bun has no limit for its heap') }, async () => {
     const server = await nextRs(dir, { args: ['--memory-profile', 'compact', '--max-heap', '256'] });
     const fill = async (mib) => (await fetchRaw(server, `/api/fill?mib=${mib}`)).status;
     assert.equal(await fill(1), 200);
@@ -155,6 +155,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal(await fill(400), 502);
     assert.equal(await fill(1), 200);
     assert.match(server.log, /needs more than its largest heap of 256 MiB\. Raise it with --max-heap/);
+  });
+
+  test('RUN-3 a memory profile says when the runtime cannot keep it', { skip }, async () => {
+    const server = await nextRs(dir, { args: ['--memory-profile', 'compact'] });
+    assert.equal((await fetchRaw(server, '/api/fill?mib=150')).status, isBun ? 200 : 502);
+    assert.equal(/Bun has no limit for its heap, so --memory-profile compact does nothing/.test(server.log), isBun, server.log);
   });
 
   test('RUN-1 the exit code tells the signal, as that of next start does', { skip }, async () => {
@@ -262,6 +268,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
 
   test('RUN-1 an app that ends itself after a signal decides the exit code', { skip }, async () => {
     for (const [clean, code] of [['now', 0], ['100', 3]]) {
+      let log = '';
       const codes = await Promise.all([nextStart(dir), nextRs(dir)].map(async (starting) => {
         const server = await starting;
         await fetchRaw(server, `/api/on-signal?clean=${clean}`, { method: 'POST' });
@@ -271,9 +278,10 @@ describe('lifecycle', { concurrency: 4 }, () => {
         await started;
         const exit = await server.stop();
         await slow;
+        log += `${server.log}\n`;
         return exit;
       }));
-      assert.deepEqual(codes, [code, code]);
+      assert.deepEqual(codes, [code, code], `${codes}, not ${code}:\n${log}`);
     }
   });
 

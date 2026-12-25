@@ -19,10 +19,12 @@ Rust sends static files and prerendered pages. The original Next.js handlers ren
 Node process that starts on the first request that needs it. With `--runtime bun` they run on Bun:
 more requests per second, but [more memory and some differences](docs/testing.md#the-worker-on-bun).
 
+`next/image` works without sharp and without a worker: Rust makes the images, each in a process
+of its own ([decision](docs/decisions/0003-image-optimizer.md)).
+
 Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
-servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name; and
-`next/image` optimization, which answers 501. Measurements of memory, CPU and latency are in
-[bench/results/phase1.md](bench/results/phase1.md).
+servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements
+of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
 
 The output has `.env` and `.env.production`, but not `.env.local` and `.env.production.local`, as with
 `output: 'standalone'`. `next start` reads those too, so set their variables where the server runs.
@@ -39,4 +41,4 @@ the Next.js oracle produces expected values.
 
 ## Licence
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). This software is based in part on the work of the Independent JPEG Group.

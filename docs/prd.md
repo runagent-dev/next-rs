@@ -435,6 +435,8 @@ Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 
 ### Phase 3: Speed and scale
 
+**Decided on 2026-12-25:** images (CAC-7, SEC-7) move ahead of Phase 2 ([decision](decisions/0003-image-optimizer.md)).
+
 **Build:** revalidation, tags, both cache interfaces, images, worker scaling, shared rendering, short caching, caching advice and overload protection.
 
 - [ ] CAC-2 to CAC-7, BSY-1 to BSY-5, OBS-2 and SEC-7 pass.

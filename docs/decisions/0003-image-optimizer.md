@@ -1,0 +1,76 @@
+# 0003: `next/image` in Rust, one process per image
+
+Status: moved ahead of Phase 2 by the owner on 2026-12-25; the design is under review
+
+## Context
+
+The PRD plans the image optimizer (CAC-7, SEC-7) for Phase 3. Without it, every app that uses
+`next/image` needs a change in next.config, so an app is not a drop-in on next-rs.
+
+`next start` uses sharp: libvips and its C libraries, in the process of the app. Decoded pixels stay
+in the memory of that process, and a file that is made to break a decoder breaks the app.
+
+## Decision
+
+- The server checks the request, gets the source, and keeps the result, in Rust. No worker runs, except
+  when the app itself makes the image.
+- **Each image is made in a process of its own**: the same binary with a hidden command. It gets the
+  source on standard input, no environment, no files, no network and at most 4 GiB of address space.
+  It is killed after `imgOptTimeoutInSeconds`. Its memory goes back to the system when it ends.
+- As many images at a time as there are processors, but never more than 4 (`imgOptConcurrency` changes
+  it). The processes have a low priority, so that requests go first.
+- The codecs are crates that `cargo` builds with a C compiler. No sharp, no system library, no nasm or
+  cmake. Everything that reads a file from outside is Rust; the C code only writes pixels we decoded.
+- Results stay in `.next-rs/cache/images`, also after a restart.
+
+## The codecs
+
+Chosen by a comparison with sharp 0.35.6 on 33 images at 3 widths. Versions are pinned.
+
+| | Crate | Licence |
+| --- | --- | --- |
+| Read JPEG | zune-jpeg | MIT, Apache-2.0 or Zlib |
+| Read PNG, WebP, GIF | png, image-webp, gif | MIT or Apache-2.0 |
+| Read AVIF | heifer | MIT or Apache-2.0 |
+| Color profiles | moxcms | BSD-3-Clause or Apache-2.0 |
+| Shrink | fast_image_resize | MIT or Apache-2.0 |
+| Write WebP | webpx, with libwebp 1.6 (C) | MIT or Apache-2.0; BSD-3-Clause |
+| Write JPEG | mozjpeg (C) | IJG, Zlib and BSD-3-Clause |
+| Write AVIF | heifer-av1-enc, avif-serialize | MIT or Apache-2.0; BSD-3-Clause |
+| Write PNG, GIF | quantizr with png, gif | MIT |
+
+- The IJG licence is permissive, but asks for the sentence about the Independent JPEG Group that is in
+  the README. sharp has the same code. mozjpeg-rs (BSD-3-Clause) could replace it, but was slower.
+- Refused for their licence: libimagequant (GPL), and rav1d-safe, zenwebp, zenjpeg, zenquant, zenrav1e and
+  zenavif (AGPL or commercial).
+- Refused for other reasons: libaom needs cmake. ravif took more than 5 times as long as sharp.
+- **heifer is the weakest choice.** It is a few months old and has few users. It has no unsafe code, so
+  the risk is a wrong picture or a project that ends, not a break-in. ravif can replace its encoder.
+
+## Differences from `next start`
+
+The picture is the same to the eye, but not its bytes: our encoders are not those of sharp. The ETag
+therefore differs too. `compat/server/images.test.mjs` compares the pictures and everything else.
+
+- An AVIF is 10 to 18% larger than that of sharp when nothing in it is transparent, and takes more CPU time.
+- A CMYK JPEG without a profile gets its colors from a formula that was fitted to what sharp makes.
+- An image of the app that is larger than `maximumResponseBody` gets the answer 413. `next start` never
+  answers.
+- A rewrite that leads an image back to the optimizer is refused.
+- `images.customCacheHandler` has no effect; the build says so.
+- `experimental.imgOptSafeMode` only leaves out AVIF, as it does in Next.js. Its other encoder does not
+  exist here.
+- When something from outside ends the process of an image, the original goes out and is kept for 10
+  seconds only.
+- A self-signed certificate in `NODE_EXTRA_CA_CERTS` works for the server that has it only when it does
+  not say that it is a certificate authority.
+
+## Consequences
+
+- A process costs a few milliseconds for each image that is made. A kept image costs none.
+- A decoder that someone takes over could still send signals to processes of the same user. A filter for
+  system calls (seccomp) would close that, and is not done yet.
+- WebP, AVIF, interlaced PNG and progressive JPEG are decoded whole. A file of 38 bytes that says it has
+  268 million pixels, the limit of Next.js, needs 1.8 GB for some seconds, and sharp 0.2 GB.
+  `experimental.imgOptMaxInputPixels` lowers the limit.
+- We follow the security fixes of the codec crates ourselves (SEC-10).

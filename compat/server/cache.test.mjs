@@ -76,6 +76,18 @@ describe('caches', { concurrency: 4 }, () => {
     // Reviewed difference: `next start` never asks a handler at `/404` for an image. We do.
     const isReviewed = ([method, path, headers]) => kind === 'routes' && path === '/404' && ['GET', 'HEAD'].includes(method) && headers?.['sec-fetch-dest'] === 'image';
     await compare(t, app, servers, requests.filter((request) => !isReviewed(request)));
+    // A page that fails to load: no cache may keep the answer, whatever the page for 500 allows.
+    for (const headers of kind === 'pages' ? [{}, { rsc: '1' }] : []) {
+      // `next start` adds an ETag to the text.
+      const [a, b] = (await Promise.all(servers.map((s) => fetchRaw(s, '/load?_rsc', { headers })))).map((r) => [r.status, r.body, r.headers['content-type'], r.headers['cache-control']]);
+      assert.deepEqual(b, a);
+    }
+  });
+
+  test('RTE-1 RTE-3 an app with a pages folder has a dynamic route with the paths /404 and /500', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/both-status-slugs');
+    const paths = ['/404', '/500', '/a', '/nope', '/old', '/load'];
+    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), paths.map((path) => ['GET', path]));
   });
 
   test('CAC-1 a page of an app with its own cache handler is new after a revalidation', { skip }, async () => {

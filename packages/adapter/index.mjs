@@ -223,19 +223,23 @@ function write(ctx, out) {
   const ownErrorPage = hasPages && '/500' in pagesManifest;
   const errorPath = `${config.basePath}/500`;
   // The app folder can have a page or a handler at `/404` or `/500`. Without a pages folder, everything
-  // else there is the page for "not found", also when a dynamic route has such a path.
+  // else there is the page for "not found", also when a dynamic route has such a path. With one, the
+  // file that the build made for `/404` wins there.
   const statusPaths = ['/404', '/500'].map((path) => config.basePath + path);
   const ownStatus = [...outputs.appPages, ...outputs.appRoutes].map((o) => o.pathname).filter((path) => statusPaths.includes(path));
-  const isHidden = (pathname) => !hasPages && statusPaths.some((path) => !ownStatus.includes(path) && (pathname === path || pathname === `${path}.rsc` || pathname.startsWith(`${path}.segments/`)));
+  const file404 = pagesManifest['/404']?.endsWith('.html') && join(distDir, 'server', pagesManifest['/404']);
+  const isHidden = (pathname) => statusPaths.some((path, i) => !ownStatus.includes(path) && (!hasPages || (i === 0 && file404)) && (pathname === path || pathname === `${path}.rsc` || pathname.startsWith(`${path}.segments/`)));
+  // A page without data: `next start` sends it as a page, not as a file.
+  const pageOf = (file, status) => ({ type: 'prerender', kind: 'pages', readOnly: true, bypassFor: [], page: { file: add(file), status, headers: { 'content-type': ['text/html; charset=utf-8'] }, etag: pageEtag(file) } });
+  // The build does not name it when a dynamic route has the path too.
+  if (hasPages && file404 && !ownStatus.includes(statusPaths[0])) result[statusPaths[0]] = pageOf(file404, 404);
   for (const o of outputs.staticFiles) {
     if (isData(o)) continue; // Says to a host that a page of the Pages Router has no RSC data.
     if (ownStatus.includes(o.pathname)) continue;
     if (o.pathname === errorPath && !ownErrorPage) continue;
     if (/\.html$/.test(o.filePath) && !o.pathname.startsWith(`${config.basePath}/_next/`)) {
-      // A page without data: `next start` sends it as a page, not as a file.
-      const headers = { 'content-type': ['text/html; charset=utf-8'] };
       const status = { [`${config.basePath}/404`]: 404, [errorPath]: 500 }[o.pathname] ?? 200;
-      result[pagePath(o.pathname)] = { type: 'prerender', kind: 'pages', readOnly: true, bypassFor: [], page: { file: add(o.filePath), status, headers, etag: pageEtag(o.filePath) } };
+      result[pagePath(o.pathname)] = pageOf(o.filePath, status);
     } else if (o.filePath.endsWith('.body') && existsSync(o.filePath.replace(/body$/, 'meta'))) {
       // A file of the app folder, such as favicon.ico: `next start` sends it from its cache, as the
       // answer of a route handler. A real file never changes, so its cache tags mean nothing.
@@ -340,12 +344,14 @@ function write(ctx, out) {
     if (file.endsWith('.html')) {
       const own = Object.entries(readJson(file.replace(/html$/, 'meta')).headers).map(([k, v]) => [k, [v].flat()]);
       headers = { ...headers, ...Object.fromEntries(own) };
-      Object.assign(page, { file: add(file), hash: etagOf(file), bypassToken: previewId });
+      Object.assign(page, { file: add(file), etag: pageEtag(file), hash: etagOf(file), bypassToken: previewId });
     }
     page.headers = { ...headers, vary: [routing.rsc.varyHeader], 'x-nextjs-prerender': ['1'] };
     notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page };
   }
-  const ownError = result[errorPath];
+  // Only the Pages Router has a page for thrown errors. One of the app folder is a page as any other,
+  // which a cache may keep.
+  const ownError = result[errorPath]?.kind === 'pages' && ownErrorPage ? result[errorPath] : undefined;
   // `next start` has no data for this page: it sends the page.
   const errorData = `${dataPrefix}${ctx.buildId}/500.json`;
   if (result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };

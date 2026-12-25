@@ -77,6 +77,7 @@ compat/targets/<target>/cleanup.sh   stop what deploy started
   failures are the baseline, so they are never blamed on next-rs.
 - **`next-rs`** is `next-rs build` + `next-rs start` (the binary in `NEXT_RS_BIN`). The two runs
   compare test by test.
+- **`next-rs-bun`** is `next-rs` with the worker on Bun. Its results never count for Node.
 - `compat/targets/targets.test.mjs` checks each target against the contract on a tiny app
   (`NEXT_RS_SLOW_TESTS=1`). It caught a real hang: a server started in the background kept the
   URL pipe open, so the harness would have waited forever.
@@ -95,6 +96,27 @@ Chromium needs system libraries. With sudo, run `sudo pnpm playwright install-de
 checkout. Without it, `setup` extracts the missing libraries from Ubuntu `.deb` files into
 `~/.cache/next-rs/syslibs`. That copy has no system fonts, so screenshot tests can differ;
 `meta.txt` records it.
+
+## The worker on Bun
+
+`verify.sh` runs `compat/server` twice: with the worker on Node, then on the Bun that `compat/bun` pins
+(RUN-1). For one file: `NEXT_RS_RUNTIME=$PWD/compat/bun/node_modules/.bin/bun node --test
+compat/server/cache.test.mjs`. `next start` runs on Node in both, because it is the reference.
+
+`next start` on Bun 1.5.0 shares these differences, so they come from Bun and not from our worker.
+`allowBun` in `compare.mjs` and the tests list them:
+
+- **`new Response('text')` has no `content-type`.** On Node it is `text/plain;charset=UTF-8`. Without it a
+  browser guesses, and can take text of a user for HTML. An app on Bun should name the type itself.
+- A request with more than about 200 headers gets 431.
+- `Response.json()` says `application/json;charset=utf-8`.
+- What `unstable_cache` stored in the build is not found, because its key has the source text of the
+  function and Bun formats that in its own way. The function runs once more.
+- The parts of a page that streams come in another order. All of them arrive.
+
+Bun has no limit for its heap. So the memory profiles `compact` and `balanced` (RUN-3) and the restart with a
+larger heap (RUN-4) work only on Node, and `next-rs start` says so. Benchmarks:
+[bench/results/phase1-bun.md](../bench/results/phase1-bun.md).
 
 ## Benchmarks
 

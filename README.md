@@ -16,7 +16,8 @@ target/release/next-rs start path/to/app/.next-rs # replaces `next start`
 ```
 
 Rust sends static files and prerendered pages. The original Next.js handlers render the rest in a
-Node process that starts on the first request that needs it.
+Node process that starts on the first request that needs it. With `--runtime bun` they run on Bun:
+more requests per second, but [more memory and some differences](docs/testing.md#the-worker-on-bun).
 
 Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
 servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name; and

@@ -1,0 +1,32 @@
+#!/usr/bin/env node
+// Checks the TDD rules of scripts/lib/commit-rules.mjs on the staged change.
+// git passes the path of the message file. Merge commits are not checked.
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+const gitDir = execFileSync('git', ['rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
+if (existsSync(join(gitDir, 'MERGE_HEAD'))) process.exit(0);
+
+const { checkCommit } = await import(join(top, 'scripts/lib/commit-rules.mjs'));
+const { parseRequirements } = await import(join(top, 'scripts/lib/requirements.mjs'));
+
+const git = (...args) => execFileSync('git', args, { cwd: top, encoding: 'utf8', maxBuffer: 64 << 20 });
+const paths = git('diff', '--cached', '--name-only', '--diff-filter=ACMR').split('\n').filter(Boolean);
+const files = paths.map((path) => ({
+  path,
+  added: path.endsWith('.rs')
+    ? git('diff', '--cached', '-U0', '--', path)
+        .split('\n')
+        .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+        .map((l) => l.slice(1))
+        .join('\n')
+    : '',
+}));
+const message = readFileSync(process.argv[2], 'utf8');
+const ids = new Set(parseRequirements(readFileSync(join(top, 'docs/prd.md'), 'utf8')).keys());
+
+const errors = checkCommit({ files, message, ids });
+for (const e of errors) console.error(`commit-msg: ${e}`);
+process.exit(errors.length ? 1 : 0);

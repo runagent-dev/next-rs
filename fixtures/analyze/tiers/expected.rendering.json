@@ -1,0 +1,18 @@
+{
+  "oracle": "next@16.5.3 build prerender-manifest",
+  "rendering": {
+    "/": "static",
+    "/api/file": "dynamic",
+    "/api/fixed": "static",
+    "/api/json": "dynamic",
+    "/blog/[slug]": "dynamic",
+    "/chart": "static",
+    "/dash": "dynamic",
+    "/docs/[slug]": "static",
+    "/edge": "dynamic",
+    "/ids": "dynamic",
+    "/nostore": "dynamic",
+    "/search": "dynamic",
+    "/zero": "dynamic"
+  }
+}

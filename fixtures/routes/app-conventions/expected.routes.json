@@ -1,0 +1,51 @@
+{
+  "oracle": "next@16.5.3 build/route-discovery discoverRoutes",
+  "app": [
+    {
+      "route": "/",
+      "kind": "page",
+      "file": "app/page.tsx"
+    },
+    {
+      "route": "/_underscore",
+      "kind": "page",
+      "file": "app/%5Funderscore/page.tsx"
+    },
+    {
+      "route": "/feed",
+      "kind": "page",
+      "file": "app/feed/page.tsx"
+    },
+    {
+      "route": "/feed/(.)photo/[id]",
+      "kind": "page",
+      "file": "app/feed/@modal/(.)photo/[id]/page.tsx"
+    },
+    {
+      "route": "/js-page",
+      "kind": "page",
+      "file": "app/js-page/page.js"
+    },
+    {
+      "route": "/jsx-page",
+      "kind": "page",
+      "file": "app/jsx-page/page.jsx"
+    },
+    {
+      "route": "/nested/deep",
+      "kind": "page",
+      "file": "app/nested/(group)/deep/page.tsx"
+    },
+    {
+      "route": "/pricing",
+      "kind": "page",
+      "file": "app/(marketing)/pricing/page.tsx"
+    },
+    {
+      "route": "/webhooks",
+      "kind": "route",
+      "file": "app/webhooks/route.js"
+    }
+  ],
+  "pages": []
+}

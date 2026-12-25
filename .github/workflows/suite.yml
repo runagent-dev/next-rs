@@ -1,0 +1,163 @@
+# The official Next.js deployment suite (docs/testing.md, layer 2), split into shards that run at
+# the same time. The shape follows the "Testing Adapters" page of Next.js 16.5.3.
+#   nightly, manual, or a push to a suite/** branch   the whole suite, sharded
+#   a pull request that touches the suite's own files   the fast subset (compat/subset.txt)
+name: suite
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: compat/targets/<target>
+        default: next-start
+        type: string
+  push:
+    branches: ["suite/**"]
+  pull_request:
+    paths:
+      - .github/workflows/suite.yml
+      - compat/subset.txt
+      - compat/targets/**
+      - compat/upstream.json
+      - scripts/suite.sh
+      - scripts/protected.mjs
+      - scripts/lib/protected.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET: ${{ inputs.target || 'next-start' }}
+  SHARDS: 18
+  NEXT_TELEMETRY_DISABLED: 1
+  # `packageManager` of the pinned Next.js. Not through corepack@0.31, as the Next.js docs do:
+  # it cannot start pnpm 12 (it looks for bin/pnpm.cjs).
+  PNPM_VERSION: 12.9.1
+
+jobs:
+  build:
+    name: build Next.js at the pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      shards: ${{ steps.key.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+      - id: key
+        run: |
+          echo "key=nextjs-$(node -p "require('./compat/upstream.json').next.commit")-node$(cat .nvmrc)-v1" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            echo 'shards=["subset"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "shards=$(node -p "JSON.stringify(Array.from({length: $SHARDS}, (_, i) => (i + 1) + '/$SHARDS'))")" >> "$GITHUB_OUTPUT"
+          fi
+      - id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/next-rs/nextjs
+            ~/.cache/ms-playwright
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: npm i -g pnpm@$PNPM_VERSION && scripts/suite.sh setup
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/next-rs/nextjs
+            ~/.cache/ms-playwright
+          key: ${{ steps.key.outputs.key }}
+
+  test:
+    name: tests (${{ matrix.shard }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+      - run: npm i -g pnpm@$PNPM_VERSION
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/next-rs/nextjs
+            ~/.cache/ms-playwright
+          key: ${{ needs.build.outputs.key }}
+          fail-on-cache-miss: true
+      - env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [[ "$SHARD" == subset ]]; then
+            mapfile -t files < <(grep -v '^#' compat/subset.txt)
+            scripts/suite.sh run "$TARGET" --concurrency 2 "${files[@]}"
+          else
+            scripts/suite.sh run "$TARGET" --concurrency 2 --group "$SHARD"
+          fi
+      - if: always()
+        id: name
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "name=shard-${SHARD//\//-of-}" >> "$GITHUB_OUTPUT"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: target/suite/
+          retention-days: 30
+
+  report:
+    name: merge results and check the protected set
+    needs: [build, test]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: shard-*
+          path: shards
+      - run: |
+          mkdir -p merged/raw
+          find shards -name '*.results.json' -exec mv -t merged/raw {} +
+          cat $(find shards -name meta.txt | sort) > merged/meta.txt
+          node scripts/protected.mjs ingest merged "$HOME/.cache/next-rs/nextjs"
+          { echo '```json'; cat merged/summary.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          partial=()
+          [[ "$GITHUB_EVENT_NAME" != pull_request ]] || partial=(--partial)
+          node scripts/protected.mjs check "$TARGET" merged "${partial[@]}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merged
+          path: merged/
+          retention-days: 90
+      # A shard that died has no results: the merged run is then incomplete, never clean.
+      - if: needs.test.result != 'success'
+        run: echo "a shard failed (${{ needs.test.result }}); the merged results are incomplete" && exit 1

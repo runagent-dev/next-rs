@@ -1,0 +1,27 @@
+{
+  "oracle": "next@16.5.3 build/route-discovery discoverRoutes",
+  "app": [
+    {
+      "route": "/",
+      "kind": "page",
+      "file": "src/app/page.tsx"
+    },
+    {
+      "route": "/dashboard",
+      "kind": "page",
+      "file": "src/app/dashboard/page.tsx"
+    }
+  ],
+  "pages": [
+    {
+      "route": "/api/ping",
+      "kind": "api",
+      "file": "src/pages/api/ping.ts"
+    },
+    {
+      "route": "/legacy",
+      "kind": "page",
+      "file": "src/pages/legacy.tsx"
+    }
+  ]
+}

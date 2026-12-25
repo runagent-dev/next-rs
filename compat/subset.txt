@@ -1,0 +1,6 @@
+# The fast part of the official suite, run on pull requests (.github/workflows/suite.yml).
+test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+test/e2e/app-dir/dynamic/dynamic.test.ts
+test/e2e/app-dir/emotion-js/index.test.ts
+test/e2e/app-dir/not-found-default/index.test.ts
+test/e2e/getserversideprops/test/index.test.ts

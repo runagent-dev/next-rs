@@ -1,0 +1,3 @@
+# Tests compare bytes. Keep LF on every platform.
+* text=auto eol=lf
+*.svg text eol=lf

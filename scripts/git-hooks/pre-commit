@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# rustfmt check of the staged tree. Fast on purpose; the full gate runs at pre-push.
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! cargo fmt --all -- --check >/dev/null 2>&1; then
+  echo "pre-commit: rustfmt would change files. Run: cargo fmt --all" >&2
+  exit 1
+fi

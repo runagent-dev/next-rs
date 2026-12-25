@@ -22,6 +22,7 @@ pnpm install --no-frozen-lockfile --prefer-offline
 
 # setsid: the server outlives this script and gets its own process group for cleanup.
 # 3>&-: the server must not hold the URL pipe open, or the caller waits for EOF forever.
+: > .adapter-server.log # The loop below may read it before the server opens it.
 setsid nohup "$bin" start .next-rs --hostname 127.0.0.1 --port 0 --runtime "${NEXT_RS_RUNTIME:-node}" > .adapter-server.log 2>&1 < /dev/null 3>&- &
 echo $! > .adapter-server.pid
 

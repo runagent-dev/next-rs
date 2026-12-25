@@ -1,7 +1,7 @@
 // How the server starts, restarts and stops its worker. Each test has a server of its own, so they
 // run at the same time.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -380,11 +380,14 @@ describe('lifecycle', { concurrency: 4 }, () => {
   });
 
   test('CAC-1 the new worker hears what the old one still revalidates', { skip }, async (t) => {
-    const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/revalidate?path=/time&after=1500', { method: 'POST' }), copyBuild(t));
+    const build = copyBuild(t);
+    const go = join(build, 'go');
+    const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, `/api/revalidate?path=/time&until=${encodeURIComponent(go)}`, { method: 'POST' }), build);
     const time = async () => /t=\d+/.exec((await fetchRaw(server, '/time')).body)[0];
     // The new worker loads the page before the revalidation.
     await Promise.all([fetchRaw(server, '/dash'), fetchRaw(server, '/dash')]);
     const old = await time();
+    writeFileSync(go, '');
     assert.equal((await late).status, 200);
     await pause(100);
     assert.notEqual(await time(), old);

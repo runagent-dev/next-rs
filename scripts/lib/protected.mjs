@@ -86,3 +86,13 @@ export function accept(protectedSet, tests) {
   for (const t of tests) if (t.status === 'passed') out.add(key(t));
   return [...out].sort();
 }
+
+/**
+ * The test files that run-tests.js started, by its log, and that have no report among `files` (the
+ * names in raw/). Without this check their tests would just be missing from the numbers.
+ */
+export function lostReports(log, files) {
+  const started = new Set([...log.matchAll(/^Starting (\S+\.test\.\w+) retry \d+\/\d+/gm)].map((m) => m[1]));
+  const reported = new Set(files.map((f) => f.replace(/\.results\.json$/, '').replaceAll('__', '/')));
+  return [...started].filter((suite) => !reported.has(suite)).sort();
+}

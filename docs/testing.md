@@ -91,6 +91,9 @@ scripts/suite.sh run next-start --group 1/16 --concurrency 4              # one 
 A run goes to `target/suite/<target>/<time>/`: `meta.txt` (versions, host, arguments),
 `run.log`, `raw/*.results.json` (Jest JSON), `tests.json` (one record per test) and
 `summary.json`. The filter `test/deploy-tests-manifest.json` applies, as the docs require.
+A test file that ran and left no results fails the run (`INCOMPLETE`). Until 25 December 2026, 71 files
+were lost that way in each run, the baseline too: the runner of Next.js cleans the folder of a failed
+test before a retry, and `scripts/suite-bin/git` now keeps the results.
 
 Chromium needs system libraries. With sudo, run `sudo pnpm playwright install-deps chromium` in the
 checkout. Without it, `setup` extracts the missing libraries from Ubuntu `.deb` files into
@@ -108,11 +111,17 @@ compat/server/cache.test.mjs`. `next start` runs on Node in both, because it is 
 
 - **`new Response('text')` has no `content-type`.** On Node it is `text/plain;charset=UTF-8`. Without it a
   browser guesses, and can take text of a user for HTML. An app on Bun should name the type itself.
+- **A native package compiled for Node's own ABI (`node.h`) does not load**: Bun 1.5.0 has the ABI of
+  another Node (147, and Node 22 has 127).
+- A `'use cache'` function with a `Uint8Array` or `File` argument throws.
 - A request with more than about 200 headers gets 431.
 - `Response.json()` says `application/json;charset=utf-8`.
 - What `unstable_cache` stored in the build is not found, because its key has the source text of the
   function and Bun formats that in its own way. The function runs once more.
 - The parts of a page that streams come in another order. All of them arrive.
+
+The output of `next-rs build` has the files that Node loads. A package with other files for Bun, such as
+`react-dom/server`, uses those for Node there too (`withoutBun` in the adapter).
 
 Bun has no limit for its heap. So the memory profiles `compact` and `balanced` (RUN-3) and the restart with a
 larger heap (RUN-4) work only on Node, and `next-rs start` says so. Benchmarks:

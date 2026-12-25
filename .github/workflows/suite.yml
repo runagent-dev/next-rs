@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: suite-${{ github.ref }}
+  group: suite-${{ github.ref }}-${{ inputs.target }}
   cancel-in-progress: true
 
 env:

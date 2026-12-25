@@ -11,6 +11,8 @@ export const root = fileURLToPath(new URL('../..', import.meta.url));
 const oracle = join(root, 'compat/oracle');
 const next = join(oracle, 'node_modules/next/dist/bin/next');
 export const binary = process.env.NEXT_RS_BIN ?? join(root, 'target/debug/next-rs');
+/** The runtime of the worker, for the same tests on Bun. `next start` always runs on Node: it is the reference. */
+export const runtime = process.env.NEXT_RS_RUNTIME ?? 'node';
 export const skip = !existsSync(next) && 'the oracle is not installed (scripts/setup.sh)';
 
 const cleanups = [];
@@ -66,7 +68,7 @@ export async function nextStart(dir, { env: more = {} } = {}) {
 /** `files` is the limit of open files that the server starts with. */
 export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
   const port = await freePort();
-  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), ...args];
+  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), '--runtime', runtime, ...args];
   if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
   return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, port);
 }

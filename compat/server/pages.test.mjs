@@ -57,4 +57,62 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
     const paths = ['/', '/boom', '/?document=1', '/boom?document=1', '/boom?report=1', '/boom?cache=1', '/500'];
     await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), paths.map((path) => ['GET', path]));
   });
+
+  test('CAC-1 no client gets a part of an error page while res.revalidate() replaces it', { skip }, async () => {
+    const app = await build('fixtures/apps/pages-revalidate');
+    // `path` shows the page, and `/api/refresh` with one of `named` makes it again. Two servers, because the
+    // worker answers after the first time.
+    for (const [mode, path, status, named] of [['gone', '/nope', 404, '/post/1'], ['', '/nope', 404, '/no-such-path'], ['', '/nope', 404, '/404'], ['throw', '/500', 500, '/post/1']]) {
+      const server = await nextRs(app);
+      await fetchRaw(server, `/api/set?mode=${mode}`);
+      const seen = [await fetchRaw(server, path)];
+      let done = false;
+      const clients = Array.from({ length: 4 }, async () => {
+        while (!done) seen.push(await fetchRaw(server, path));
+      });
+      await fetchRaw(server, `/api/refresh?path=${named}`);
+      done = true;
+      await Promise.all(clients);
+      seen.push(await fetchRaw(server, path));
+      const versions = new Map();
+      for (const response of seen) {
+        assert.equal(response.status, status);
+        const [, at] = /t=(\d+);/.exec(response.body) ?? [];
+        assert.ok(at && response.body.includes(`end=${at};`), `${path} ${named}: ${response.body.length} bytes`);
+        versions.set(at, new Set(versions.get(at)).add(response.headers.etag?.[0]));
+      }
+      assert.ok(versions.size > 1, `${path} ${named}: no new version`);
+      for (const [at, etags] of versions) assert.equal(etags.size, 1, `${path} ${named} ${at}: ${[...etags]}`);
+      assert.equal(new Set([...versions.values()].flatMap((etags) => [...etags])).size, versions.size, `${path} ${named}: a new version with an old ETag`);
+      await server.stop();
+    }
+  });
+
+  test('CAC-1 a page is new soon after res.revalidate() failed, as in next start', { skip }, async (t) => {
+    const app = await build('fixtures/apps/pages-revalidate');
+    const servers = await Promise.all([nextStart(app), nextRs(app)]);
+    await compare(t, app, servers, ['/404', '/500', '/nope', '/post/1', '/_next/data/BUILD/404.json', '/_next/data/BUILD/500.json'].map((path) => ['GET', path]));
+    const all = await Promise.all(servers.map(async (server) => {
+      const get = async (path = '/post/2') => {
+        const { status, headers, body } = await fetchRaw(server, path);
+        return { status, cache: headers['cache-control'], at: /t=(\d+);/.exec(body)?.[1] };
+      };
+      const old = await get();
+      await fetchRaw(server, '/api/set?mode=throw');
+      const refused = (await fetchRaw(server, '/api/refresh?path=/post/2')).status;
+      const failed = await get();
+      await fetchRaw(server, '/api/set?mode=');
+      let now = failed;
+      for (let i = 0; i < 40 && now.at === old.at; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        now = await get();
+      }
+      // An unpublished page, and one that nobody asked about.
+      await fetchRaw(server, '/api/set?mode=gone');
+      const gone = [(await fetchRaw(server, '/api/refresh?path=/post/3')).status, (await get('/post/3')).status, (await get('/post/4')).status];
+      return [old.cache, refused, failed.status, failed.cache, failed.at === old.at, now.status, now.at === old.at, gone];
+    }));
+    assert.deepEqual(all[1], all[0]);
+    assert.equal(all[0][6], false);
+  });
 });

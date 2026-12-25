@@ -152,7 +152,8 @@ async function renderError(thrown, req, res) {
       if (res.headersSent) return res.destroy();
     }
   }
-  if (useOwn && own.page) return sendPage(res, own);
+  // With a function the page can be made again, and only the function knows the current version.
+  if (useOwn && own.page && !own.run) return sendPage(res, own);
   const handler = (useOwn && own.run) || run;
   if (!handler) return sendText(res, 'Internal Server Error');
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });

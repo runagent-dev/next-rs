@@ -1,5 +1,7 @@
 // As responses.test.mjs, for apps that change how Next.js caches.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
@@ -20,6 +22,13 @@ describe('caches', { concurrency: 4 }, () => {
       ...['/shop/en/1', '/shop/en/2', '/shop/de/2', '/shop/en/%5Bitem%5D'].map((path) => ['GET', path]),
       ...['/shop/en/3', '/shop/de/3'].map((path) => ['GET', `${path}?_rsc`, rsc]),
     ]);
+  });
+
+  test('CAC-1 a page that expires is not a file for ever', { skip }, async () => {
+    const app = await build('fixtures/apps/cache-components');
+    const { outputs } = JSON.parse(readFileSync(join(app, '.next-rs/next-rs-manifest.json'), 'utf8'));
+    assert.ok(outputs['/two'].page);
+    assert.equal(outputs['/expires'].page, undefined);
   });
 
   test('RTE-2 CAC-1 the not-found page of an app without the Pages Router', { skip, concurrency: 8 }, async (t) => {

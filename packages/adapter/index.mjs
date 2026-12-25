@@ -113,6 +113,8 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
   };
 }
 
+const NO_STORE = 'private, no-cache, no-store, max-age=0, must-revalidate';
+
 const isDynamic = (pathname) => /\[[^/]+\]/.test(pathname);
 
 const posix = (path) => path.split(sep).join('/');
@@ -265,7 +267,9 @@ function write(ctx, out) {
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
     // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
     // its own cache, until the cache moves to the server (Phase 3).
-    const isStatic = Boolean(file) && f.initialRevalidate === false && !f.postponedState && !isDynamic(o.pathname);
+    // Without a timer, a page can still become too old to show (`cacheLife`).
+    const expires = f?.initialExpiration < 31_536_000;
+    const isStatic = Boolean(file) && f.initialRevalidate === false && !expires && !f.postponedState && !isDynamic(o.pathname);
     const headers = Object.fromEntries(Object.entries(f?.initialHeaders ?? {}).map(([k, v]) => [k, [v].flat()]));
     if (parent.kind === 'pages') {
       // The build adds the headers of the App Router to every prerender.
@@ -280,6 +284,8 @@ function write(ctx, out) {
     if (isStatic && parent.kind === 'appPage' && o.pathname.endsWith('.rsc')) delete headers['cache-control'];
     // Next.js does not send it with a part of a page.
     if (o.pathname.endsWith('.segment.rsc')) delete headers['x-nextjs-stale-time'];
+    // No cache keeps a page for errors (`pages-handler`).
+    if (parent.kind === 'pages' && ['/404', '/500'].includes(parent.pathname.slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
     // The data of a page that says "not found" has its status; a redirect is part of the data
     // (`app-page-runtime`). With Cache Components the data always has 200.
     const status = f?.initialStatus ?? (parent.kind === 'appPage' && !config.cacheComponents && o.config.renderingMode !== 'PARTIALLY_STATIC' && errorStatus(o.pathname));
@@ -333,6 +339,9 @@ function write(ctx, out) {
     notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page };
   }
   const ownError = result[errorPath];
+  // `next start` has no data for this page: it sends the page.
+  const errorData = `${dataPrefix}${ctx.buildId}/500.json`;
+  if (result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };
   // Without a pages folder both addresses show it.
   if (result[appNotFound] && !hasPages) result[page404] = result[errorPath] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');

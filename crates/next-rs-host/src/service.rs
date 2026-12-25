@@ -80,21 +80,25 @@ enum Version {
     Newer,
 }
 
-/// The files of a page that the worker makes again.
+/// The files that the worker may write while it makes a page again.
 struct Held<'a> {
     service: &'a Service,
-    files: Vec<PathBuf>,
-    /// Also when nobody knows how it ended.
-    is_newer: bool,
+    /// Each with whether it is of the page itself, not of a page for errors.
+    files: Vec<(PathBuf, bool)>,
+    /// Of the answer. `None` when nobody knows how it ended.
+    status: Option<StatusCode>,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
+        // Without an error, the worker had no use for the pages for errors.
+        let failed = self.status.is_none_or(|s| s.as_u16() >= 400);
         let mut files = self.service.lock();
-        for file in self.files.drain(..) {
+        for (file, is_own) in self.files.drain(..) {
             match files.get_mut(&file) {
-                Some(Version::Held(_, count)) if !self.is_newer && *count > 1 => *count -= 1,
-                Some(Version::Held(..)) if !self.is_newer => drop(files.remove(&file)),
+                Some(Version::Held(_, count)) if !is_own && !failed && *count > 1 => *count -= 1,
+                Some(Version::Held(..)) if !is_own && !failed => drop(files.remove(&file)),
+                // Also after a failure: the worker keeps the old page then, and soon tries again.
                 _ => drop(files.insert(file, Version::Newer)),
             }
         }
@@ -271,7 +275,6 @@ impl Service {
         target: &Target,
         (name, output): (&str, &Output),
     ) -> Result<Response<Body>, Error> {
-        let status = resolution.status.map(StatusCode::from_u16).transpose()?;
         let readable = matches!(*request.method(), Method::GET | Method::HEAD);
         let (kind, run, page, route) = match output {
             Output::Static {
@@ -295,6 +298,7 @@ impl Service {
             } => (*kind, run.as_ref(), page.as_ref(), route.as_deref()),
         };
 
+        let status = self.status(resolution, name, kind)?;
         // Before `vary`, which can remove a header that the hash covers. Only the header counts here, not
         // a path that ends in `.rsc`.
         if rsc::is_rsc(request.headers())
@@ -306,7 +310,7 @@ impl Service {
         rsc::mark(kind, &mut request);
         let is_rsc = rsc::is_rsc(request.headers());
         let mut headers = resolution.headers.clone();
-        let vary = self.vary(url, kind, is_rsc, request.headers_mut());
+        let vary = self.vary(target, kind, is_rsc, request.headers_mut());
         headers.extend(vary.clone().map(|vary| (header::VARY, vary)));
         let may_be_action = rsc::may_be_action(request.method(), request.headers());
         let bypass = self.bypass.get(name);
@@ -366,7 +370,7 @@ impl Service {
         };
         let names_route = invoke.names_route;
         let mut response = if self.is_revalidation(request.headers()) {
-            self.replace(name, request, invoke).await?
+            self.replace(Some(name), request, invoke).await?
         } else {
             self.invoke(request, invoke).await?
         };
@@ -374,6 +378,24 @@ impl Service {
             self.name_route(route, response.headers_mut());
         }
         Ok(response)
+    }
+
+    /// The status that routing gives. A page for errors has its status under its own address too
+    /// (`base-server.ts`).
+    fn status(
+        &self,
+        resolution: &Resolution,
+        name: &str,
+        kind: Kind,
+    ) -> Result<Option<StatusCode>, Error> {
+        let page = name.strip_prefix(&self.manifest.base_path);
+        let own = match page {
+            Some("/404") if kind == Kind::Pages => Some(StatusCode::NOT_FOUND),
+            Some("/500") if kind == Kind::Pages => Some(StatusCode::INTERNAL_SERVER_ERROR),
+            _ => None,
+        };
+        let status = resolution.status.map(StatusCode::from_u16).transpose()?;
+        Ok(status.or(own))
     }
 
     /// The page for "not found" does not know which route it answers for.
@@ -443,12 +465,12 @@ impl Service {
     /// `setVaryHeader` (`base-server.ts`): what to add to `vary`. The handlers leave it to the server.
     fn vary(
         &self,
-        url: &Url,
+        target: &Target,
         kind: Kind,
         is_rsc: bool,
         request: &mut HeaderMap,
     ) -> Option<HeaderValue> {
-        if kind.is_app() && self.router.could_be_intercepted(url) {
+        if kind.is_app() && self.router.could_be_intercepted(&target.url_pathname) {
             return HeaderValue::from_str(&format!("{VARY_RSC}, {NEXT_URL}")).ok();
         }
         request.remove(NEXT_URL);
@@ -495,18 +517,33 @@ impl Service {
     /// The worker writes over the files of the build. A reader could get a part of one, so copies answer
     /// until it is done. The worker does not answer meanwhile: it could read an old file just before
     /// the new version is there, and then keep the old one.
+    ///
+    /// A page that is gone now, that throws or that never was (no `name`) shows a page for errors, and
+    /// the worker makes that one again too.
     async fn replace(
         &self,
-        name: &str,
+        name: Option<&str>,
         request: Request<Incoming>,
         invoke: Invoke<'_>,
     ) -> Result<Response<Body>, Error> {
         let mut held = Held {
             service: self,
             files: vec![],
-            is_newer: true,
+            status: None,
         };
-        for page in self.pages_of(name) {
+        let own = name.map_or_default(|name| self.pages_of(name));
+        let base = &self.manifest.base_path;
+        let errors = ["/404", "/500"].map(|page| self.pages_of(&format!("{base}{page}")));
+        let not_found = match &self.manifest.not_found {
+            Output::Prerender { page, .. } => page.as_ref(),
+            _ => None,
+        };
+        let errors = errors.into_iter().flatten().chain(not_found);
+        let all = own.into_iter().map(|page| (page, true));
+        for (page, is_own) in all.chain(errors.map(|page| (page, false))) {
+            if held.files.iter().any(|(file, _)| *file == page.file) {
+                continue;
+            }
             if !self.is_from_build(page).await {
                 continue;
             }
@@ -519,10 +556,10 @@ impl Service {
                     files.insert(page.file.clone(), Version::Held(content.into(), 1));
                 }
             }
-            held.files.push(page.file.clone());
+            held.files.push((page.file.clone(), is_own));
         }
         let response = self.invoke(request, invoke).await?;
-        held.is_newer = text(response.headers(), "x-nextjs-cache") == Some("REVALIDATED");
+        held.status = Some(response.status());
         Ok(response)
     }
 
@@ -747,6 +784,9 @@ impl Service {
             params: None,
             names_route: false,
         };
+        if self.is_revalidation(request.headers()) {
+            return self.replace(None, request, invoke).await;
+        }
         self.invoke(request, invoke).await
     }
 

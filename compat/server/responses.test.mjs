@@ -93,7 +93,7 @@ const same = [
   // Letters outside ASCII in next.config.
   ...['/letters', '/letters/x', '/letters/%C3%A9?a=%C3%A9'].map((path) => ['GET', path]),
   // A cache must keep the page apart from the one that shows within /feed.
-  ...['/photo', '/feed'].flatMap((path) => [['GET', path], ['GET', path, { 'next-url': '/feed' }], ['GET', `${path}?_rsc`, RSC]]),
+  ...['/photo', '/feed', '/to-photo'].flatMap((path) => [['GET', path], ['GET', path, { 'next-url': '/feed' }], ['GET', `${path}?_rsc`, RSC]]),
   // next.config against the headers of the server, for each kind of answer.
   ...['/', '/docs/a', '/isr', '/photo', '/plain', '/old/1', '/dash', '/hi.txt', '/nope', '/legacy', '/api/item/1', '/robots.txt'].map((path) => ['GET', path, { 'x-own-cache': '1' }]),
   ['GET', '/docs/a?_rsc', { ...RSC, 'x-own-cache': '1' }], ['GET', '/old/1', RSC], ['GET', '/old/1', { ...RSC, 'x-own-cache': '1' }],

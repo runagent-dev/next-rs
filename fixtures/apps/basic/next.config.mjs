@@ -43,6 +43,7 @@ export default {
   rewrites: async () => [
     { source: '/r/:id', destination: '/blog/:id?via=rewrite' },
     { source: '/start', destination: '/docs/a' },
+    { source: '/to-photo', destination: '/photo' },
     { source: '/rest/:p*', destination: '/blog/rest' },
     { source: '/maybe/:a?/x', destination: '/blog/maybe' },
     { source: '/ask/:who', destination: '/blog/ask?who=:who' },

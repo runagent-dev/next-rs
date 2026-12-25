@@ -160,6 +160,8 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('RUN-1 the exit code tells the signal, as that of next start does', { skip }, async () => {
     for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
       const servers = await Promise.all([nextStart(dir), nextRs(dir)]);
+      // `next start` says "ready" before it listens to signals.
+      await Promise.all(servers.map((s) => fetchRaw(s, '/')));
       assert.deepEqual(await Promise.all(servers.map((s) => s.stop(signal))), [code, code]);
     }
   });

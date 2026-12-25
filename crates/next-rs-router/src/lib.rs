@@ -211,13 +211,17 @@ pub struct Router {
 
 impl Router {
     /// `pathCouldBeIntercepted`: whether the answer for this URL can depend on the page that the
-    /// client comes from. The build makes such a rewrite for each interception route.
+    /// client comes from. The build makes such a rewrite for each interception route. `pathname` is the
+    /// one after the rewrites, so it can also be the interception route (`isInterceptionRouteAppPath`).
     #[must_use]
-    pub fn could_be_intercepted(&self, url: &Url) -> bool {
-        self.before_files.iter().any(|compiled| {
-            let from_page = |c: &Condition| c.key.as_deref() == Some("next-url");
-            compiled.route.has.iter().any(from_page) && compiled.regex.find(url.path()).is_some()
-        })
+    pub fn could_be_intercepted(&self, pathname: &str) -> bool {
+        let markers = ["(.)", "(..)", "(...)"];
+        let intercepts = |segment: &str| markers.iter().any(|marker| segment.starts_with(marker));
+        pathname.split('/').any(intercepts)
+            || self.before_files.iter().any(|compiled| {
+                let from_page = |c: &Condition| c.key.as_deref() == Some("next-url");
+                compiled.route.has.iter().any(from_page) && compiled.regex.find(pathname).is_some()
+            })
     }
 
     /// Compiles the routes.

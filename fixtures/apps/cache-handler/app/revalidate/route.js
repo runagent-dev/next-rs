@@ -1,6 +1,6 @@
 import { revalidatePath } from 'next/cache';
 
 export function POST() {
-  revalidatePath('/');
+  revalidatePath('/', 'layout');
   return new Response('done');
 }

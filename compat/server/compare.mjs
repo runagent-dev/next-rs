@@ -72,3 +72,9 @@ export async function compare(t, app, [a, b], requests) {
     });
   }));
 }
+
+/** What a page for errors answers when a client does not just want to read it. */
+export const methods = (paths) => paths.flatMap((path) => [
+  ...['HEAD', 'POST', 'OPTIONS', 'PUT'].map((method) => [method, path]),
+  ...[['GET', 'image'], ['HEAD', 'image'], ['POST', 'image'], ['OPTIONS', 'report'], ['GET', 'new-kind'], ['GET', 'empty']].map(([method, dest]) => [method, path, { 'sec-fetch-dest': dest }]),
+]);

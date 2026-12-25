@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
-import { compare } from './compare.mjs';
+import { compare, methods } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
 
 after(cleanup);
@@ -16,9 +16,6 @@ const samePagesBase = [
   '/base/p/a/', '/base/p/a/?id=zzz', '/base/p/%ff/', '/base/k/a/', '/base/k/b/?post-id=zzz', '/base/o/', '/base/o/x/y%20z/', '/base/any/', '/base/any/a/b/', '/base/home/caf%C3%A9/', '/b%61se/about/', '/b%61se/x.txt', '/base/%61bout/',
   '/base/_next/data/BUILD/post/none.json', '/base/_next/data/BUILD/kept/a.json', '/base/_next/data/BUILD/boom.json',
 ].map((path) => ['GET', path]);
-
-/** What a page for errors answers when a client does not just want to read it. */
-const methods = (paths) => paths.flatMap((path) => [...['HEAD', 'POST', 'OPTIONS', 'PUT'].map((method) => [method, path]), ['GET', path, { 'sec-fetch-dest': 'image' }]]);
 
 describe('Pages Router apps', { concurrency: 3 }, () => {
   test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip, concurrency: 8 }, async (t) => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
-import { compare } from './compare.mjs';
+import { compare, methods } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
 
 after(cleanup);
@@ -35,6 +35,7 @@ describe('caches', { concurrency: 4 }, () => {
     const app = await build('fixtures/apps/app-only');
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
     await compare(t, app, servers, ['/', '/nope', '/404', '/500', '/_error', '/_not-found'].map((path) => ['GET', path]));
+    await compare(t, app, servers, methods(['/404', '/500', '/nope']));
     // A Server Action on the page, with JavaScript and without.
     const form = (await fetchRaw(servers[1], '/nope')).body;
     const name = /name="(\$ACTION_ID_\w+)"/.exec(form)[1];
@@ -64,14 +65,21 @@ describe('caches', { concurrency: 4 }, () => {
     }
   });
 
+  test('RTE-1 RTE-3 an app has pages of its own at /404 and /500', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/app-status-pages');
+    const servers = await Promise.all([nextStart(app), nextRs(app)]);
+    const paths = ['/404', '/500', '/nope'];
+    await compare(t, app, servers, [...paths.map((path) => ['GET', path]), ...paths.map((path) => ['GET', `${path}?_rsc`, { rsc: '1' }]), ...methods(paths)]);
+  });
+
   test('CAC-1 a page of an app with its own cache handler is new after a revalidation', { skip }, async () => {
     const app = await build('fixtures/apps/cache-handler');
     for (const server of await Promise.all([nextStart(app), nextRs(app)])) {
-      const time = async () => /t=\d+/.exec((await fetchRaw(server, '/')).body)[0];
-      const old = await time();
-      assert.equal(await time(), old);
+      const times = () => Promise.all(['/', '/nope', '/404'].map(async (path) => /t=\d+/.exec((await fetchRaw(server, path)).body)[0]));
+      const old = await times();
+      assert.deepEqual(await times(), old);
       assert.equal((await fetchRaw(server, '/revalidate', { method: 'POST' })).status, 200);
-      assert.notEqual(await time(), old);
+      for (const [i, time] of (await times()).entries()) assert.notEqual(time, old[i], `${i}`);
     }
   });
 });

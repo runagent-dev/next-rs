@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { gunzipSync, inflateSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
-import { assertSame, compare } from './compare.mjs';
+import { assertSame, compare, methods } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
 
 let dir;
@@ -107,7 +107,7 @@ const same = [
   ['GET', '/static/old.txt'], ['GET', '/static/both.txt'],
   // Not found, and paths to clean.
   ['GET', '/nope'], ['HEAD', '/nope'], ['GET', '/404'], ['GET', '/500'], ['GET', '/_error'], ['GET', '/_not-found'],
-  ...['/404', '/500', '/nope'].flatMap((path) => ['POST', 'OPTIONS', 'PUT'].map((method) => [method, path])), ['GET', '/404', { 'sec-fetch-dest': 'image' }],
+  ...methods(['/404', '/500', '/nope']),
   ['GET', '/_next/static/nope.js'], ['GET', '/nope.png', { 'sec-fetch-dest': 'image' }],
   ['GET', '/blog/%ff'], ['GET', '/old/%ff'],
   ['GET', '/dash/'], ['GET', '/dash/?a=1'], ['GET', '//dash?x=1'], ['GET', '/blog//a'], ['GET', '/%2e%2e/%2e%2e/etc/passwd'], ['GET', '/..%2f..%2fetc/passwd'],

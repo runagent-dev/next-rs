@@ -323,14 +323,16 @@ function write(ctx, out) {
   const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
   const [appNotFound, page404, error] = ['/_not-found', '/404', '/_error'].map((p) => config.basePath + p);
   let notFound = result[appNotFound] ?? result[page404] ?? result[error];
-  // With a timer the handler has to look at it.
-  if (result[appNotFound] && prerendered['/_not-found']?.initialRevalidateSeconds === false && result[page404]?.page) {
+  // An app folder can have a page at `/404` or `/500`, which is not the one for "not found".
+  const isOwn = (output) => output?.kind === 'appPage' && output.run !== result[appNotFound]?.run;
+  // With a timer, or a cache handler of the app, the handler has to look at it.
+  if (result[appNotFound] && !config.cacheHandler && !isOwn(result[page404]) && prerendered['/_not-found']?.initialRevalidateSeconds === false && result[page404]?.page) {
     let headers = result[page404].page.headers;
     const page = { ...result[page404].page };
     // `/404` is a copy of it, which no worker writes again.
     const cache = join(distDir, 'server/route-cache');
     const file = join(cache, walk(cache).find((path) => path.endsWith('/_not-found.html')) ?? '');
-    if (!config.cacheHandler && file.endsWith('.html')) {
+    if (file.endsWith('.html')) {
       const own = Object.entries(readJson(file.replace(/html$/, 'meta')).headers).map(([k, v]) => [k, [v].flat()]);
       headers = { ...headers, ...Object.fromEntries(own) };
       Object.assign(page, { file: add(file), hash: etagOf(file), bypassToken: previewId });
@@ -343,7 +345,7 @@ function write(ctx, out) {
   const errorData = `${dataPrefix}${ctx.buildId}/500.json`;
   if (result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };
   // Without a pages folder both addresses show it.
-  if (result[appNotFound] && !hasPages) result[page404] = result[errorPath] = notFound;
+  if (result[appNotFound] && !hasPages) for (const at of [page404, errorPath]) if (!isOwn(result[at])) result[at] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');
   // The caches that the build filled. Without them the first request for a page with a timer renders
   // it again, and values that the build cached are lost (`file-system-cache.ts`).
@@ -354,6 +356,9 @@ function write(ctx, out) {
   for (const name of ['.env', '.env.production']) {
     const file = join(projectDir, name);
     if (existsSync(file) && !statSync(file).isDirectory()) add(file, { follow: true });
+  }
+  for (const name of ['.env.local', '.env.production.local']) {
+    if (existsSync(join(projectDir, name))) console.warn(`next-rs: ${name} is not part of the output, because it is for this machine only. Set its variables where the server runs.`);
   }
   const env = next.resolve('@next/env', { paths: [dirname(realpathSync(next.resolve('next/package.json')))] });
   mkdirSync(join(out, 'env'), { recursive: true });

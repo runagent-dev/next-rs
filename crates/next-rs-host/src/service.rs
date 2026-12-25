@@ -299,7 +299,8 @@ impl Service {
         };
 
         let status = resolution.status.map(StatusCode::from_u16).transpose()?;
-        let status = status.or_else(|| self.error_status(name, kind));
+        let error = self.error_status(name, kind, run);
+        let status = status.or(error);
         // Before `vary`, which can remove a header that the hash covers. Only the header counts here, not
         // a path that ends in `.rsc`.
         if rsc::is_rsc(request.headers())
@@ -318,7 +319,7 @@ impl Service {
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
         let route = route.unwrap_or(name);
         let is_data = request.uri().path().contains("/_next/data/");
-        if let Some(response) = self.refuse(&request, (name, output), kind, &headers) {
+        if let Some(response) = refuse(&request, output, (kind, error), &headers) {
             return Ok(response);
         }
         // A page has data for RSC requests; the prerender of a route handler does not.
@@ -376,48 +377,22 @@ impl Service {
     }
 
     /// The status of a page for errors under its own address (`base-server.ts`). The data of the page
-    /// for 500 is the page itself, and that of the page for 404 is data as any other.
-    fn error_status(&self, name: &str, kind: Kind) -> Option<StatusCode> {
+    /// for 500 is the page itself, and that of the page for 404 is data as any other. Without a pages
+    /// folder, the page for "not found" is at both addresses.
+    fn error_status(&self, name: &str, kind: Kind, run: Option<&PathBuf>) -> Option<StatusCode> {
         let is_data = name.contains("/_next/data/");
+        let is_not_found = || match &self.manifest.not_found {
+            Output::Function { run: own, .. } => Some(own) == run,
+            Output::Prerender { run: own, .. } => own.as_ref() == run,
+            Output::Static { .. } => false,
+        };
         match self.page_of(name) {
-            "/404" if kind == Kind::Pages && !is_data => Some(StatusCode::NOT_FOUND),
-            "/500" if kind == Kind::Pages => Some(StatusCode::INTERNAL_SERVER_ERROR),
+            _ if !matches!(kind, Kind::Pages | Kind::AppPage) => None,
+            "/404" if !is_data => Some(StatusCode::NOT_FOUND),
+            "/500" if kind == Kind::AppPage && is_not_found() => Some(StatusCode::NOT_FOUND),
+            "/500" => Some(StatusCode::INTERNAL_SERVER_ERROR),
             _ => None,
         }
-    }
-
-    /// Answers a request that a page does not want.
-    fn refuse(
-        &self,
-        request: &Request<Incoming>,
-        (name, output): (&str, &Output),
-        kind: Kind,
-        headers: &HeaderMap,
-    ) -> Option<Response<Body>> {
-        let error = self.error_status(name, kind);
-        if error == Some(StatusCode::NOT_FOUND) && is_part(request) {
-            return Some(no_part(headers));
-        }
-        let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
-        let readable = matches!(*request.method(), Method::GET | Method::HEAD);
-        // Pages for errors answer to every method.
-        if read_only
-            && !readable
-            && error.is_none()
-            && !rsc::may_be_action(request.method(), request.headers())
-        {
-            let mut response = method_not_allowed();
-            extend(response.headers_mut(), headers);
-            return Some(response);
-        }
-        // The page for 404 answers, and any page for errors that is only a file.
-        let has_function = matches!(output, Output::Prerender { run: Some(_), .. });
-        let answers = match error {
-            Some(StatusCode::NOT_FOUND) => true,
-            Some(_) => !has_function,
-            None => kind == Kind::AppRoute || kind == Kind::PagesApi,
-        };
-        (request.method() == Method::OPTIONS && !answers).then(|| no_options(headers))
     }
 
     /// The page for "not found" does not know which route it answers for.
@@ -1033,12 +1008,63 @@ fn closing(status: StatusCode) -> Response<Body> {
 }
 
 /// `base-server.ts`: only a route handler can answer OPTIONS.
-/// Whether a browser asks for this to fill in a page, not to show one.
+/// Answers a request that a page does not want.
+fn refuse(
+    request: &Request<Incoming>,
+    output: &Output,
+    (kind, error): (Kind, Option<StatusCode>),
+    headers: &HeaderMap,
+) -> Option<Response<Body>> {
+    let is_rsc = rsc::is_rsc(request.headers());
+    if error == Some(StatusCode::NOT_FOUND) && !is_rsc && is_part(request) {
+        return Some(no_part(headers));
+    }
+    let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
+    let readable = matches!(*request.method(), Method::GET | Method::HEAD);
+    // Pages for errors answer to every method.
+    if read_only
+        && !readable
+        && error.is_none()
+        && !rsc::may_be_action(request.method(), request.headers())
+    {
+        let mut response = method_not_allowed();
+        extend(response.headers_mut(), headers);
+        return Some(response);
+    }
+    // The page for 404 answers, and any page for errors that is only a file.
+    let has_function = matches!(output, Output::Prerender { run: Some(_), .. });
+    let answers = match error {
+        Some(StatusCode::NOT_FOUND) => true,
+        Some(_) => !has_function,
+        None => kind == Kind::AppRoute || kind == Kind::PagesApi,
+    };
+    (request.method() == Method::OPTIONS && !answers).then(|| no_options(headers))
+}
+
+/// `isNonHtmlSecFetchDest`: whether a browser asks for something that cannot be a page.
+const NOT_HTML: [&str; 17] = [
+    "audio",
+    "audioworklet",
+    "font",
+    "image",
+    "json",
+    "manifest",
+    "paintworklet",
+    "report",
+    "script",
+    "serviceworker",
+    "sharedworker",
+    "style",
+    "track",
+    "video",
+    "webidentity",
+    "worker",
+    "xslt",
+];
+
 fn is_part(request: &Request<Incoming>) -> bool {
-    matches!(
-        text(request.headers(), "sec-fetch-dest"),
-        Some(dest) if !matches!(dest, "document" | "iframe" | "frame" | "embed" | "object" | "empty")
-    )
+    matches!(*request.method(), Method::GET | Method::HEAD)
+        && text(request.headers(), "sec-fetch-dest").is_some_and(|dest| NOT_HTML.contains(&dest))
 }
 
 fn no_part(config_headers: &HeaderMap) -> Response<Body> {

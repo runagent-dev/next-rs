@@ -23,6 +23,9 @@ servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by
 `next/image` optimization, which answers 501. Measurements of memory, CPU and latency are in
 [bench/results/phase1.md](bench/results/phase1.md).
 
+The output has `.env` and `.env.production`, but not `.env.local` and `.env.production.local`, as with
+`output: 'standalone'`. `next start` reads those too, so set their variables where the server runs.
+
 ## Develop
 
 ```sh

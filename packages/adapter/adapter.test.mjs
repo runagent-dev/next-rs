@@ -18,6 +18,7 @@ function build(fixture) {
   const dir = mkdtempSync(join(oracle, '.work-'));
   dirs.push(dir);
   cpSync(join(root, fixture), dir, { recursive: true });
+  writeFileSync(join(dir, '.env.local'), 'FROM_LOCAL=secret-of-this-machine\n');
   const out = join(dir, '.next-rs');
   const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', NEXT_RS_OUT: out, NEXT_ADAPTER_PATH: join(root, 'packages/adapter/index.mjs') };
   return new Promise((resolve) => {
@@ -61,6 +62,12 @@ test('BLD-1 an unmodified app gives a manifest with every kind of output', { ski
   assert.equal(chunk.immutable, true);
   // A build id or path of this machine must not leak into the manifest.
   assert.ok(!JSON.stringify(m).includes(basic.dir));
+});
+
+test('BLD-2 the build says that it leaves out .env.local', { skip }, () => {
+  assert.match(basic.log, /next-rs: \.env\.local is not part of the output/);
+  assert.ok(!basic.log.includes('secret-of-this-machine'));
+  assert.ok(!readdirSync(join(basic.out, 'files'), { recursive: true }).some((path) => path.endsWith('.env.local')));
 });
 
 test('BLD-2 every file the manifest names is in the output, by a relative path', { skip }, () => {

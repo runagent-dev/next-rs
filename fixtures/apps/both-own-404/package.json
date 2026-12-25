@@ -1,0 +1,1 @@
+{ "name": "both-own-404", "private": true, "scripts": { "build": "next build" } }

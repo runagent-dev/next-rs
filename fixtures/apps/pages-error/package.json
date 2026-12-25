@@ -1,0 +1,1 @@
+{ "name": "pages-error", "private": true, "scripts": { "build": "next build" } }

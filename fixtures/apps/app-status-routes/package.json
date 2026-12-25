@@ -1,0 +1,1 @@
+{ "name": "app-status-routes", "private": true, "scripts": { "build": "next build" } }

@@ -1,0 +1,21 @@
+[package]
+name = "next-rs-router"
+description = "Next.js route matching for next-rs, a port of @next/routing. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+http = "1"
+percent-encoding = "2"
+regress = "0.12"
+serde = { version = "1", features = ["derive"] }
+url = "2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

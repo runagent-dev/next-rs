@@ -1,0 +1,136 @@
+{
+  "oracle": "@next/routing@16.5.3 resolveRoutes",
+  "results": [
+    {
+      "request": {
+        "url": "/base",
+        "headers": {}
+      },
+      "resolvedPathname": "/base",
+      "invocationPathname": "/base",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/about",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/about",
+      "invocationPathname": "/base/about",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/alias",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/about",
+      "invocationPathname": "/base/about",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/post/1",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/post/[id]",
+      "invocationPathname": "/base/post/1",
+      "query": {
+        "nxtPid": "1"
+      },
+      "routeMatches": {
+        "1": "1",
+        "nxtPid": "1"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/BUILD/index.json",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/_next/data/BUILD/index.json",
+      "invocationPathname": "/base/_next/data/BUILD/index.json",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/BUILD/about.json?a=1",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/_next/data/BUILD/about.json",
+      "invocationPathname": "/base/_next/data/BUILD/about.json",
+      "query": {
+        "a": "1"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/BUILD/alias.json",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/_next/data/BUILD/about.json",
+      "invocationPathname": "/base/_next/data/BUILD/about.json",
+      "query": {},
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/BUILD/post/1.json",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/post/[id]",
+      "invocationPathname": "/base/post/1",
+      "query": {
+        "nxtPid": "1"
+      },
+      "routeMatches": {
+        "1": "1",
+        "nxtPid": "1"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/BUILD/late.json",
+        "headers": {}
+      },
+      "resolvedPathname": "/base/_next/data/BUILD/post/[id].json",
+      "invocationPathname": "/base/_next/data/BUILD/post/late.json",
+      "query": {
+        "nxtPid": "late"
+      },
+      "routeMatches": {
+        "1": "late",
+        "nxtPid": "late"
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/OTHER/about.json",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/base/_next/data/BUILD/nope.json",
+        "headers": {}
+      },
+      "headers": {}
+    },
+    {
+      "request": {
+        "url": "/about",
+        "headers": {}
+      },
+      "headers": {}
+    }
+  ]
+}

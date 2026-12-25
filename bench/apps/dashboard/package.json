@@ -1,0 +1,1 @@
+{ "name": "bench-dashboard", "private": true, "scripts": { "build": "next build" } }

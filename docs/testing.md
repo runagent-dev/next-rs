@@ -11,8 +11,8 @@ The PRD's five layers ("Compatibility and testing"), and where each one stands:
 | Layer | What | Runs in | Status |
 | --- | --- | --- | --- |
 | 1. Unit and golden tests | Rust `cargo test`, script `node --test`, goldens from the oracle | `verify.sh`, every push | **Running** |
-| 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Set up**: baseline target `next-start` |
-| 3. Comparison tests | The same requests to `next start` and next-rs; compare status, headers, body, cookies, cache | PRs (subset), nightly | Phase 1, when a host exists |
+| 2. Official deployment suite | Next.js `v16.5.3` tests with `NEXT_TEST_MODE=deploy` | `scripts/suite.sh`, nightly | **Running**: targets `next-start` (the baseline) and `next-rs` |
+| 3. Comparison tests | `compat/server`: the same requests to `next start` and next-rs on one build; compare status, headers and body. Each allowed difference is listed in `compare.mjs` with its reason | `verify.sh`, every push | **Running** |
 | 4. Browser tests | Playwright: navigation, hydration, prefetch, Server Actions | Nightly | Phase 1 |
 | 5. Real apps | 20 open-source apps plus library fixtures | Nightly | Phase 0 (analyzer scan), Phase 4 |
 
@@ -75,7 +75,8 @@ compat/targets/<target>/cleanup.sh   stop what deploy started
 
 - **`next-start`** is plain `next build` + `next start`. The PRD asks for this run first: its
   failures are the baseline, so they are never blamed on next-rs.
-- **`next-rs`** comes in Phase 1 with the same three scripts, so the two runs compare test by test.
+- **`next-rs`** is `next-rs build` + `next-rs start` (the binary in `NEXT_RS_BIN`). The two runs
+  compare test by test.
 - `compat/targets/targets.test.mjs` checks each target against the contract on a tiny app
   (`NEXT_RS_SLOW_TESTS=1`). It caught a real hang: a server started in the background kept the
   URL pipe open, so the harness would have waited forever.
@@ -94,6 +95,19 @@ Chromium needs system libraries. With sudo, run `sudo pnpm playwright install-de
 checkout. Without it, `setup` extracts the missing libraries from Ubuntu `.deb` files into
 `~/.cache/next-rs/syslibs`. That copy has no system fonts, so screenshot tests can differ;
 `meta.txt` records it.
+
+## Benchmarks
+
+`bench/run.mjs` compares `next start` with next-rs under each memory profile (RUN-3), as the PRD's
+"Benchmark method" says: `node bench/run.mjs run`, about 50 minutes for all apps and five runs, or
+`--apps dashboard --runs 1` for a first look. `bench/apps` holds the five apps, and `bench.json` in
+each names the paths that get the load. The raw results and the report of the runs that count are in
+`bench/results`.
+
+- The servers get two cores, and the load comes from the other cores of the same machine. The PRD
+  wants two machines, so compare the systems with each other and do not quote absolute numbers.
+- Run it on a machine that does nothing else. The report shows the load average.
+- Publish the cases where next-rs loses.
 
 ## Regressions: passing tests stay passing
 
@@ -115,6 +129,7 @@ passes never make up for lost ones.
 in 18 shards at the same time, then merges the results and checks the protected set.
 
 - **Whole suite:** nightly, by hand, or `git push origin HEAD:suite/<name>` for any commit.
-- **Pull requests** that touch the suite's own files run `compat/subset.txt`.
+- **Pull requests** that touch the server or the suite run `compat/subset.txt`.
+- The target is `next-rs`. For the baseline again: `gh workflow run suite.yml -f target=next-start`.
 - The merged run is the `merged` artifact. To protect its passes:
-  `gh run download <id> -n merged -D <dir>`, then `node scripts/protected.mjs accept next-start <dir>`.
+  `gh run download <id> -n merged -D <dir>`, then `node scripts/protected.mjs accept <target> <dir>`.

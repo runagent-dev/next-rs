@@ -1,0 +1,1 @@
+{ "mix": ["/api/items", "/api/items/7", "/api/items?limit=100", "/api/health"], "dynamic": "/api/items/7" }

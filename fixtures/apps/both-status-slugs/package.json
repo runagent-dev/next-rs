@@ -1,0 +1,1 @@
+{ "name": "both-status-slugs", "private": true, "scripts": { "build": "next build" } }

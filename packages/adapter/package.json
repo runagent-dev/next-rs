@@ -1,0 +1,8 @@
+{
+  "name": "@next-rs/adapter",
+  "private": true,
+  "description": "The Next.js build adapter of next-rs: writes the manifest and the files that the server needs.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./index.mjs"
+}

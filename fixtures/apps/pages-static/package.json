@@ -1,0 +1,1 @@
+{ "name": "pages-static", "private": true, "scripts": { "build": "node make-page.mjs && next build" } }

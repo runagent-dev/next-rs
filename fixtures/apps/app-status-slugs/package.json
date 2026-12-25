@@ -1,0 +1,1 @@
+{ "name": "app-status-slugs", "private": true, "scripts": { "build": "next build" } }

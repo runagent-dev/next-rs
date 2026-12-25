@@ -1,0 +1,8 @@
+{
+  "name": "@next-rs/worker",
+  "private": true,
+  "description": "Runs the built handlers of one Next.js app for the next-rs server.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": "./worker.mjs"
+}

@@ -1,0 +1,47 @@
+//! Pages Router data URLs (`next-data.ts`): `/_next/data/<build>/a.json` stands for `/a`.
+
+use url::Url;
+
+use crate::Router;
+
+impl Router {
+    fn data_prefix(&self) -> String {
+        format!("{}/_next/data/{}/", self.base_path, self.build_id)
+    }
+
+    pub(crate) fn is_data_url(&self, url: &Url) -> bool {
+        self.normalize_next_data && url.path().starts_with(&self.data_prefix())
+    }
+
+    /// `normalizeNextDataUrl`
+    pub(crate) fn normalize_data(&self, url: &mut Url) {
+        let Some(page) = url.path().strip_prefix(&self.data_prefix()) else {
+            return;
+        };
+        let page = page.strip_suffix(".json").unwrap_or(page);
+        let path = if page != "index" {
+            format!("{}/{page}", self.base_path)
+        } else if self.base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            self.base_path.clone()
+        };
+        url.set_path(&path);
+    }
+
+    /// `denormalizeNextDataUrl`
+    pub(crate) fn denormalize_data(&self, url: &mut Url) {
+        if url.path().starts_with(&self.data_prefix()) {
+            return;
+        }
+        let path = url.path();
+        let page = path.strip_prefix(&self.base_path).unwrap_or(path);
+        let page = if page.is_empty() || page == "/" {
+            "/index"
+        } else {
+            page
+        };
+        let path = format!("{}/_next/data/{}{page}.json", self.base_path, self.build_id);
+        url.set_path(&path);
+    }
+}

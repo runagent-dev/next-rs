@@ -1,0 +1,1 @@
+{ "name": "cache-components", "private": true, "scripts": { "build": "next build" } }

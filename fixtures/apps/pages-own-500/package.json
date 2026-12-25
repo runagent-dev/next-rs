@@ -1,0 +1,1 @@
+{ "name": "pages-own-500", "private": true, "scripts": { "build": "next build" } }

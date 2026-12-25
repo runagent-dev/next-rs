@@ -1,0 +1,229 @@
+//! `has` and `missing` conditions (`matchers.ts`), in the `'first-value'` mode that rewrites,
+//! redirects and headers use. The `'every-value'` mode is for middleware (RTE-6).
+
+use std::collections::BTreeMap;
+
+use http::{HeaderMap, header};
+use percent_encoding::percent_decode_str;
+use regress::Regex;
+use url::Url;
+
+use crate::{Condition, ConditionKind};
+
+pub type Captures = BTreeMap<String, String>;
+
+pub struct Compiled {
+    condition: Condition,
+    /// The value as `^(?:value)$` and as it is; `None` when either is not a valid pattern, and
+    /// then the value is compared as text.
+    regexes: Option<(Regex, Regex)>,
+    like_next_start: bool,
+}
+
+/// What a request has for the key of a condition.
+enum Actual {
+    None,
+    One(String),
+    /// A repeated query parameter.
+    Many(Vec<String>),
+}
+
+impl Compiled {
+    pub fn new(condition: Condition) -> Self {
+        Self::with_flags(condition, "")
+    }
+
+    /// Matches as `matchHas` does, which `next start` uses for the rules of next.config.
+    pub fn like_next_start(condition: Condition) -> Self {
+        let pattern = condition.value.as_ref().map(|v| format!("^{v}$"));
+        // `next build` refuses a pattern that does not compile. Such a condition never holds.
+        let regex = pattern.and_then(|p| Regex::new(&p).ok());
+        Self {
+            condition,
+            regexes: regex.map(|r| (r.clone(), r)),
+            like_next_start: true,
+        }
+    }
+
+    pub fn with_flags(condition: Condition, flags: &str) -> Self {
+        let regexes = condition.value.as_ref().and_then(|value| {
+            let compile = |pattern: &str| Regex::with_flags(pattern, flags).ok();
+            Some((compile(&format!("^(?:{value})$"))?, compile(value)?))
+        });
+        Self {
+            condition,
+            regexes,
+            like_next_start: false,
+        }
+    }
+
+    /// `hasMatch` in `matchHas`
+    fn holds(&self, url: &Url, headers: &HeaderMap) -> Option<Captures> {
+        // `normalizeCaptureKey`, `getSafeParamName`
+        let key = self.condition.key.as_deref().unwrap_or_default();
+        let key: String = key.chars().filter(char::is_ascii_alphabetic).collect();
+        let is_host = self.condition.kind == ConditionKind::Host;
+        if !self.like_next_start {
+            let (text, mut captures) = self.matches(self.value(url, headers).as_deref())?;
+            if !is_host {
+                captures.insert(key, text);
+            }
+            return Some(captures);
+        }
+        let last = match self.actual(url, headers) {
+            Actual::One(value) if !value.is_empty() => value,
+            Actual::Many(mut values) => values.pop()?,
+            _ => return None,
+        };
+        let Some(pattern) = self.condition.value.as_deref().filter(|v| !v.is_empty()) else {
+            return Some(Captures::from([(key, last)]));
+        };
+        let m = self.regexes.as_ref()?.0.find(&last)?;
+        let mut captures: Captures = m
+            .named_groups()
+            .filter_map(|(name, range)| Some((name.to_owned(), last[range?].to_owned())))
+            .collect();
+        if is_host && !pattern.contains("(?<") {
+            captures.insert("host".to_owned(), last[m.range()].to_owned());
+        }
+        Some(captures)
+    }
+
+    fn actual(&self, url: &Url, headers: &HeaderMap) -> Actual {
+        let key = self.condition.key.as_deref().unwrap_or_default();
+        let one = |value: Option<String>| value.map_or(Actual::None, Actual::One);
+        match self.condition.kind {
+            ConditionKind::Header => one(node_header(headers, key)),
+            ConditionKind::Cookie => one(first_cookie(headers, key)),
+            ConditionKind::Query => {
+                let values = url.query_pairs().filter(|(k, _)| k == key);
+                let mut values: Vec<_> = values.map(|(_, v)| v.into_owned()).collect();
+                match values.len() {
+                    0 => Actual::None,
+                    1 => one(values.pop()),
+                    _ => Actual::Many(values),
+                }
+            }
+            ConditionKind::Host => one(node_header(headers, "host").map(|host| {
+                let name = host.split(':').next().unwrap_or_default();
+                name.to_lowercase()
+            })),
+        }
+    }
+
+    /// `matchesCondition`: the matched text and the named groups that are not empty.
+    fn matches(&self, actual: Option<&str>) -> Option<(String, Captures)> {
+        let actual = actual?;
+        let Some(value) = &self.condition.value else {
+            return Some((actual.to_owned(), Captures::new()));
+        };
+        if let Some((exact, anywhere)) = &self.regexes
+            && let Some(m) = exact.find(actual).or_else(|| anywhere.find(actual))
+        {
+            let named = m
+                .named_groups()
+                .filter_map(|(name, range)| Some((name.to_owned(), actual[range?].to_owned())))
+                .filter(|(_, text)| !text.is_empty())
+                .collect();
+            return Some((actual[m.range()].to_owned(), named));
+        }
+        (actual == value).then(|| (actual.to_owned(), Captures::new()))
+    }
+
+    /// `getConditionValue`. An empty value counts as absent.
+    fn value(&self, url: &Url, headers: &HeaderMap) -> Option<String> {
+        let key = self.condition.key.as_deref().unwrap_or_default();
+        let value = match self.condition.kind {
+            ConditionKind::Header => header(headers, key),
+            // The last cookie of a name wins, and an empty one is present.
+            ConditionKind::Cookie => {
+                return header(headers, "cookie")?
+                    .split(';')
+                    .filter_map(|c| {
+                        let c = c.trim();
+                        Some(c.split_once('=').unwrap_or((c, ""))).filter(|(k, _)| *k == key)
+                    })
+                    .next_back()
+                    .map(|(_, v)| v.to_owned());
+            }
+            ConditionKind::Query => url
+                .query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned()),
+            ConditionKind::Host => return Some(url.host_str().unwrap_or_default().to_owned()),
+        };
+        value.filter(|v| !v.is_empty())
+    }
+}
+
+/// `req.headers[name]` of Node: of some headers it keeps the first, and it joins the lines of others
+/// (`matchKnownFields` in `lib/_http_incoming.js`).
+fn node_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    const FIRST: [header::HeaderName; 17] = [
+        header::AGE,
+        header::AUTHORIZATION,
+        header::CONTENT_LENGTH,
+        header::CONTENT_TYPE,
+        header::ETAG,
+        header::EXPIRES,
+        header::FROM,
+        header::HOST,
+        header::IF_MODIFIED_SINCE,
+        header::IF_UNMODIFIED_SINCE,
+        header::LAST_MODIFIED,
+        header::LOCATION,
+        header::MAX_FORWARDS,
+        header::PROXY_AUTHORIZATION,
+        header::REFERER,
+        header::RETRY_AFTER,
+        header::USER_AGENT,
+    ];
+    let lines = headers.get_all(name).iter();
+    let mut lines = lines.map(|v| String::from_utf8_lossy(v.as_bytes()));
+    let is = |known: &header::HeaderName| name.eq_ignore_ascii_case(known.as_str());
+    if FIRST.iter().any(is) {
+        return lines.next().map(Into::into);
+    }
+    let separator = if is(&header::COOKIE) { "; " } else { ", " };
+    let lines: Vec<_> = lines.collect();
+    (!lines.is_empty()).then(|| lines.join(separator))
+}
+
+/// `parse` of the `cookie` package, as `getCookieParser` uses it: the first cookie of a name wins.
+fn first_cookie(headers: &HeaderMap, key: &str) -> Option<String> {
+    let cookies = node_header(headers, "cookie")?;
+    let mut pairs = cookies.split(';').filter_map(|c| c.split_once('='));
+    let (_, value) = pairs.find(|(name, _)| name.trim() == key)?;
+    let value = value.trim();
+    let value = value.strip_prefix('"').map_or(value, |inner| {
+        // It takes the last character off, whatever it is.
+        let end = inner.char_indices().next_back().map_or(0, |(at, _)| at);
+        &inner[..end]
+    });
+    let decoded = percent_decode_str(value).decode_utf8();
+    Some(decoded.map_or_else(|_| value.to_owned(), Into::into))
+}
+
+/// `Headers.get`: the values of a repeated header joined with `, `.
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    let values: Vec<_> = headers
+        .get_all(name)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// `checkHasConditions`: the captures when every condition holds.
+pub fn check_has(has: &[Compiled], url: &Url, headers: &HeaderMap) -> Option<Captures> {
+    let mut captures = Captures::new();
+    for condition in has {
+        captures.extend(condition.holds(url, headers)?);
+    }
+    Some(captures)
+}
+
+/// `checkMissingConditions`: true when no condition holds.
+pub fn check_missing(missing: &[Compiled], url: &Url, headers: &HeaderMap) -> bool {
+    missing.iter().all(|c| c.holds(url, headers).is_none())
+}

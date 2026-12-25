@@ -46,6 +46,15 @@ function sendRaw(server, text) {
   });
 }
 
+/** Waits until the worker that crashed is gone. A request that comes before gets 502, on a slow machine too. */
+async function crashed(server) {
+  const deadline = Date.now() + 10_000;
+  while ((await workers(server)).length > 0) {
+    assert.ok(Date.now() < deadline, `the worker still runs:\n${server.log}`);
+    await pause(20);
+  }
+}
+
 describe('lifecycle', { concurrency: 4 }, () => {
   test('CAC-1 no client gets a part of a page while res.revalidate() replaces it', { skip }, async (t) => {
     const server = await nextRs(copyBuild(t));
@@ -117,7 +126,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('RUN-1 a crashed worker starts again, and other requests do not fail', { skip }, async () => {
     const server = await nextRs(dir);
     await fetchRaw(server, '/api/crash', { method: 'POST' });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await crashed(server);
     assert.equal((await fetchRaw(server, '/hi.txt')).status, 200);
     assert.equal((await fetchRaw(server, '/dash')).status, 200);
     assert.match(server.log, /the worker stopped: exit code 7/);
@@ -150,9 +159,11 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const fill = async (mib) => (await fetchRaw(server, `/api/fill?mib=${mib}`)).status;
     assert.equal(await fill(1), 200);
     assert.equal(await fill(150), 502);
+    await crashed(server);
     assert.equal(await fill(150), 200, server.log);
     assert.match(server.log, /ran out of heap at 128 MiB; the next worker gets 256 MiB/);
     assert.equal(await fill(400), 502);
+    await crashed(server);
     assert.equal(await fill(1), 200);
     assert.match(server.log, /needs more than its largest heap of 256 MiB\. Raise it with --max-heap/);
   });
@@ -185,7 +196,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     server.child.stdout.destroy();
     for (let i = 0; i < 2; i++) {
       await fetchRaw(server, '/api/crash', { method: 'POST' });
-      await pause(100);
+      await crashed(server);
       assert.equal((await fetchRaw(server, '/dash', { signal: AbortSignal.timeout(10_000) })).status, 200);
     }
   });
@@ -312,7 +323,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const old = await time();
     assert.equal((await fetchRaw(server, '/api/revalidate?path=/time', { method: 'POST' })).status, 200);
     await fetchRaw(server, '/api/crash', { method: 'POST' });
-    await pause(100);
+    await crashed(server);
     const now = await time();
     assert.notEqual(now, old);
     assert.equal(await time(), now);
@@ -403,7 +414,8 @@ describe('lifecycle', { concurrency: 4 }, () => {
 
   test('RUN-1 a stop waits for the work of a replaced worker', { skip }, async (t) => {
     const [server, done] = await withoutSocket(t, (server) => Promise.all([fetchRaw(server, '/api/later', { method: 'POST' }), fetchRaw(server, '/slow')]));
-    await Promise.all([fetchRaw(server, '/dash'), fetchRaw(server, '/dash')]);
+    // One more than the connections that the old worker may have left open.
+    await Promise.all([1, 2, 3].map(() => fetchRaw(server, '/dash')));
     await done;
     await server.stop();
     assert.match(server.log, /lost its socket/);

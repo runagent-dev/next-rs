@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { copy, rootOf, routingRules, unsupported } from './index.mjs';
+import { copy, rootOf, routingRules, unsupported, withoutBun } from './index.mjs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -33,6 +33,18 @@ let tiers;
 before(async () => {
   if (!skip) [basic, tiers] = await Promise.all([build('fixtures/apps/basic'), build('fixtures/analyze/tiers')]);
 }, { timeout: 120_000 });
+
+test('BLD-2 RUN-1 a package has no other files for Bun than the build found for Node', () => {
+  const { exports, imports, bun } = withoutBun({
+    bun: 'a field, not a condition',
+    exports: { './server': { bun: './server.bun.js', node: { bun: './x.js', default: './server.node.js' } }, './bun': './bun.js', './list': [{ bun: './l.bun.js' }, './l.js'] },
+    imports: { '#a': { bun: './a.bun.js', default: './a.js' } },
+  });
+  assert.deepEqual(exports, { './server': { node: { default: './server.node.js' } }, './bun': './bun.js', './list': [{}, './l.js'] });
+  assert.deepEqual(imports, { '#a': { default: './a.js' } });
+  assert.equal(bun, 'a field, not a condition');
+  assert.equal(withoutBun({ name: 'x', exports: './x.js' }), undefined, 'nothing to change');
+});
 
 test('BLD-1 an unmodified app gives a manifest with every kind of output', { skip }, () => {
   assert.equal(basic.code, 0, basic.log);

@@ -4,11 +4,12 @@
 #        scripts/verify.sh help     this text
 # Checks: rustfmt, clippy (-D warnings, pedantic), cargo test, the script tests (node:test),
 # requirement IDs in test names (scripts/reqs.mjs check) and the oracle goldens
-# (scripts/oracle.sh check). The goldens need the oracle installed (scripts/setup.sh); without it
-# the step is skipped with a warning, except under CI=true, where it fails.
+# (scripts/oracle.sh check), then the server tests again with the worker on Bun. The last two need
+# what scripts/setup.sh installs; without it the step is skipped with a warning, except under
+# CI=true, where it fails.
 # The last line is "verify: DONE" or "verify: FAIL <step>", so a monitor can grep for those words.
 set -euo pipefail
-case "${1:-}" in help | -h | --help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "${1:-}" in help | -h | --help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -58,6 +59,17 @@ rm -rf "$logs"
 if [[ -n "$failed" ]]; then
   step="${failed# }"
   exit 1
+fi
+# After the others, because the tests of the server measure times.
+bun=compat/bun/node_modules/.bin/bun
+if [[ -x "$bun" ]]; then
+  NEXT_RS_RUNTIME="$root/$bun" run bun-tests node --test 'compat/server/*.test.mjs'
+elif [[ "${CI:-}" == true ]]; then
+  step=bun-tests
+  echo "verify: Bun is not installed (CI requires it). Run scripts/oracle.sh install." >&2
+  exit 1
+else
+  echo "== bun-tests: SKIPPED, not installed. Run scripts/setup.sh to test the worker on Bun." >&2
 fi
 step=""
 echo "verify: DONE"

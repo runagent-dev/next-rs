@@ -2,7 +2,8 @@
 # the same time. The shape follows the "Testing Adapters" page of Next.js 16.5.3.
 #   nightly, manual, or a push to a suite/** branch   the whole suite, sharded
 #   a pull request that touches the server or the suite   the fast subset (compat/subset.txt)
-# It tests next-rs. For the baseline, plain `next start`, run it by hand with target next-start.
+# It tests next-rs. For the baseline, plain `next start`, run it by hand with target next-start, and
+# for the worker on Bun with target next-rs-bun.
 name: suite
 
 on:
@@ -33,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: suite-${{ github.ref }}
+  group: suite-${{ github.ref }}-${{ inputs.target }}
   cancel-in-progress: true
 
 env:
@@ -129,6 +130,8 @@ jobs:
           name: next-rs
           path: bin
       - run: chmod +x bin/next-rs # an artifact loses the mode
+      - if: env.TARGET == 'next-rs-bun'
+        run: npm ci --prefix compat/bun
       - env:
           SHARD: ${{ matrix.shard }}
           NEXT_RS_BIN: ${{ github.workspace }}/bin/next-rs

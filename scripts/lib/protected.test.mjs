@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { accept, compare, normalizeJest, summarize } from './protected.mjs';
+import { accept, compare, lostReports, normalizeJest, summarize } from './protected.mjs';
 
 const jest = {
   testResults: [
@@ -77,4 +77,10 @@ test('a partial run checks only the protected tests of the suites it ran', () =>
   const r = compare(protectedSet, tests, { partial: true });
   assert.equal(r.ok, true);
   assert.deepEqual(r.missing, []);
+});
+
+test('a test file that ran without a report is not forgotten', () => {
+  const log = ['Starting test/e2e/a/a.test.ts retry 0/2', 'Starting test/e2e/b.test.ts retry 0/2', 'Starting test/e2e/b.test.ts retry 1/2', '  Starting something else retry 0/2'].join('\n');
+  assert.deepEqual(lostReports(log, ['test__e2e__b.test.ts.results.json']), ['test/e2e/a/a.test.ts']);
+  assert.deepEqual(lostReports(log, ['test__e2e__a__a.test.ts.results.json', 'test__e2e__b.test.ts.results.json']), []);
 });

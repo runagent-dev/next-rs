@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fetchRaw } from './harness.mjs';
+import { fetchRaw, isBun } from './harness.mjs';
 
 /** Reviewed differences. Each has a reason; anything else must be equal. */
 const IGNORED_HEADERS = new Set([
@@ -29,9 +29,29 @@ function normalize(response) {
   return { status: response.status, headers, body };
 }
 
+/**
+ * Reviewed differences of Bun 1.5.0 itself. `next start` on Bun has each of them too, compared with
+ * `next start` on Node (docs/testing.md, "The worker on Bun").
+ */
+function allowBun(node, bun) {
+  // `Response.json()` names the encoding, which JSON always has.
+  if (bun.headers['content-type']?.[0] === 'application/json;charset=utf-8') bun.headers['content-type'] = ['application/json'];
+  // `new Response('text')` has no type. The handler of Next.js then does not think of compression either.
+  if (!bun.headers['content-type'] && node.headers['content-type']?.[0] === 'text/plain;charset=UTF-8') {
+    delete node.headers['content-type'];
+    node.headers.vary = node.headers.vary?.filter((name) => name !== 'Accept-Encoding');
+  }
+  // The key of `unstable_cache` has the source text of the function, which Bun formats in its own way. So
+  // it does not find what the build cached, and calls the function once more.
+  for (const r of [node, bun]) r.body = r.body.replace(/stamp \d+/g, 'stamp');
+  // The parts of a page that streams come in another order. All of them must be there.
+  if (/__next_f/.test(bun.body)) for (const r of [node, bun]) r.body = r.body.split(/(?=<script|<div hidden|<\/body>)/).sort().join('\n');
+}
+
 /** Equal, with a short message: a diff of two whole pages takes seconds and helps nobody. */
 export function assertSame(ours, theirs, name) {
   const [a, b] = [normalize(theirs), normalize(ours)];
+  if (isBun) allowBun(a, b);
   for (const header of IGNORED_FOR[name] ?? []) for (const r of [a, b]) delete r.headers[header];
   const lines = ({ status, headers }) => [`status: ${status}`, ...Object.entries(headers).map(([k, v]) => `${k}: ${v.join(', ')}`)];
   const [want, got] = [lines(a), lines(b)];

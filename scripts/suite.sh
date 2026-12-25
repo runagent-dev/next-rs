@@ -99,7 +99,7 @@ case "$1" in
       cd "$nextjs"
       lib="$syslibs/root/usr/lib/x86_64-linux-gnu"
       [[ ! -d "$lib" ]] || export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-      env NEXT_TEST_MODE=deploy \
+      env PATH="$root/scripts/suite-bin:$PATH" NEXT_TEST_MODE=deploy \
         NEXT_E2E_TEST_TIMEOUT="${NEXT_E2E_TEST_TIMEOUT:-240000}" \
         NEXT_EXTERNAL_TESTS_FILTERS=test/deploy-tests-manifest.json \
         IS_TURBOPACK_TEST=1 \

@@ -77,6 +77,7 @@ compat/targets/<target>/cleanup.sh   stop what deploy started
   failures are the baseline, so they are never blamed on next-rs.
 - **`next-rs`** is `next-rs build` + `next-rs start` (the binary in `NEXT_RS_BIN`). The two runs
   compare test by test.
+- **`next-rs-bun`** is `next-rs` with the worker on Bun. Its results never count for Node.
 - `compat/targets/targets.test.mjs` checks each target against the contract on a tiny app
   (`NEXT_RS_SLOW_TESTS=1`). It caught a real hang: a server started in the background kept the
   URL pipe open, so the harness would have waited forever.
@@ -90,11 +91,41 @@ scripts/suite.sh run next-start --group 1/16 --concurrency 4              # one 
 A run goes to `target/suite/<target>/<time>/`: `meta.txt` (versions, host, arguments),
 `run.log`, `raw/*.results.json` (Jest JSON), `tests.json` (one record per test) and
 `summary.json`. The filter `test/deploy-tests-manifest.json` applies, as the docs require.
+A test file that ran and left no results fails the run (`INCOMPLETE`). Until 25 December 2026, 71 files
+were lost that way in each run, the baseline too: the runner of Next.js cleans the folder of a failed
+test before a retry, and `scripts/suite-bin/git` now keeps the results.
 
 Chromium needs system libraries. With sudo, run `sudo pnpm playwright install-deps chromium` in the
 checkout. Without it, `setup` extracts the missing libraries from Ubuntu `.deb` files into
 `~/.cache/next-rs/syslibs`. That copy has no system fonts, so screenshot tests can differ;
 `meta.txt` records it.
+
+## The worker on Bun
+
+`verify.sh` runs `compat/server` twice: with the worker on Node, then on the Bun that `compat/bun` pins
+(RUN-1). For one file: `NEXT_RS_RUNTIME=$PWD/compat/bun/node_modules/.bin/bun node --test
+compat/server/cache.test.mjs`. `next start` runs on Node in both, because it is the reference.
+
+`next start` on Bun 1.5.0 shares these differences, so they come from Bun and not from our worker.
+`allowBun` in `compare.mjs` and the tests list them:
+
+- **`new Response('text')` has no `content-type`.** On Node it is `text/plain;charset=UTF-8`. Without it a
+  browser guesses, and can take text of a user for HTML. An app on Bun should name the type itself.
+- **A native package compiled for Node's own ABI (`node.h`) does not load**: Bun 1.5.0 has the ABI of
+  another Node (147, and Node 22 has 127).
+- A `'use cache'` function with a `Uint8Array` or `File` argument throws.
+- A request with more than about 200 headers gets 431.
+- `Response.json()` says `application/json;charset=utf-8`.
+- What `unstable_cache` stored in the build is not found, because its key has the source text of the
+  function and Bun formats that in its own way. The function runs once more.
+- The parts of a page that streams come in another order. All of them arrive.
+
+The output of `next-rs build` has the files that Node loads. A package with other files for Bun, such as
+`react-dom/server`, uses those for Node there too (`withoutBun` in the adapter).
+
+Bun has no limit for its heap. So the memory profiles `compact` and `balanced` (RUN-3) and the restart with a
+larger heap (RUN-4) work only on Node, and `next-rs start` says so. Benchmarks:
+[bench/results/phase1-bun.md](../bench/results/phase1-bun.md).
 
 ## Benchmarks
 

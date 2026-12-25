@@ -7,7 +7,7 @@
 // Plain JavaScript, because Next.js loads it from the user's project without a build step.
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 /** Increase it when an older server cannot read the manifest (BLD-4). */
 const SCHEMA_VERSION = 1;
@@ -140,6 +140,24 @@ export function copy(from, to, { follow = false } = {}) {
 }
 
 /**
+ * The package.json without its `bun` conditions, or `undefined` when it has none. The build traced the
+ * files that Node loads. Bun would look for others, which are not in the output (`react-dom/server`).
+ */
+export function withoutBun(pkg) {
+  let found = false;
+  const strip = (value) => {
+    if (Array.isArray(value)) return value.map(strip);
+    if (value === null || typeof value !== 'object') return value;
+    // A path starts with `.` and an import with `#`, so this is a condition.
+    found ||= 'bun' in value;
+    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'bun').map(([key, v]) => [key, strip(v)]));
+  };
+  const { exports, imports } = pkg;
+  const result = { ...pkg, ...(exports && { exports: strip(exports) }), ...(imports && { imports: strip(imports) }) };
+  return found ? result : undefined;
+}
+
+/**
  * The folder that holds everything the app needs. Next.js finds `repoRoot` from lockfiles, and
  * `outputFileTracingRoot` or `turbopack.root` can be above it.
  */
@@ -171,7 +189,13 @@ function write(ctx, out) {
     if (to.startsWith('../')) throw new Error(`next-rs: ${file} is outside the repository root ${repoRoot}`);
     if (!copied.has(to)) {
       copied.add(to);
-      copy(file, join(out, 'files', to), options);
+      const target = join(out, 'files', to);
+      copy(file, target, options);
+      if (basename(to) === 'package.json' && lstatSync(target).isFile()) {
+        const text = readFileSync(target, 'utf8');
+        const changed = text.includes('"bun"') && withoutBun(JSON.parse(text));
+        if (changed) writeFileSync(target, `${JSON.stringify(changed, null, 2)}\n`);
+      }
     }
     return to;
   };

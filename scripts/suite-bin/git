@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# `git` for the test runner of Next.js, first in its PATH (scripts/suite.sh). Before a retry it cleans
+# the folder of the test, and for a test directly in test/e2e that is the folder of all tests, with
+# the results of those that already ran. This keeps the results.
+set -euo pipefail
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PATH="$(tr ':' '\n' <<< "$PATH" | grep -vxF "$here" | paste -sd:)"
+if [[ "${1:-}" == clean ]]; then
+  shift
+  set -- clean -e '*.results.json' "$@"
+fi
+exec git "$@"

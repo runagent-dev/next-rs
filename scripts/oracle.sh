@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Golden files from the pinned Next.js oracle (compat/oracle, versions in compat/upstream.json).
-# usage: scripts/oracle.sh install   install the oracle's pinned npm packages (npm ci)
+# usage: scripts/oracle.sh install   install the pinned npm packages of the oracle and of compat/bun (npm ci)
 #        scripts/oracle.sh regen     write every golden file again from the oracle
 #        scripts/oracle.sh check     fail if any golden differs from what the oracle prints now
 #        scripts/oracle.sh help      this text
@@ -29,7 +29,7 @@ need_oracle() {
 }
 
 case "$1" in
-  install) (cd "$oracle" && npm ci --no-audit --no-fund) ;;
+  install) for dir in "$oracle" "$root/compat/bun"; do (cd "$dir" && npm ci --no-audit --no-fund); done ;;
   regen | check)
     need_oracle
     fail=0

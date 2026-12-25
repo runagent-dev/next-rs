@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploy script of the "next-rs" target: `next-rs build` + `next-rs start`. The contract is the one of
 # ../next-start/deploy.sh: cwd is the test app, stdout is only the URL, non-zero exit on failure.
-# Env: NEXT_RS_BIN (default: target/debug/next-rs of this repository; run `cargo build` first).
+# Env: NEXT_RS_BIN (default: target/debug/next-rs of this repository; run `cargo build` first),
+# NEXT_RS_RUNTIME (the runtime of the worker, default: node).
 set -euo pipefail
 exec 3>&1 1>&2 # everything below goes to stderr; fd 3 is the real stdout for the URL
 
@@ -21,7 +22,7 @@ pnpm install --no-frozen-lockfile --prefer-offline
 
 # setsid: the server outlives this script and gets its own process group for cleanup.
 # 3>&-: the server must not hold the URL pipe open, or the caller waits for EOF forever.
-setsid nohup "$bin" start .next-rs --hostname 127.0.0.1 --port 0 > .adapter-server.log 2>&1 < /dev/null 3>&- &
+setsid nohup "$bin" start .next-rs --hostname 127.0.0.1 --port 0 --runtime "${NEXT_RS_RUNTIME:-node}" > .adapter-server.log 2>&1 < /dev/null 3>&- &
 echo $! > .adapter-server.pid
 
 for ((i = 0; i < NEXT_RS_START_TIMEOUT * 10; i++)); do

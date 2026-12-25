@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { accept, compare, normalizeJest, summarize } from './lib/protected.mjs';
+import { accept, compare, lostReports, normalizeJest, summarize } from './lib/protected.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const [cmd, ...args] = process.argv.slice(2);
@@ -63,6 +63,13 @@ if (cmd === 'ingest') {
   console.log(
     `suite: ${summary.passed} passed, ${summary.failed} failed, ${summary.skipped} skipped of ${summary.total} tests in ${summary.suites} suites`,
   );
+  // Written by scripts/suite.sh. A merged run has none: each of its parts was checked by itself.
+  const log = join(runDir, 'run.log');
+  const lost = existsSync(log) ? lostReports(readFileSync(log, 'utf8'), files) : [];
+  if (lost.length > 0) {
+    list('INCOMPLETE: these test files ran and left no results', lost);
+    process.exit(1);
+  }
 } else if (cmd === 'check') {
   const [target, runDir] = positional;
   if (!target || !runDir) usage(2);

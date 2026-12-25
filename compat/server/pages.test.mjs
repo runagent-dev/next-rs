@@ -1,5 +1,7 @@
 // As responses.test.mjs, for apps with only the Pages Router. Each test has an app of its own.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
@@ -15,6 +17,9 @@ const samePagesBase = [
   '/base/_next/data/BUILD/post/none.json', '/base/_next/data/BUILD/kept/a.json', '/base/_next/data/BUILD/boom.json',
 ].map((path) => ['GET', path]);
 
+/** What a page for errors answers when a client does not just want to read it. */
+const methods = (paths) => paths.flatMap((path) => [...['HEAD', 'POST', 'OPTIONS', 'PUT'].map((method) => [method, path]), ['GET', path, { 'sec-fetch-dest': 'image' }]]);
+
 describe('Pages Router apps', { concurrency: 3 }, () => {
   test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-base');
@@ -25,6 +30,14 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
       const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, `/base/api/refresh/?path=${path}`)));
       assert.deepEqual([b.status, b.body], [a.status, a.body], path);
     }
+    // No worker writes the own pages for 404 and 500: they have no function.
+    const errors = ['/base/nope/', '/base/404/', '/base/500/'];
+    for (const path of ['/gone/deleted', '/gone/boom']) {
+      const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, `/base/api/refresh/?path=${path}`)));
+      assert.deepEqual([b.status, b.body], [a.status, a.body], path);
+      await t.test(`after ${path}`, (t) => compare(t, app, servers, errors.map((path) => ['GET', path])));
+    }
+    await compare(t, app, servers, methods(errors));
   });
 
   test('BLD-1 RTE-3 an app of static pages, built by its own build script, equals next start', { skip, concurrency: 8 }, async (t) => {
@@ -91,7 +104,9 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
   test('CAC-1 a page is new soon after res.revalidate() failed, as in next start', { skip }, async (t) => {
     const app = await build('fixtures/apps/pages-revalidate');
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
-    await compare(t, app, servers, ['/404', '/500', '/nope', '/post/1', '/_next/data/BUILD/404.json', '/_next/data/BUILD/500.json'].map((path) => ['GET', path]));
+    const errors = ['/404', '/500', '/nope', '/_next/data/BUILD/404.json', '/_next/data/BUILD/500.json'];
+    await compare(t, app, servers, [...errors, '/post/1'].flatMap((path) => [['GET', path], ['GET', path, { 'x-own-cache': '1' }]]));
+    await compare(t, app, servers, methods(['/404', '/500']));
     const all = await Promise.all(servers.map(async (server) => {
       const get = async (path = '/post/2') => {
         const { status, headers, body } = await fetchRaw(server, path);
@@ -110,7 +125,14 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
       // An unpublished page, and one that nobody asked about.
       await fetchRaw(server, '/api/set?mode=gone');
       const gone = [(await fetchRaw(server, '/api/refresh?path=/post/3')).status, (await get('/post/3')).status, (await get('/post/4')).status];
-      return [old.cache, refused, failed.status, failed.cache, failed.at === old.at, now.status, now.at === old.at, gone];
+      // The worker answers for the pages for errors now.
+      for (const path of ['/404', '/500']) await fetchRaw(server, `/api/refresh?path=${path}`);
+      const id = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
+      const after = await Promise.all(errors.flatMap((path) => [{}, { 'x-own-cache': '1' }].map(async (headers) => {
+        const answer = await fetchRaw(server, path.replace('BUILD', id), { headers });
+        return [path, answer.status, answer.headers['content-type'], answer.headers['cache-control']];
+      })));
+      return [old.cache, refused, failed.status, failed.cache, failed.at === old.at, now.status, now.at === old.at, gone, after];
     }));
     assert.deepEqual(all[1], all[0]);
     assert.equal(all[0][6], false);

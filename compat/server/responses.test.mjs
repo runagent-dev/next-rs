@@ -107,6 +107,7 @@ const same = [
   ['GET', '/static/old.txt'], ['GET', '/static/both.txt'],
   // Not found, and paths to clean.
   ['GET', '/nope'], ['HEAD', '/nope'], ['GET', '/404'], ['GET', '/500'], ['GET', '/_error'], ['GET', '/_not-found'],
+  ...['/404', '/500', '/nope'].flatMap((path) => ['POST', 'OPTIONS', 'PUT'].map((method) => [method, path])), ['GET', '/404', { 'sec-fetch-dest': 'image' }],
   ['GET', '/_next/static/nope.js'], ['GET', '/nope.png', { 'sec-fetch-dest': 'image' }],
   ['GET', '/blog/%ff'], ['GET', '/old/%ff'],
   ['GET', '/dash/'], ['GET', '/dash/?a=1'], ['GET', '//dash?x=1'], ['GET', '/blog//a'], ['GET', '/%2e%2e/%2e%2e/etc/passwd'], ['GET', '/..%2f..%2fetc/passwd'],

@@ -298,7 +298,8 @@ impl Service {
             } => (*kind, run.as_ref(), page.as_ref(), route.as_deref()),
         };
 
-        let status = self.status(resolution, name, kind)?;
+        let status = resolution.status.map(StatusCode::from_u16).transpose()?;
+        let status = status.or_else(|| self.error_status(name, kind));
         // Before `vary`, which can remove a header that the hash covers. Only the header counts here, not
         // a path that ends in `.rsc`.
         if rsc::is_rsc(request.headers())
@@ -317,14 +318,8 @@ impl Service {
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
         let route = route.unwrap_or(name);
         let is_data = request.uri().path().contains("/_next/data/");
-        let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
-        if read_only && !readable && !may_be_action {
-            let mut response = method_not_allowed();
-            extend(response.headers_mut(), &headers);
+        if let Some(response) = self.refuse(&request, (name, output), kind, &headers) {
             return Ok(response);
-        }
-        if request.method() == Method::OPTIONS && matches!(kind, Kind::AppPage | Kind::Pages) {
-            return Ok(no_options(&headers));
         }
         // A page has data for RSC requests; the prerender of a route handler does not.
         let variant = if is_rsc && kind == Kind::AppPage && page.is_some() {
@@ -380,22 +375,49 @@ impl Service {
         Ok(response)
     }
 
-    /// The status that routing gives. A page for errors has its status under its own address too
-    /// (`base-server.ts`).
-    fn status(
-        &self,
-        resolution: &Resolution,
-        name: &str,
-        kind: Kind,
-    ) -> Result<Option<StatusCode>, Error> {
-        let page = name.strip_prefix(&self.manifest.base_path);
-        let own = match page {
-            Some("/404") if kind == Kind::Pages => Some(StatusCode::NOT_FOUND),
-            Some("/500") if kind == Kind::Pages => Some(StatusCode::INTERNAL_SERVER_ERROR),
+    /// The status of a page for errors under its own address (`base-server.ts`). The data of the page
+    /// for 500 is the page itself, and that of the page for 404 is data as any other.
+    fn error_status(&self, name: &str, kind: Kind) -> Option<StatusCode> {
+        let is_data = name.contains("/_next/data/");
+        match self.page_of(name) {
+            "/404" if kind == Kind::Pages && !is_data => Some(StatusCode::NOT_FOUND),
+            "/500" if kind == Kind::Pages => Some(StatusCode::INTERNAL_SERVER_ERROR),
             _ => None,
+        }
+    }
+
+    /// Answers a request that a page does not want.
+    fn refuse(
+        &self,
+        request: &Request<Incoming>,
+        (name, output): (&str, &Output),
+        kind: Kind,
+        headers: &HeaderMap,
+    ) -> Option<Response<Body>> {
+        let error = self.error_status(name, kind);
+        if error == Some(StatusCode::NOT_FOUND) && is_part(request) {
+            return Some(no_part(headers));
+        }
+        let read_only = matches!(output, Output::Prerender { read_only, .. } if *read_only);
+        let readable = matches!(*request.method(), Method::GET | Method::HEAD);
+        // Pages for errors answer to every method.
+        if read_only
+            && !readable
+            && error.is_none()
+            && !rsc::may_be_action(request.method(), request.headers())
+        {
+            let mut response = method_not_allowed();
+            extend(response.headers_mut(), headers);
+            return Some(response);
+        }
+        // The page for 404 answers, and any page for errors that is only a file.
+        let has_function = matches!(output, Output::Prerender { run: Some(_), .. });
+        let answers = match error {
+            Some(StatusCode::NOT_FOUND) => true,
+            Some(_) => !has_function,
+            None => kind == Kind::AppRoute || kind == Kind::PagesApi,
         };
-        let status = resolution.status.map(StatusCode::from_u16).transpose()?;
-        Ok(status.or(own))
+        (request.method() == Method::OPTIONS && !answers).then(|| no_options(headers))
     }
 
     /// The page for "not found" does not know which route it answers for.
@@ -544,7 +566,8 @@ impl Service {
             if held.files.iter().any(|(file, _)| *file == page.file) {
                 continue;
             }
-            if !self.is_from_build(page).await {
+            // The worker writes only what a function makes. It could not answer for the others.
+            if page.hash.is_none() || !self.is_from_build(page).await {
                 continue;
             }
             let content = tokio::fs::read(&page.file).await?;
@@ -656,6 +679,10 @@ impl Service {
                 headers.append(header::VARY, vary);
             }
         }
+        if let (Kind::Pages, Some(value)) = (kind, config_headers.get(header::CACHE_CONTROL)) {
+            // `pages-handler` keeps what is set already.
+            headers.insert(header::CACHE_CONTROL, value.clone());
+        }
         if kind == Kind::AppRoute {
             // `sendResponse` keeps what is set already, except of the headers that can have more values.
             for (name, value) in config_headers {
@@ -694,6 +721,10 @@ impl Service {
         let Some(content) = self.content(page).await? else {
             return Ok(None);
         };
+        // The worker says which tag it revalidated before it writes. So without one, this is whole.
+        if cached && !self.is_current(page, request.headers()) {
+            return Ok(None);
+        }
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content.len()));
         if request.method() != Method::HEAD {
             *response.body_mut() = body::full(content);
@@ -722,21 +753,14 @@ impl Service {
             .any(|path| path.starts_with("/_next/static/"));
         let mut config_headers = config_headers.clone();
         config_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
-        // What a browser asks for to fill in a page, not to show one.
-        let is_part = matches!(
-            text(headers, "sec-fetch-dest"),
-            Some(dest) if !matches!(dest, "document" | "iframe" | "frame" | "embed" | "object" | "empty")
-        );
         if self.manifest.images && path == format!("{}/_next/image", self.manifest.base_path) {
             return Ok(plain(
                 StatusCode::NOT_IMPLEMENTED,
                 "next-rs does not optimize images yet. Set images.unoptimized in next.config.",
             ));
         }
-        if is_asset || is_part {
-            let mut response = plain(StatusCode::NOT_FOUND, "Not Found");
-            extend(response.headers_mut(), &config_headers);
-            return Ok(response);
+        if is_asset || is_part(&request) {
+            return Ok(no_part(&config_headers));
         }
         let (run, page, kind) = match &self.manifest.not_found {
             Output::Function { run, kind } => (Some(run), None, *kind),
@@ -1009,6 +1033,22 @@ fn closing(status: StatusCode) -> Response<Body> {
 }
 
 /// `base-server.ts`: only a route handler can answer OPTIONS.
+/// Whether a browser asks for this to fill in a page, not to show one.
+fn is_part(request: &Request<Incoming>) -> bool {
+    matches!(
+        text(request.headers(), "sec-fetch-dest"),
+        Some(dest) if !matches!(dest, "document" | "iframe" | "frame" | "embed" | "object" | "empty")
+    )
+}
+
+fn no_part(config_headers: &HeaderMap) -> Response<Body> {
+    let mut response = plain(StatusCode::NOT_FOUND, "Not Found");
+    let headers = response.headers_mut();
+    extend(headers, config_headers);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+    response
+}
+
 fn no_options(config_headers: &HeaderMap) -> Response<Body> {
     let mut response = Response::new(body::empty());
     *response.status_mut() = StatusCode::BAD_REQUEST;

@@ -30,8 +30,11 @@ pub(super) fn quantize(image: &Image, quality: u8) -> Result<Indexed, Error> {
     let error = |error| format!("quantize: {error:?}");
     let source =
         quantizr::Image::new(pixels, image.width as usize, image.height as usize).map_err(error)?;
+    // Each step of the search below goes through all colors, so a large image shows only some of its pixels.
+    let shown = every(pixels, 1 << 20);
+    let shown = quantizr::Image::new(shown.as_flattened(), shown.len(), 1).map_err(error)?;
     let mut histogram = quantizr::Histogram::new();
-    histogram.add_image(&source);
+    histogram.add_image(&shown);
     let with_colors = |count: u32| -> Result<_, Error> {
         let mut options = quantizr::Options::default();
         options
@@ -43,7 +46,7 @@ pub(super) fn quantize(image: &Image, quality: u8) -> Result<Indexed, Error> {
     };
     let mut result = with_colors(256)?;
     let allowed = allowed_error(quality);
-    let sample = sample(pixels);
+    let sample: Vec<_> = every(pixels, 8192).into_iter().map(premultiplied).collect();
     // The fewest colors that stay below the allowed error.
     let (mut too_few, mut enough) = (1, result.get_palette().count.clamp(2, 256));
     if palette_error(&sample, &colors(&result)) <= allowed {
@@ -77,17 +80,12 @@ pub(super) fn colors(result: &quantizr::QuantizeResult) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// About 8192 pixels from all over the image.
-pub(super) fn sample(rgba: &[u8]) -> Vec<[f32; 4]> {
+/// At most `count` pixels from all over the image.
+fn every(rgba: &[u8], count: usize) -> Vec<[u8; 4]> {
     let pixels = rgba.as_chunks().0;
     // Odd, so as not to stay in the same columns.
-    let step = (pixels.len() / 8192) | 1;
-    pixels
-        .iter()
-        .step_by(step)
-        .copied()
-        .map(premultiplied)
-        .collect()
+    let step = pixels.len().div_ceil(count) | 1;
+    pixels.iter().step_by(step).copied().collect()
 }
 
 pub(super) fn premultiplied([r, g, b, a]: [u8; 4]) -> [f32; 4] {

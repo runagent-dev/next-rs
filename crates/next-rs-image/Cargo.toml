@@ -22,7 +22,7 @@ png = "=0.18.1"
 quantizr = "=1.4.3"
 webpx = { version = "=0.5.1", default-features = false, features = ["encode", "std"] }
 zune-core = "=0.5.6"
-zune-jpeg = "=0.5.19"
+zune-jpeg = { version = "=0.5.19", features = ["arith"] }
 regress = "0.12"
 url = "2"
 

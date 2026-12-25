@@ -44,7 +44,7 @@ pub(super) fn decode_jpeg(input: &[u8], job: &Job) -> Result<Decoded, Error> {
     let (width, height) = decoder.dimensions().ok_or("decode: no size".to_owned())?;
     let (width, height) = check_size(width as u64, height as u64, job)?;
     let icc = decoder.icc_profile();
-    let orientation = decoder.exif().map_or(1, |exif| exif::orientation(exif));
+    let orientation = first_exif(input).map_or(1, exif::orientation);
     let target = Target::new(width, height, orientation, job);
     let scale = jpeg_scale(target.shrink_x.min(target.shrink_y));
 
@@ -84,6 +84,31 @@ pub(super) fn decode_jpeg(input: &[u8], job: &Job) -> Result<Decoded, Error> {
         icc,
         orientation,
     })
+}
+
+/// The EXIF data of a JPEG. When there is more than one block, the first counts, as in libvips; the decoder
+/// has the last.
+fn first_exif(jpeg: &[u8]) -> Option<&[u8]> {
+    const START_OF_SCAN: u8 = 0xda;
+    let mut at = 2;
+    loop {
+        let &[0xff, marker, high, low] = jpeg.get(at..)?.first_chunk()? else {
+            return None;
+        };
+        if marker == 0xff {
+            at += 1; // Padding.
+            continue;
+        }
+        let end = at + 2 + usize::from(u16::from_be_bytes([high, low]));
+        let segment = jpeg.get(at + 4..end)?;
+        if marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+            return Some(segment);
+        }
+        if marker == START_OF_SCAN {
+            return None;
+        }
+        at = end;
+    }
 }
 
 /// The shrink-on-load sharp picks (`src/pipeline.cc`). For a shrink that starts with 8, 4 or 2 it
@@ -206,12 +231,26 @@ pub(super) fn decode_gif(input: &[u8], job: &Job) -> Result<Decoded, Error> {
     let mut decoder = decode_options
         .read_info(Cursor::new(input))
         .map_err(decode_error)?;
-    let (width, height) = check_size(decoder.width().into(), decoder.height().into(), job)?;
-    let target = Target::new(width, height, 1, job);
-    let mut palette = [[0; 4]; 256];
+    // `libnsgif` trusts no screen that is larger than 2048 or has the size of an old monitor: some programs
+    // wrote the size of their own screen. The frame says it then.
+    let screen = match [decoder.width(), decoder.height()] {
+        [640, 480] | [800, 600] | [1024, 768] | [1280, 1024] | [1600, 1200] => [0, 0],
+        [width, height] if width.max(height) > 2048 || width.min(height) == 0 => [0, 0],
+        size => size.map(u64::from),
+    };
+    let mut palette = [[0, 0, 0, 255]; 256];
     let global = decoder.global_palette().map(<[u8]>::to_vec);
     let frame = decoder.read_next_frame().map_err(decode_error)?;
     let frame = frame.ok_or("decode: no frame".to_owned())?;
+    // A frame that does not fit makes the picture grow, as in libnsgif.
+    let side =
+        |screen: u64, start: u16, length: u16| screen.max(u64::from(start) + u64::from(length));
+    let (width, height) = check_size(
+        side(screen[0], frame.left, frame.width),
+        side(screen[1], frame.top, frame.height),
+        job,
+    )?;
+    let target = Target::new(width, height, 1, job);
     let colors = frame
         .palette
         .as_deref()
@@ -223,10 +262,12 @@ pub(super) fn decode_gif(input: &[u8], job: &Job) -> Result<Decoded, Error> {
     if let Some(index) = frame.transparent {
         palette[usize::from(index)] = [0; 4];
     }
+    // What the frame does not cover. Without a transparent color, the picture has no transparency.
+    let empty = [0, 0, 0, if frame.transparent.is_some() { 0 } else { 255 }];
     let mut reducer = Reducer::new(width, height, Layout::Rgba, target)?;
     let mut row = vec![[0; 4]; width as usize];
     for y in 0..height as usize {
-        row.fill([0; 4]);
+        row.fill(empty);
         let line = usize::from(frame.width);
         let start = y.checked_sub(usize::from(frame.top)).map(|y| y * line);
         let indices = start
@@ -248,11 +289,15 @@ pub(super) fn decode_avif(input: &[u8], job: &Job) -> Result<Decoded, Error> {
     let info = heifer::read_info(input).map_err(decode_error)?;
     let (width, height) = check_size(info.width.into(), info.height.into(), job)?;
     let decode_options = heifer::Options::new()
-        .with_max_pixels(job.max_input_pixels.max(1))
+        .with_max_pixels(job.max_input_pixels)
         .with_max_threads(threads())
         .with_fallback_to_coded_color(true);
-    // Applies `irot` and `imir`, and converts to sRGB.
-    let image = heifer::decode_srgb_rgba8(input, &decode_options).map_err(decode_error)?;
+    // Applies `irot` and `imir`. sharp looks at a color profile, but not at the primaries and the transfer
+    // function that an AVIF can name instead.
+    let icc = heifer::read_metadata(input)
+        .ok()
+        .and_then(|metadata| metadata.icc_profile);
+    let image = heifer::decode_rgba8(input, &decode_options).map_err(decode_error)?;
     if (image.width, image.height) != (width, height) {
         return Err("decode: size differs from the header".to_owned());
     }
@@ -266,7 +311,7 @@ pub(super) fn decode_avif(input: &[u8], job: &Job) -> Result<Decoded, Error> {
     )?;
     Ok(Decoded {
         reduced,
-        icc: None,
+        icc,
         orientation: 1,
     })
 }

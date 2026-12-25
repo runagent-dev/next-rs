@@ -118,3 +118,17 @@ fn sec_7_a_source_with_too_many_pixels_is_not_decoded() {
         assert_eq!(error, "image size 641x479 not allowed");
     }
 }
+
+/// sharp takes 0 for no limit, and Next.js passes `experimental.imgOptMaxInputPixels` on as it is.
+#[test]
+fn sec_7_a_limit_of_zero_pixels_is_no_limit() {
+    let png = source(&sizes()[0], "png");
+    for to in [Format::Avif, Format::Gif, Format::Webp] {
+        let job = Job {
+            max_input_pixels: 0,
+            ..job(Format::Png, to, 64)
+        };
+        let made = transform(&png, &job).expect("an image");
+        transform(&made, &Job { from: to, ..job }).expect("an image");
+    }
+}

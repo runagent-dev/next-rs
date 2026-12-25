@@ -50,6 +50,8 @@ async function prepare(dir) {
     'cmyk.jpg': await plain.clone().toColourspace('cmyk').jpeg({ quality: 92 }).toBuffer(),
     'p3.jpg': await plain.clone().withIccProfile('p3').jpeg({ quality: 92 }).toBuffer(),
     'progressive.jpg': await plain.clone().jpeg({ progressive: true, chromaSubsampling: '4:4:4' }).toBuffer(),
+    // Arithmetic coding, which sharp reads and does not write.
+    'arithmetic.jpg': readFileSync(join(root, 'fixtures/images/arithmetic.jpg')),
     'huge.jpg': await plain.clone().resize(4000).jpeg().toBuffer(),
     'small.png': await (await photo(20, 10)).png().toBuffer(),
     'animated.webp': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).webp().toBuffer(),
@@ -61,6 +63,36 @@ async function prepare(dir) {
     'é ü.png': await (await photo(100, 80)).png().toBuffer(),
   });
   for (let n = 2; n <= 8; n++) files[`turned-${n}.jpg`] = await plain.clone().withMetadata({ orientation: n }).jpeg({ quality: 92 }).toBuffer();
+  // Two blocks of EXIF data, as some tools leave them: the first one counts.
+  const exif = (n) => {
+    const data = files[`turned-${n}.jpg`];
+    const at = data.indexOf('Exif\0\0') - 4;
+    return [at, data.subarray(at, at + 2 + data.readUInt16BE(at + 2))];
+  };
+  const [end, first] = exif(6);
+  files['twice.jpg'] = Buffer.concat([files['turned-6.jpg'].subarray(0, end + first.length), exif(3)[1], files['turned-6.jpg'].subarray(end + first.length)]);
+  // A frame that does not fill the screen, and one that is larger.
+  const frame = await plain.clone().resize(100, 70).gif().toBuffer();
+  const screen = (width, height, left, top) => {
+    const gif = Buffer.from(frame);
+    const at = 13 + 3 * 2 ** ((gif[10] & 7) + 1);
+    gif.writeUInt16LE(width, 6);
+    gif.writeUInt16LE(height, 8);
+    const image = gif.indexOf(Buffer.from([0x2c, 0, 0, 0, 0, 100, 0, 70, 0]), at);
+    gif.writeUInt16LE(left, image + 1);
+    gif.writeUInt16LE(top, image + 3);
+    return gif;
+  };
+  files['offset.gif'] = screen(120, 90, 10, 10);
+  files['beyond.gif'] = screen(60, 40, 30, 20);
+  files['screenless.gif'] = screen(0, 0, 0, 0);
+  // The size of an old monitor, which does not count.
+  files['monitor.gif'] = screen(640, 480, 0, 0);
+  // Says that its colors are HDR (PQ), which sharp ignores: in the place of a color profile.
+  files['pq.avif'] = await plain.clone().withIccProfile('p3').avif({ quality: 70 }).toBuffer();
+  files['pq.avif'].write('nclx\x00\x09\x00\x10\x00\x06\x80', files['pq.avif'].indexOf('colrrICC') + 4, 'latin1');
+  const lines = Array.from({ length: 30 }, (_, n) => `<text x="9" y="${20 * n + 16}" font-family="sans-serif" font-size="13" fill="${['#000', '#c00', '#04c'][n % 3]}">Settings, reports and 1234567890 invoices for the quick brown fox ${n}</text>`);
+  files['text.png'] = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="600"><rect width="640" height="600" fill="#fff"/>${lines.join('')}</svg>`)).png().toBuffer();
   files['cut.jpg'] = files['photo.jpg'].subarray(0, 9000);
   files['cut.png'] = files['alpha.png'].subarray(0, 9000);
   files['head.png'] = files['alpha.png'].subarray(0, 20);
@@ -185,16 +217,16 @@ async function losses(source, theirs, ours) {
 
 /**
  * Like `same`, for an image that both servers optimize. Two lossy pictures can be further from each other than
- * each is from the truth. So below `db`, ours must be as near to `source` as that of sharp is.
+ * each is from the truth. So below `db`, ours may be at most `behind` dB further from `source` than that of sharp.
  */
-async function sameImage(app, path, options, { db = 30, size = 1.35, slack = 400, source } = {}) {
+async function sameImage(app, path, options, { db = 30, size = 1.35, slack = 400, source, behind = 0.5 } = {}) {
   const { theirs, ours } = await same(app, path, options, { optimized: true });
   assert.equal(ours.status, 200, ours.body);
   const db2 = await likeness(ours.raw, theirs.raw);
   if (db2 < db) {
     assert.ok(source, `the pictures differ: ${db2.toFixed(1)} dB`);
     const [loss, own] = await losses(source, theirs.raw, ours.raw);
-    assert.ok(own >= loss - 0.5, `the pictures differ: ${db2.toFixed(1)} dB; ${own.toFixed(1)} dB from the source, and ${loss.toFixed(1)} from next start`);
+    assert.ok(own >= loss - behind, `the pictures differ: ${db2.toFixed(1)} dB; ${own.toFixed(1)} dB from the source, and ${loss.toFixed(1)} from next start`);
   }
   assert.ok(ours.raw.length <= theirs.raw.length * size + slack, `${ours.raw.length} bytes, and ${theirs.raw.length} from next start`);
   return ours;
@@ -203,9 +235,11 @@ async function sameImage(app, path, options, { db = 30, size = 1.35, slack = 400
 const accepts = { avif: { accept: 'image/avif,image/webp,*/*' }, webp: { accept: 'image/webp,*/*' }, none: {} };
 
 test('CAC-7 images of every kind, as every browser wants them', { skip, timeout: 120_000 }, async (t) => {
-  const names = ['photo.jpg', 'photo.webp', 'photo.avif', 'photo.gif', 'alpha.png', 'alpha.webp', 'gray.png', 'deep.png', 'cmyk.jpg', 'p3.jpg', 'progressive.jpg', 'small.png'];
+  const names = ['photo.jpg', 'photo.webp', 'photo.avif', 'photo.gif', 'alpha.png', 'alpha.webp', 'gray.png', 'deep.png', 'cmyk.jpg', 'p3.jpg', 'progressive.jpg', 'arithmetic.jpg', 'small.png', 'twice.jpg', 'offset.gif', 'beyond.gif', 'screenless.gif', 'monitor.gif', 'pq.avif'];
+  // Reviewed difference: in an AVIF of this pattern of colors, ours keeps 4 dB more, and takes 60% more bytes.
+  const larger = { 'arithmetic.jpg': { size: 1.6 } };
   await Promise.all(names.flatMap((name) => Object.entries(accepts).map(([kind, headers]) => t.test(`${name} for ${kind}`, async () => {
-    await sameImage('open', image(`/${name}`, { w: 256 }), { headers }, { source: files[name] });
+    await sameImage('open', image(`/${name}`, { w: 256 }), { headers }, { source: files[name], ...larger[name] });
   }))));
 });
 
@@ -218,7 +252,15 @@ test('CAC-7 the picture stands upright', { skip }, async (t) => {
 });
 
 test('CAC-7 sizes and qualities', { skip }, async () => {
-  for (const [w, q] of [[640, 50], [1080, 75], [3840, 75], [32, 75]]) await sameImage('open', image('/photo.jpg', { w, q }), { headers: accepts.webp });
+  for (const [w, q] of [[640, 1], [640, 50], [1080, 75], [3840, 75], [32, 75]]) await sameImage('open', image('/photo.jpg', { w, q }), { headers: accepts.webp });
+  // Without a format, it is a JPEG.
+  await sameImage('open', image('/photo.jpg', { q: 1 }));
+  // Reviewed difference: the AVIF encoder of sharp has tools for text, and ours has none: more
+  // bytes for a picture that is a little worse. Both are easy to read.
+  await sameImage('open', image('/text.png', { q: 50 }), { headers: accepts.avif }, { source: files['text.png'], behind: 3.5, size: 1.45 });
+  // An encoder that is too slow for this size would leave the original.
+  // Reviewed difference: such a smooth picture gets 2 dB more from ours, and half as many bytes again.
+  await sameImage('open', image('/huge.jpg', { w: 3840, q: 50 }), { headers: accepts.avif }, { size: 1.6 });
 });
 
 test('CAC-7 what is not optimized comes as it is', { skip }, async (t) => {
@@ -344,7 +386,7 @@ test('SEC-7 a source that is made to do harm does not stop the others', { skip }
   await Promise.all([...slow, ...endless]);
 });
 
-test('CAC-7 an image whose process someone ends is made again soon', { skip }, async () => {
+test('CAC-7 an image whose process someone ends is made again soon', { skip, timeout: 20_000 }, async () => {
   const [, server] = apps.open.servers;
   const answer = fetchRaw(server, image('/huge.jpg', { w: 3840 }), { headers: accepts.avif });
   let child;

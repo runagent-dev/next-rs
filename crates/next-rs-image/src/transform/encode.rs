@@ -40,6 +40,19 @@ pub(super) fn encode_jpeg(image: &Image, job: &Job) -> Result<Vec<u8>, Error> {
         encoder.set_optimize_coding(true);
     }
     encoder.set_quality(f32::from(job.quality));
+    // libvips keeps to the values that every decoder must know, and the call above does not. They matter at
+    // low qualities, where larger ones leave no color. 70 is where the tables of mozjpeg reach that limit.
+    if job.quality < 70 {
+        use mozjpeg::qtable::{AnnexK_Chroma, AnnexK_Luma, NRobidoux};
+        let (luma, chroma) = if job.mozjpeg {
+            (&NRobidoux, &NRobidoux)
+        } else {
+            (&AnnexK_Luma, &AnnexK_Chroma)
+        };
+        let quality = f32::from(job.quality);
+        encoder.set_luma_qtable(&luma.scaled(quality, quality));
+        encoder.set_chroma_qtable(&chroma.scaled(quality, quality));
+    }
     let mut encoder = encoder.start_compress(Vec::new()).map_err(encode_error)?;
     encoder.write_scanlines(pixels).map_err(encode_error)?;
     encoder.finish().map_err(encode_error)

@@ -25,7 +25,8 @@ in the memory of that process, and a file that is made to break a decoder breaks
 
 ## The codecs
 
-Chosen by a comparison with sharp 0.35.6 on 33 images at 3 widths. Versions are pinned.
+Chosen by a comparison with sharp 0.35.6 on 33 images at 3 widths. Versions are pinned. A second review
+ran unusual and harmful files through both.
 
 | | Crate | Licence |
 | --- | --- | --- |
@@ -52,7 +53,11 @@ Chosen by a comparison with sharp 0.35.6 on 33 images at 3 widths. Versions are 
 The picture is the same to the eye, but not its bytes: our encoders are not those of sharp. The ETag
 therefore differs too. `compat/server/images.test.mjs` compares the pictures and everything else.
 
-- An AVIF is 10 to 18% larger than that of sharp when nothing in it is transparent, and takes more CPU time.
+- An AVIF is larger than that of sharp for the same quality: by about 10%, and by up to 40% when the
+  image has so many pixels for each processor that our encoder has to use its fast preset. In a page of
+  text, ours is a little worse as well. Its quality setting is a fit to measurements, so single images
+  can be much smaller or larger than those of sharp.
+- A JPEG whose horizontal sampling has a factor of 3 is not optimized. Such files are rare.
 - A CMYK JPEG without a profile gets its colors from a formula that was fitted to what sharp makes.
 - An image of the app that is larger than `maximumResponseBody` gets the answer 413. `next start` never
   answers.
@@ -72,5 +77,7 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   system calls (seccomp) would close that, and is not done yet.
 - WebP, AVIF, interlaced PNG and progressive JPEG are decoded whole. A file of 38 bytes that says it has
   268 million pixels, the limit of Next.js, needs 1.8 GB for some seconds, and sharp 0.2 GB.
+  A WebP near that limit can take longer than the time limit, and then the original goes out: only
+  libwebp can shrink while it decodes, and we do not give it files from outside.
   `experimental.imgOptMaxInputPixels` lowers the limit.
 - We follow the security fixes of the codec crates ourselves (SEC-10).

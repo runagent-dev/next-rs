@@ -6,45 +6,52 @@ use super::color::to_byte;
 use super::pixels::{Image, average};
 use super::{Error, Job, encode_error, threads};
 
+/// An image with more pixels for each thread gets the fast preset of the encoder: a third of the time, and
+/// files that are 10 to 30% larger. The other preset would pass the time limit (`imgOptTimeoutInSeconds`).
+const FAST_ABOVE: usize = 500_000;
+
 /// The quantizer index at which `heifer-av1-enc` comes as near to the source as sharp does with
-/// `avif({ quality, effort: 3 })`, by PSNR and SSIM: a line through measurements at 6, 16, 31, 47,
-/// 56 and 63.
-pub(super) fn av1_quantizer(sharp_quality: f32, detail: f32) -> u8 {
-    let adjust = (22.0 * (detail + 0.5).ln() - 32.5).clamp(-30.0, 35.0);
-    to_byte(220.0 - 2.05 * sharp_quality + adjust).max(1)
+/// `avif({ quality, effort: 3 })`, by PSNR and SSIM: the least squares fit to 20 photos, drawings and
+/// pages of text at 3 widths and 4 qualities.
+fn av1_quantizer(sharp_quality: f32, detail: f32) -> u8 {
+    to_byte(197.8 - 2.124 * sharp_quality + 32.3 * (detail + 0.5).ln()).max(1)
 }
 
-/// The mean difference between neighbours, in 8-bit steps, of 10-bit luma.
-pub(super) fn detail(luma: &[u16], width: usize) -> f32 {
-    let (mut sum, mut count) = (0_u64, 0_u64);
+/// How much texture there is, which hides errors: the mean difference between neighbors, in 8-bit steps, of
+/// 10-bit luma. The edge of a letter counts no more than a difference of 8, because it hides nothing.
+fn detail(luma: &[u16], width: usize) -> f32 {
+    const MOST: u16 = 8 * 1023 / 255;
+    let sum = |a: &[u16], b: &[u16]| {
+        let differences = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b).min(MOST));
+        differences.map(u64::from).sum::<u64>()
+    };
+    let (mut total, mut count) = (0, 0);
     let mut above: Option<&[u16]> = None;
     for row in luma.chunks_exact(width.max(1)) {
-        sum += row
-            .windows(2)
-            .map(|pair| u64::from(pair[0].abs_diff(pair[1])))
-            .sum::<u64>();
-        count += row.len() as u64 - 1;
+        total += sum(row, &row[1..]);
+        count += row.len() - 1;
         if let Some(above) = above {
-            sum += row
-                .iter()
-                .zip(above)
-                .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                .sum::<u64>();
-            count += row.len() as u64;
+            total += sum(row, above);
+            count += row.len();
         }
         above = Some(row);
     }
     #[expect(clippy::cast_precision_loss, reason = "an average")]
-    let mean = sum as f32 / count.max(1) as f32;
+    let mean = total as f32 / count.max(1) as f32;
     mean * (255.0 / 1023.0)
 }
 
 pub(super) fn encode_avif(image: &Image, job: &Job) -> Result<Vec<u8>, Error> {
     // The quality Next.js gives sharp.
     let quality = (f32::from(job.quality) * 50.0 / 80.0).round().max(1.0);
+    let is_large = image.width as usize * image.height as usize > FAST_ABOVE * threads();
     let config = EncoderConfig::default()
         .with_full_range(true)
-        .with_speed(SpeedPreset::Thorough)
+        .with_speed(if is_large {
+            SpeedPreset::Fast
+        } else {
+            SpeedPreset::Thorough
+        })
         .with_threads(threads());
 
     let mut cleaned;

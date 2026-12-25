@@ -5,7 +5,7 @@ export default {
     remotePatterns: [{ protocol: 'http', hostname: '127.0.0.1', pathname: '/ok/**' }, { protocol: 'https', hostname: 'localhost' }, { protocol: 'http', hostname: 'localhost' }, { protocol: 'http', hostname: 'no-such-host.invalid' }],
     localPatterns: [{ pathname: '/**' }],
     minimumCacheTTL: 60,
-    qualities: [50, 75],
+    qualities: [1, 50, 75],
     maximumResponseBody: 3_000_000,
     dangerouslyAllowLocalIP: Boolean(process.env.LOCAL),
     dangerouslyAllowSVG: Boolean(process.env.LOCAL),

@@ -44,7 +44,7 @@ fn encode_error(error: impl fmt::Display) -> Error {
 
 /// Threads for AVIF, the only format that uses more than one. `getSharp` takes half of the processors too.
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 4))
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 8))
 }
 
 /// Makes the image that `job` describes.
@@ -56,6 +56,14 @@ pub fn transform(input: &[u8], job: &Job) -> Result<Vec<u8>, String> {
     if job.from == Format::Avif && has_mini_box(input) {
         return Err("decode: an AVIF with a mini box".into());
     }
+    // sharp takes 0 for no limit.
+    let job = &Job {
+        max_input_pixels: match job.max_input_pixels {
+            0 => u64::MAX,
+            limit => limit,
+        },
+        ..job.clone()
+    };
     let decode::Decoded {
         reduced,
         icc,

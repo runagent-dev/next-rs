@@ -87,7 +87,21 @@ describe('caches', { concurrency: 4 }, () => {
   test('RTE-1 RTE-3 an app with a pages folder has a dynamic route with the paths /404 and /500', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/both-status-slugs');
     const paths = ['/404', '/500', '/a', '/nope', '/old', '/load'];
-    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), paths.map((path) => ['GET', path]));
+    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), [...paths.map((path) => ['GET', path]), ...methods(['/404', '/500'])]);
+  });
+
+  test('RTE-1 RTE-2 RTE-3 numbers as paths of a dynamic page are no pages for errors', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/pages-status-ids');
+    const servers = await Promise.all([nextStart(app), nextRs(app)]);
+    // `/x/gone` last: the worker went round in circles.
+    await compare(t, app, servers, [...['/404', '/500', '/1', '/nope', '/x/nope', '/x/boom', '/_next/data/BUILD/500.json', '/_next/data/BUILD/404.json'].map((path) => ['GET', path]), ...methods(['/404', '/500', '/1'])]);
+    const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, '/x/gone', { signal: AbortSignal.timeout(10_000) })));
+    assert.deepEqual([b.status, b.body], [a.status, a.body]);
+  });
+
+  test('RTE-2 the page for 404 of an app with both folders', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/both-own-404');
+    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), [...['/404', '/nope', '/500', '/old'].map((path) => ['GET', path]), ...methods(['/404'])]);
   });
 
   test('CAC-1 a page of an app with its own cache handler is new after a revalidation', { skip }, async () => {

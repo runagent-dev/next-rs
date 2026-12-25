@@ -274,7 +274,7 @@ function write(ctx, out) {
     const f = o.fallback;
     const parent = byId.get(o.parentOutputId);
     if (parent === undefined) throw new Error(`next-rs: the prerender ${o.pathname} has no function ${o.parentOutputId}`);
-    if (isDynamic(parent.pathname) && isHidden(o.pathname)) continue;
+    if ((isDynamic(parent.pathname) || (hasPages && outputs.appPages.length > 0)) && isHidden(o.pathname)) continue;
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
     // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
     // its own cache, until the cache moves to the server (Phase 3).
@@ -333,7 +333,8 @@ function write(ctx, out) {
   // only when the build could make one.
   const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
   const [appNotFound, page404, error] = ['/_not-found', '/404', '/_error'].map((p) => config.basePath + p);
-  let notFound = result[appNotFound] ?? result[page404] ?? result[error];
+  // A path `/404` of a dynamic page is not the page for it.
+  let notFound = result[appNotFound] ?? (result[page404]?.route ? undefined : result[page404]) ?? result[error];
   // With a timer, or a cache handler of the app, the handler has to look at it.
   if (result[appNotFound] && !config.cacheHandler && !ownStatus.includes(page404) && prerendered['/_not-found']?.initialRevalidateSeconds === false && result[page404]?.page) {
     let headers = result[page404].page.headers;
@@ -354,7 +355,7 @@ function write(ctx, out) {
   const ownError = result[errorPath]?.kind === 'pages' && ownErrorPage ? result[errorPath] : undefined;
   // `next start` has no data for this page: it sends the page.
   const errorData = `${dataPrefix}${ctx.buildId}/500.json`;
-  if (result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };
+  if (ownError && result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };
   // Without a pages folder both addresses show it.
   if (result[appNotFound] && !hasPages) for (const at of [page404, errorPath]) if (!ownStatus.includes(at)) result[at] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');

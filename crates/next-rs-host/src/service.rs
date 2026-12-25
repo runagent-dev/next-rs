@@ -299,7 +299,8 @@ impl Service {
         };
 
         let status = resolution.status.map(StatusCode::from_u16).transpose()?;
-        let error = self.error_status(name, kind, run);
+        let route = route.unwrap_or(name);
+        let error = self.error_status(route, kind, run);
         let status = status.or(error);
         // Before `vary`, which can remove a header that the hash covers. Only the header counts here, not
         // a path that ends in `.rsc`.
@@ -317,7 +318,6 @@ impl Service {
         let may_be_action = rsc::may_be_action(request.method(), request.headers());
         let bypass = self.bypass.get(name);
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
-        let route = route.unwrap_or(name);
         let is_data = request.uri().path().contains("/_next/data/");
         if let Some(response) = refuse(&request, output, (kind, error), &headers) {
             return Ok(response);
@@ -378,7 +378,8 @@ impl Service {
 
     /// The status of a page for errors under its own address (`base-server.ts`). The data of the page
     /// for 500 is the page itself, and that of the page for 404 is data as any other. Without a pages
-    /// folder, the page for "not found" is at both addresses.
+    /// folder, the page for "not found" is at both addresses. `name` is that of the route: `/404` can also
+    /// be a path of `/[id]`, which is a page as any other.
     fn error_status(&self, name: &str, kind: Kind, run: Option<&PathBuf>) -> Option<StatusCode> {
         let is_data = name.contains("/_next/data/");
         let is_not_found = || match &self.manifest.not_found {

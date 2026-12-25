@@ -1,0 +1,1 @@
+{ "name": "pages-status-ids", "private": true, "scripts": { "build": "next build" } }

@@ -198,12 +198,6 @@ test('CAC-1 a hashed asset is immutable, equal and answers 304', { skip }, async
   }
 });
 
-test('BLD-3 image optimization says that it is missing', { skip }, async () => {
-  const response = await fetchRaw(ours, '/_next/image?url=%2Fhi.txt&w=64&q=75');
-  assert.equal(response.status, 501);
-  assert.match(response.body, /images\.unoptimized/);
-});
-
 test('CAC-1 a range outside the file is 416 with its size', { skip }, async () => {
   const [a, b] = await Promise.all([theirs, ours].map((s) => fetchRaw(s, '/hi.txt', { headers: { range: 'bytes=99-' } })));
   // `next start` renders an error page around it.

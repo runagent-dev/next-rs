@@ -1,6 +1,7 @@
 // How the server starts, restarts and stops its worker. Each test has a server of its own, so they
 // run at the same time.
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -52,6 +53,13 @@ async function crashed(server) {
   while ((await workers(server)).length > 0) {
     assert.ok(Date.now() < deadline, `the worker still runs:\n${server.log}`);
     await pause(20);
+  }
+}
+
+/** Until the app has the request for /api/hang. */
+async function isHanging(server) {
+  for (const began = Date.now(); !(await fetchRaw(server, '/api/hang?state')).body.includes('waiting'); await pause(20)) {
+    assert.ok(Date.now() - began < 20_000, `no request arrived:\n${server.log}`);
   }
 }
 
@@ -283,12 +291,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
       const codes = await Promise.all([nextStart(dir), nextRs(dir)].map(async (starting) => {
         const server = await starting;
         await fetchRaw(server, `/api/on-signal?clean=${clean}`, { method: 'POST' });
-        let first;
-        const started = new Promise((resolve) => (first = resolve));
-        const slow = fetchRaw(server, '/slow', { onChunk: () => first() }).catch(() => {});
-        await started;
+        // It never ends, so only the app can end the server before the drain timeout. A slow one can be over
+        // before the app is clean, and then `next start` decides.
+        const open = fetchRaw(server, '/api/hang').catch(() => {});
+        await isHanging(server);
         const exit = await server.stop();
-        await slow;
+        await open;
         log += `${server.log}\n`;
         return exit;
       }));
@@ -300,7 +308,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const server = await nextRs(dir);
     const first = fetchRaw(server, '/dash');
     let pid;
-    while (!pid) [pid] = await workers(server);
+    for (const began = Date.now(); !pid; [pid] = await workers(server)) assert.ok(Date.now() - began < 20_000, server.log);
     process.kill(pid, 'SIGTERM');
     const exit = server.stop();
     assert.equal((await first).status, 200, server.log);
@@ -310,7 +318,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('RUN-1 a request that never ends delays a stop only for the drain timeout', { skip }, async () => {
     const server = await nextRs(dir, { args: ['--drain-timeout', '1'] });
     const hanging = assert.rejects(fetchRaw(server, '/api/hang'));
-    while (!(await fetchRaw(server, '/api/hang?state')).body.includes('waiting')) await pause(20);
+    await isHanging(server);
     const began = Date.now();
     assert.equal(await server.stop(), STOPPED);
     await hanging;
@@ -376,14 +384,43 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.match(server.log, /lost its socket/);
   });
 
+  test('RUN-1 a replaced worker answers what is on its way to it', { skip }, async (t) => {
+    const temporary = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const server = await nextRs(dir, { env: { TMPDIR: temporary } });
+    await fetchRaw(server, '/dash');
+    const folder = join(temporary, readdirSync(temporary)[0]);
+    // An open connection that had a request before, like those of the server.
+    const name = readdirSync(folder).find((file) => file.includes('http'));
+    const connection = connect(join(folder, name));
+    t.after(() => connection.destroy());
+    const closed = once(connection, 'close').then(() => 'closed');
+    const ask = () => {
+      const answer = Promise.race([once(connection, 'data'), closed]);
+      connection.write('GET /dash HTTP/1.1\r\nhost: worker\r\n\r\n');
+      return answer.then(String);
+    };
+    assert.match(await ask(), /^HTTP\/1\.1 /);
+    await pause(100);
+    rmSync(folder, { recursive: true });
+    const all = Promise.all(Array.from({ length: 5 }, () => fetchRaw(server, '/dash')));
+    for (const end = Date.now() + 10_000; !server.log.includes('lost its socket'); await pause(5)) assert.ok(Date.now() < end, server.log);
+    // A request that the server sent before it knew, on a busy machine.
+    await pause(200);
+    assert.match(await ask(), /^HTTP\/1\.1 /);
+    assert.ok((await all).every((r) => r.status === 200), server.log);
+  });
+
   /** A server whose worker lost its socket, with a request that keeps the old worker busy. */
-  async function withoutSocket(t, busy, build = dir, args = []) {
+  async function withoutSocket(t, busy, build = dir, args = [], sign = undefined) {
     const temporary = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
     t.after(() => rmSync(temporary, { recursive: true, force: true }));
     const server = await nextRs(build, { args, env: { TMPDIR: temporary } });
     await fetchRaw(server, '/dash');
     const open = busy(server);
     await pause(100);
+    // On a busy machine the request can take longer to the worker. `sign` is what the app logs then.
+    for (const end = Date.now() + 10_000; sign && !server.log.includes(sign); await pause(20)) assert.ok(Date.now() < end, server.log);
     rmSync(join(temporary, readdirSync(temporary)[0]), { recursive: true });
     return [server, open];
   }
@@ -424,7 +461,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
 
   test('RUN-1 a worker that hangs does not stop the server from stopping', { skip }, async (t) => {
     // The old worker has more to tell than fits into the socket of the new one, which reads nothing.
-    const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/tags?n=600&size=1000&after=1500', { method: 'POST' }), dir, ['--drain-timeout', '1']);
+    const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/tags?n=600&size=1000&after=1500', { method: 'POST' }), dir, ['--drain-timeout', '1'], 'the tags wait');
     await fetchRaw(server, '/dash');
     const hangs = fetchRaw(server, '/api/spin', { method: 'POST' }).catch(() => {});
     await late;
@@ -480,6 +517,8 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const response = await fetchRaw(server, '/dash');
     assert.equal(response.status, 503);
     assert.doesNotMatch(response.body, /no-such-runtime/);
+    // The log comes through another pipe, and can be later than the answer.
+    for (const start = Date.now(); !server.log.includes('no-such-runtime') && Date.now() - start < 5000;) await pause(20);
     assert.match(server.log, /cannot start the runtime no-such-runtime/);
     assert.equal((await fetchRaw(server, '/')).status, 200);
   });

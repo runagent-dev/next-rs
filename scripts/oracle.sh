@@ -6,11 +6,12 @@
 #        scripts/oracle.sh help      this text
 # Goldens: fixtures/routes/<case>/expected.routes.json (route discovery) and
 # fixtures/analyze/<case>/expected.rendering.json (static or dynamic, from a real `next build`),
-# and fixtures/router/<case>/expected.resolve.json (what @next/routing does with each request).
+# fixtures/router/<case>/expected.resolve.json (what @next/routing does with each request)
+# and fixtures/images/<case>/expected.images.json (the rules of the image optimizer).
 # Never edit one by hand: change the fixture, then regen, and commit both. Rust tests read the
 # goldens, so `cargo test` needs no Node. The oracle runs on all fixtures at the same time.
 set -euo pipefail
-case "${1:-}" in help | -h | --help | "") sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; [[ -n ${1:-} ]]; exit ;; esac
+case "${1:-}" in help | -h | --help | "") sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [[ -n ${1:-} ]]; exit ;; esac
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 oracle="$root/compat/oracle"
 
@@ -47,6 +48,7 @@ case "$1" in
     for dir in "$root"/fixtures/routes/*/; do start "${dir}expected.routes.json" discover-routes.mjs; done
     for dir in "$root"/fixtures/analyze/*/; do start "${dir}expected.rendering.json" build-rendering.mjs; done
     for dir in "$root"/fixtures/router/*/; do start "${dir}expected.resolve.json" resolve-routes.mjs; done
+    for dir in "$root"/fixtures/images/*/; do start "${dir}expected.images.json" image-rules.mjs; done
     for n in "${!goldens[@]}"; do
       golden="${goldens[$n]}"
       if ! wait "${pids[$n]}"; then

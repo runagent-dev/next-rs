@@ -14,6 +14,27 @@ use hyper::body::{Body as HttpBody, Frame};
 use crate::body::{Body, Error};
 use crate::headers::text;
 
+/// The package `vary`, which `compression` uses: one header with everything.
+fn add_vary(headers: &mut HeaderMap) {
+    const NAME: &[u8] = b"Accept-Encoding";
+    let old: Vec<&[u8]> = headers
+        .get_all(header::VARY)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    let old = old.join(&b", "[..]);
+    let mut names = old.split(|b| *b == b',').map(<[u8]>::trim_ascii);
+    let has = names.any(|name| name == b"*" || name.eq_ignore_ascii_case(NAME));
+    let all = match (has, old.is_empty()) {
+        (true, _) => old,
+        (false, true) => NAME.to_vec(),
+        (false, false) => [&old, NAME].join(&b", "[..]),
+    };
+    if let Ok(all) = HeaderValue::from_bytes(&all) {
+        headers.insert(header::VARY, all);
+    }
+}
+
 /// A smaller body is not worth it.
 const THRESHOLD: u64 = 1024;
 
@@ -126,7 +147,7 @@ pub fn apply(
         response.status() == http::StatusCode::NO_CONTENT || response.body().is_end_stream();
     // Also when we do not compress: a cache must know that the header matters.
     let headers = response.headers_mut();
-    headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    add_vary(headers);
     let Some(coding) = coding else {
         return response;
     };

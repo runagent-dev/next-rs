@@ -183,12 +183,25 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         trusted_proxies: args.trusted_proxies,
         request_timeout: args.request_timeout,
         drain_timeout: args.drain_timeout,
+        program: own_program()?,
         worker: worker(&build, args.runtime, args.profile, args.max_heap),
     };
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(serve(&build, options))
+        .build()?;
+    let code = runtime.block_on(serve(&build, options));
+    // Without this, a question to a name server that does not answer holds the process.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    code
+}
+
+/// The file of this program. On Linux the link works also after an update replaced the file.
+fn own_program() -> std::io::Result<PathBuf> {
+    let link = PathBuf::from("/proc/self/exe");
+    if link.exists() {
+        return Ok(link);
+    }
+    std::env::current_exe()
 }
 
 /// Bun accepts the flags of V8 and ignores them.

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use next_rs_protocol::{Manifest, ManifestError, Output};
+use next_rs_protocol::{Manifest, ManifestError, Output, SCHEMA_VERSION};
 
 fn build(name: &str, version: u32, file: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -12,7 +12,7 @@ fn build(name: &str, version: u32, file: &str) -> PathBuf {
     fs::write(dir.join("files/a.txt"), "a").expect("file");
     fs::write(dir.join("secret.txt"), "s").expect("file");
     let manifest = format!(
-        r#"{{"schemaVersion":{version},"nextVersion":"16.5.3","buildId":"b","basePath":"","poweredByHeader":true,"compress":true,"validateRsc":true,"etags":true,"images":false,"notFound":{{"type":"function","kind":"pages","run":"a.txt"}},
+        r#"{{"schemaVersion":{version},"nextVersion":"16.5.3","buildId":"b","basePath":"","poweredByHeader":true,"compress":true,"validateRsc":true,"etags":true,"notFound":{{"type":"function","kind":"pages","run":"a.txt"}},
         "routing":{{}},"outputs":{{"/a":{{"type":"static","file":"{file}","contentType":"text/plain","immutable":false}},
         "/p":{{"type":"prerender","kind":"pages","readOnly":true,"bypassFor":[],"run":"a.txt"}}}}}}"#
     );
@@ -29,7 +29,7 @@ fn bld_4_a_manifest_of_another_version_is_refused_with_what_to_do() {
 
 #[test]
 fn sec_4_files_outside_the_build_are_refused() {
-    let ok = Manifest::load(&build("inside", 1, "a.txt")).expect("loads");
+    let ok = Manifest::load(&build("inside", SCHEMA_VERSION, "a.txt")).expect("loads");
     assert!(matches!(&ok.outputs["/a"], Output::Static { file, .. } if file.is_absolute()));
     assert!(matches!(
         &ok.outputs["/p"],
@@ -41,13 +41,13 @@ fn sec_4_files_outside_the_build_are_refused() {
         ("absolute", "/etc/hostname"),
         ("gone", "b.txt"),
     ] {
-        let error = Manifest::load(&build(name, 1, file)).expect_err(file);
+        let error = Manifest::load(&build(name, SCHEMA_VERSION, file)).expect_err(file);
         assert!(
             matches!(error, ManifestError::BadFile { .. }),
             "{file}: {error}"
         );
     }
-    let dir = build("link", 1, "link.txt");
+    let dir = build("link", SCHEMA_VERSION, "link.txt");
     std::os::unix::fs::symlink("../secret.txt", dir.join("files/link.txt")).expect("link");
     assert!(
         Manifest::load(&dir).is_err(),

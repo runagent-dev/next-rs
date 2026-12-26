@@ -1,3 +1,8 @@
 # Tests compare bytes. Keep LF on every platform.
 * text=auto eol=lf
 *.svg text eol=lf
+
+# Sample apps for the tests and benchmarks. GitHub leaves them out of the language stats.
+fixtures/** linguist-vendored
+bench/apps/** linguist-vendored
+compat/targets/smoke-app/** linguist-vendored

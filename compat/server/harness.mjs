@@ -23,13 +23,17 @@ export async function cleanup() {
 
 const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1' };
 
-/** A build of a copy of `fixture`, for both servers. The copy lives in the oracle, for its `next`. */
-export async function build(fixture) {
+/**
+ * A build of a copy of `fixture`, for both servers. The copy lives in the oracle, for its `next`.
+ * `prepare` can add files to it.
+ */
+export async function build(fixture, { prepare, env: more = {} } = {}) {
   if (!existsSync(binary)) throw new Error(`${binary} is missing. Run: cargo build -p next-rs-cli`);
   const dir = mkdtempSync(join(oracle, '.work-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   cpSync(join(root, fixture), dir, { recursive: true, verbatimSymlinks: true });
-  await promisify(execFile)(binary, ['build', dir], { env });
+  await prepare?.(dir);
+  await promisify(execFile)(binary, ['build', dir], { env: { ...env, ...more } });
   return dir;
 }
 
@@ -75,9 +79,9 @@ export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
 }
 
 /** One request, with the path exactly as given. Resolves with the whole response. */
-export function fetchRaw(server, path, { method = 'GET', headers = {}, body, onChunk, signal } = {}) {
+export function fetchRaw(server, path, { method = 'GET', headers = {}, body, onChunk, signal, localAddress } = {}) {
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ host: '127.0.0.1', port: server.port, path, method, agent: false, signal, headers: { host: 'app.test', ...headers } });
+    const req = httpRequest({ host: '127.0.0.1', port: server.port, path, method, agent: false, signal, localAddress, headers: { host: 'app.test', ...headers } });
     req.once('error', reject);
     req.once('response', (res) => {
       const chunks = [];

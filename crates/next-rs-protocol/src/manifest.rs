@@ -10,7 +10,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 /// The manifest version that this server reads (BLD-4).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,8 +43,67 @@ pub struct Manifest {
     /// What `res.revalidate()` sends (`previewModeId`). A secret of the server and the app.
     #[serde(default)]
     pub preview_id: Option<String>,
-    /// The app wants `next/image`, which next-rs does not have yet.
-    pub images: bool,
+    /// The settings of `next/image`. `None` when the app does without our optimizer.
+    #[serde(default)]
+    pub images: Option<ImageSettings>,
+}
+
+/// `images` of next.config, with what `imageSettings` of the adapter adds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+// Each one is a setting of next.config.
+#[allow(clippy::struct_excessive_bools)]
+pub struct ImageSettings {
+    /// `deviceSizes` and `imageSizes`
+    pub widths: Vec<u32>,
+    /// `None` allows all.
+    #[serde(default)]
+    pub qualities: Option<Vec<u8>>,
+    /// The types to make for a browser that knows them, by preference.
+    pub formats: Vec<String>,
+    /// In seconds.
+    pub minimum_cache_ttl: i64,
+    pub domains: Vec<String>,
+    pub remote_patterns: Vec<ImagePattern>,
+    /// `None` allows all.
+    #[serde(default)]
+    pub local_patterns: Option<Vec<ImagePattern>>,
+    pub maximum_redirects: u32,
+    /// The most bytes that a source may have.
+    pub maximum_response_body: u64,
+    /// In bytes. `None`: half of what the disk has free.
+    #[serde(default)]
+    pub maximum_disk_cache_size: Option<u64>,
+    /// `dangerouslyAllowLocalIP`
+    pub allow_local_ip: bool,
+    /// `dangerouslyAllowSVG`
+    pub allow_svg: bool,
+    pub content_security_policy: String,
+    pub content_disposition: String,
+    pub max_input_pixels: u64,
+    pub timeout_in_seconds: u64,
+    pub mozjpeg: bool,
+    /// How many images to make at a time.
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+    /// Whether to keep the images on disk (`experimental.isrFlushToDisk`).
+    pub keep: bool,
+}
+
+/// Which addresses may give an image. The hostname and the pathname are regular expressions.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImagePattern {
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// Only for other servers.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub port: Option<String>,
+    pub pathname: String,
+    /// The query with its `?`.
+    #[serde(default)]
+    pub search: Option<String>,
 }
 
 /// What made an output.
@@ -84,6 +143,8 @@ pub enum Output {
         #[serde(default)]
         headers: BTreeMap<String, Vec<String>>,
     },
+    /// The image optimizer of the server.
+    Image,
     Prerender {
         kind: Kind,
         /// The handler that renders it. A page without data has none.
@@ -207,6 +268,7 @@ impl Manifest {
         for (name, output) in outputs.chain([not_found]) {
             match output {
                 Output::Static { file, .. } => absolute(name, file)?,
+                Output::Image => {}
                 // The worker finds `run` itself, so it stays relative.
                 Output::Function { run, .. } => absolute(name, &mut run.clone())?,
                 Output::Prerender { run, page, .. } => {

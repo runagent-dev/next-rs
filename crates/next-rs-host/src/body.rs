@@ -63,21 +63,18 @@ impl fmt::Display for BadBody {
 
 impl std::error::Error for BadBody {}
 
-/// The body of a request, which must arrive before `deadline` (SEC-8). The response has no limit.
-pub fn request(body: Incoming, deadline: Instant) -> Body {
-    if body.is_end_stream() {
-        return empty();
+/// The body of a request.
+#[derive(Default)]
+pub struct RequestBody(Option<(Incoming, Pin<Box<Sleep>>)>);
+
+impl RequestBody {
+    /// What the client sends, which must arrive before `deadline` (SEC-8). The response has no limit.
+    pub fn new(body: Incoming, deadline: Instant) -> Self {
+        Self((!body.is_end_stream()).then(|| (body, Box::pin(sleep_until(deadline)))))
     }
-    let late = Box::pin(sleep_until(deadline));
-    Request { body, late }.boxed_unsync()
 }
 
-struct Request {
-    body: Incoming,
-    late: Pin<Box<Sleep>>,
-}
-
-impl HttpBody for Request {
+impl HttpBody for RequestBody {
     type Data = Bytes;
     type Error = Error;
 
@@ -85,18 +82,22 @@ impl HttpBody for Request {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
-        if let Poll::Ready(frame) = Pin::new(&mut self.body).poll_frame(cx) {
+        let Some((body, late)) = &mut self.0 else {
+            return Poll::Ready(None);
+        };
+        if let Poll::Ready(frame) = Pin::new(body).poll_frame(cx) {
             return Poll::Ready(frame.map(|f| f.map_err(|e| BadBody::Broken(e).into())));
         }
-        ready!(self.late.as_mut().poll(cx));
+        ready!(late.as_mut().poll(cx));
         Poll::Ready(Some(Err(BadBody::TooSlow.into())))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.0.as_ref().is_none_or(|(body, _)| body.is_end_stream())
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let body = self.0.as_ref();
+        body.map_or_else(|| SizeHint::with_exact(0), |(body, _)| body.size_hint())
     }
 }

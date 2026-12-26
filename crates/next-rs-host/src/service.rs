@@ -303,7 +303,12 @@ impl Service {
             Step::Done(resolution) => (request, resolution),
             Step::Middleware(paused) => match self.middleware(request, paused).await? {
                 Turn::Answer(response) => return Ok(response),
-                Turn::Next(request, resolution) => (request, *resolution),
+                Turn::Next(mut request, resolution) => {
+                    if resolution.external_rewrite.is_none() {
+                        forwarded::set_missing(request.headers_mut(), peer, self.settings.port);
+                    }
+                    (request, *resolution)
+                }
             },
         };
         if let Some(locale) = resolution.locale.clone() {
@@ -316,13 +321,7 @@ impl Service {
         if let Some(url) = &resolution.external_rewrite {
             // The headers of next.config do not go with it (`resolve-routes.ts`), only what the client
             // router needs.
-            let mut headers = resolution.headers;
-            let mut own = HeaderMap::new();
-            for name in [REWRITTEN_PATH, REWRITTEN_QUERY] {
-                if let Some(value) = headers.remove(name) {
-                    own.insert(name, value);
-                }
-            }
+            let own = rewritten(&resolution.headers);
             return self.external.send(request, url, own).await;
         }
         if let Some(target) = &resolution.target
@@ -471,6 +470,8 @@ impl Service {
         let bypass = self.bypass.get(name);
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
         let is_data = request.uri().path().contains("/_next/data/");
+        // No address of the client router, and `next start` does not name the page then.
+        let has_slash = request.uri().path().ends_with('/');
         if let Some(response) = refuse(&request, output, (kind, error), &headers) {
             return Ok(response);
         }
@@ -517,6 +518,9 @@ impl Service {
                 if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
+                if is_data && has_slash {
+                    response.headers_mut().remove("x-nextjs-matched-path");
+                }
                 return Ok(response);
             }
         }
@@ -533,7 +537,7 @@ impl Service {
             lists: lists.cloned().collect(),
             query,
             params,
-            names_route: is_data && route.contains('['),
+            names_route: is_data && !has_slash && route.contains('['),
         };
         self.run(request, invoke, name, route).await
     }
@@ -1115,6 +1119,16 @@ impl Service {
         response.headers_mut().remove(TAGS);
         Ok(response)
     }
+}
+
+/// The headers that tell the client router of a rewrite.
+fn rewritten(headers: &HeaderMap) -> HeaderMap {
+    let names = [REWRITTEN_PATH, REWRITTEN_QUERY].map(HeaderName::from_static);
+    let known = names.into_iter().filter_map(|name| {
+        let value = headers.get(&name)?.clone();
+        Some((name, value))
+    });
+    known.collect()
 }
 
 /// The language that `answer` found.

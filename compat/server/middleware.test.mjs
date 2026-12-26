@@ -50,7 +50,7 @@ const requests = [
   ...['/api/cookies', '/api/app-cookies'].flatMap((path) => ['cookies', 'headers'].map((name) => ['GET', path, as(name, { cookie: 'session=old; own=1' })])),
   ...['/dash', '/legacy', '/api/echo', '/static'].map((path) => ['GET', path, as('request', { 'x-secret': 'a', 'x-kept': 'b', cookie: 'c=d; e=f' })]),
   // Middleware can take the host away, for the rules after it and for the app.
-  ...['/by-host', '/dash', '/legacy', '/api/echo', '/static', '/nope'].flatMap((path) => [['GET', path], ['GET', path, as('hostless')]]),
+  ...['/by-host', '/dash', '/legacy', '/api/echo', '/static', '/nope'].flatMap((path) => [['GET', path], ['GET', path, as('hostless')], ['GET', path, as('fresh')]]),
   ['POST', '/api/echo', as('hostless', text), 'x'],
   // What a client says for us.
   ['GET', '/dash', { 'x-middleware-next': '1', 'x-middleware-rewrite': '/static', 'x-middleware-override-headers': 'x-a' }],
@@ -126,6 +126,39 @@ describe('middleware', { concurrency: 4 }, () => {
       ...['legacy', 'old/1', 'old/2', 'index', 'nope'].flatMap((page) => [['GET', `/base/_next/data/BUILD/${page}.json`], ['GET', `/base/_next/data/BUILD/${page}.json`, as('see')]]),
       ['GET', '/base/any/?do=permanent'], ['GET', '/base/any/?do=elsewhere'],
     ]);
+  });
+
+  for (const [name, base, settings] of [
+    ['', '', ''],
+    [' and a base path', '/base', "basePath: '/base', "],
+    [' and languages', '', "i18n: { locales: ['en', 'fr'], defaultLocale: 'en', localeDetection: false }, "],
+  ]) {
+    test(`SEC-2 RTE-6 data with a slash at the end${name} does not get past middleware`, { skip, concurrency: 8 }, async (t) => {
+      const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, `${settings}skipTrailingSlashRedirect: true`) });
+      const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+      const locale = settings.includes('i18n') ? ['', '/en', '/fr'] : [''];
+      const data = locale.flatMap((l) => ['/legacy', '/old/1', '/old/8', '/index', '/nope', '/dash'].map((page) => `${base}/_next/data/BUILD${l}${page}.json`));
+      // Reviewed differences for a slash at the end: with a base path, or without a language in the address, middleware
+      // in `next start` does not see the page, and lets it pass. With languages, what has no data gets other pages.
+      const isCompared = (path) => !base && (locale.length === 1 || /BUILD\/(en|fr)\/(legacy|old)/.test(path));
+      const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
+      for (const page of ['legacy', 'old/1', 'old/8', 'dash']) {
+        for (const l of locale) {
+          const { status, headers } = await fetchRaw(servers[1], `${base}/_next/data/${buildId}${l}/${page}.json/`, { headers: as('guard') });
+          assert.deepEqual([status, headers.location], [307, [`/login?from=/${page}`]], l);
+        }
+      }
+      const paths = [...data, ...data.map((path) => `${path}/`).filter(isCompared), `${base}/legacy/`, `${base}/old/1/`, `${base}/dash/`, `${base}/_next/data/other/legacy.json/`, `${base}/_next/data/BUILD/legacy/`];
+      // The first visit makes some of these pages, and the requests come in any order.
+      for (const server of servers) await Promise.all(paths.map((path) => fetchRaw(server, path.replace('BUILD', buildId), { headers: as('nothing') })));
+      await compare(t, app, servers, paths.flatMap((path) => ['guard', 'see', 'nothing'].map((action) => ['GET', path, as(action)])));
+    });
+  }
+
+  test('RTE-6 middleware of an app without a pages folder equals next start', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/app-only', { prepare: (dir) => cpSync(join(root, 'fixtures/apps/middleware/proxy.js'), join(dir, 'proxy.js')) });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    await compare(t, app, servers, ['/', '/nope'].flatMap((path) => ['headers', 'throw', 'see', 'fresh'].flatMap((name) => [['GET', path, as(name)], ['GET', `${path}?_rsc`, as(name, rsc)]])));
   });
 
   test('RTE-6 middleware of an app without an app folder equals next start', { skip, concurrency: 8 }, async (t) => {

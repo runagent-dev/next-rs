@@ -218,7 +218,7 @@ impl Router {
     #[must_use]
     pub fn start(&self, url: &Url, headers: &HeaderMap) -> Step {
         let is_rsc = self.like_next_start && headers.get("rsc").is_some_and(|v| v == "1");
-        let request = Request {
+        let mut request = Request {
             headers,
             about: About {
                 origin: url.origin(),
@@ -248,7 +248,25 @@ impl Router {
         if let Flow::Done(done) = self.apply_rules(&self.before_middleware, &mut state, &request) {
             return Step::Done(*done);
         }
+        // `handleNextDataRequest` finds the page also behind an address with a slash at the end, which
+        // stays there with `skipTrailingSlashRedirect`. Middleware must see that page.
+        if self.like_next_start && !request.about.is_data && self.has_middleware() {
+            let mut short = state.url.clone();
+            short.set_path(state.url.path().strip_suffix('/').unwrap_or_default());
+            if self.is_data_url(&short) {
+                state.url = short;
+                self.normalize_data(&mut state.url);
+                self.enter_data(&mut state);
+                request.about.is_data = true;
+            }
+        }
         if self.wants_middleware(&state.url, headers) {
+            // `handleNextDataRequest` runs before middleware, and refuses what does not end in `.json`.
+            if self.like_next_start && self.is_unknown_data(&state.url) {
+                let missing = state.url.path().to_owned();
+                state.headers.clear();
+                return Step::Done(state.done(|r| r.missing = Some(missing)));
+            }
             return Step::Middleware(Paused {
                 state,
                 about: request.about,

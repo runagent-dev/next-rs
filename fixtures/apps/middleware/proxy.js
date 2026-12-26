@@ -21,6 +21,13 @@ const actions = {
     headers.delete('x-secret');
     return NextResponse.next({ request: { headers } });
   },
+  // Without what the client sent, and without what the server says of the client.
+  fresh: () => NextResponse.next({ request: { headers: new Headers({ 'x-from-proxy': 'fresh' }) } }),
+  // As apps that check a login do.
+  guard({ nextUrl, url }) {
+    const { pathname } = nextUrl;
+    if (['/legacy', '/old', '/dash'].some((path) => pathname.startsWith(path))) return NextResponse.redirect(new URL(`/login?from=${pathname}`, url));
+  },
   hostless(request) {
     const headers = new Headers(request.headers);
     headers.delete('host');

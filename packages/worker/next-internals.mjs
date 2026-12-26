@@ -60,6 +60,9 @@ export function watchRevalidation(require, earlier, onTag) {
   };
 }
 
+/** The etag of a text, as `sendRenderResult` makes it. */
+export const etagOf = (require, text) => require('next/dist/server/lib/etag.js').generateETag(text);
+
 /** The entry of the Edge runtime: `getEdgeFunctionInfo` in server/next-server.ts, once. */
 let edgeInfo;
 function getEdgeInfo(require, distDir) {

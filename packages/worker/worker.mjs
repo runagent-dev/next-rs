@@ -21,7 +21,7 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, earlierMeta, prepare, properError, runMiddleware, watchRevalidation } from './next-internals.mjs';
+import { addTags, earlierMeta, etagOf, prepare, properError, runMiddleware, watchRevalidation } from './next-internals.mjs';
 
 const PROTOCOL = 5;
 /** `DRAINED` in the same file: says that the server, not the app, ended this process. */
@@ -187,7 +187,12 @@ async function renderError(thrown, req, res) {
   // With a function the page can be made again, and only the function knows the current version.
   if (useOwn && own.page && !own.run) return sendPage(res, own);
   const handler = (useOwn && own.run) || run;
-  if (!handler) return sendText(res, 'Internal Server Error');
+  if (!handler) {
+    // `renderError` in server/base-server.ts
+    res.setHeader('cache-control', NO_STORE);
+    res.setHeader('etag', etagOf(require, 'Internal Server Error'));
+    return sendText(res, 'Internal Server Error');
+  }
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });
 }
 

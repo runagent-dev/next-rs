@@ -50,7 +50,8 @@ as in `next start`. Files keep their address.
 
 ## Not done
 
-A WebSocket that a rewrite sends to another server does not open: we answer the request as an ordinary one.
+- Middleware in Go: `next-rs build` refuses it by name.
+- A WebSocket that a rewrite sends to another server does not open: we answer the request as an ordinary one.
 
 ## Reviewed differences from `next start`
 
@@ -60,6 +61,11 @@ A WebSocket that a rewrite sends to another server does not open: we answer the 
 - Of a body longer than `proxyClientMaxBodySize`, `next start` sends only the start to another server, also when no
   middleware reads it. We send all of it, as it streams through and takes no memory. After middleware the limit applies.
 
+- With `skipTrailingSlashRedirect`, `/_next/data/<build>/a.json/` leads to the data of `/a`. Middleware always sees `/a`
+  then. In `next start` it does not with a base path, or with languages and none in the address, so a check of the path
+  misses the page.
+- `/en/_next/data/<build>/a.json`, which no client router asks for, gives data in `next start` and 404 here.
+- A `content-type` that middleware sets does not change the type of a prerendered page. In `next start` it does.
 - A client cannot send any `x-middleware-*` header except `x-middleware-prefetch`. `next start` removes only those
   that it uses.
 - With `-H 127.0.0.1`, `next start` does not know itself by the name `localhost` that middleware sees. It sends itself

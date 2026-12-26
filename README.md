@@ -53,7 +53,8 @@ Rewrites to other servers go straight from Rust, without the worker unless middl
 
 The languages of `i18n` in next.config work: in the address, on their domains, and by the language of the browser.
 
-Not supported yet: pages and routes with the Edge runtime, which `next-rs build` refuses by name. Measurements of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
+Not supported yet: pages and routes with the Edge runtime and middleware in Go, which
+`next-rs build` refuses by name, and WebSockets through rewrites to other servers. Measurements of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
 
 The output has `.env` and `.env.production`, but not `.env.local` and `.env.production.local`, as with
 `output: 'standalone'`. `next start` reads those too, so set their variables where the server runs.

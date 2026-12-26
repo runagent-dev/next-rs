@@ -17,6 +17,14 @@ impl Router {
         self.normalize_next_data && ends && path.starts_with(&self.data_prefix())
     }
 
+    /// An address of this build's data that names no page. With a base path, `next start` lets middleware
+    /// see it.
+    pub(crate) fn is_unknown_data(&self, url: &Url) -> bool {
+        self.normalize_next_data
+            && self.base_path.is_empty()
+            && url.path().starts_with(&self.data_prefix())
+    }
+
     /// `normalizeNextDataUrl`
     pub(crate) fn normalize_data(&self, url: &mut Url) {
         let Some(page) = url.path().strip_prefix(&self.data_prefix()) else {

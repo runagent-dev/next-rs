@@ -116,7 +116,8 @@ impl Service {
         let mut response = self.proxy.send(own, address).await?;
         let Some(answer) = response.headers_mut().remove(INVOKE) else {
             // The page for an error, which is not for next.config to change.
-            if is_rsc {
+            // Without one, it is only a text.
+            if is_rsc && self.manifest.error.run.is_some() {
                 let vary = HeaderValue::from_static(VARY_RSC);
                 response.headers_mut().append(header::VARY, vary);
             }

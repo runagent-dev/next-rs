@@ -168,7 +168,12 @@ pub fn without_absent(
 
 /// Where a redirect of next.config goes (`prepareDestination`, `stringifyQuery` and `url.format`, as
 /// `resolve-routes.ts` and `router-server.ts` use them). A value cannot change the host.
-pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &Url) -> String {
+pub fn redirect(
+    template: &str,
+    groups: &Groups,
+    captures: &Captures,
+    request: (&Url, &[(String, String)]),
+) -> String {
     let change_path = without_repeated_slashes;
     prepare(template, groups, captures, request, &[], change_path)
 }
@@ -179,7 +184,7 @@ pub fn external(
     template: &str,
     groups: &Groups,
     captures: &Captures,
-    request: &Url,
+    request: (&Url, &[(String, String)]),
     lists: &[String],
 ) -> String {
     let change_path = str::to_owned;
@@ -190,7 +195,7 @@ fn prepare(
     template: &str,
     groups: &Groups,
     captures: &Captures,
-    request: &Url,
+    request: (&Url, &[(String, String)]),
     lists: &[String],
     change_path: impl Fn(&str) -> String,
 ) -> String {
@@ -212,14 +217,9 @@ fn prepare(
     let path = ascii(&change_path(parts.next().unwrap_or_default()));
     let hash = parts.next().filter(|h| !h.is_empty()).map(ascii);
 
-    let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
-    let mut query: Vec<(String, Vec<String>)> = vec![];
-    for (key, value) in &before {
-        match query.iter_mut().find(|(k, _)| k == key) {
-            Some((_, values)) => values.push(value.clone()),
-            None => query.push((key.clone(), vec![value.clone()])),
-        }
-    }
+    // The address after the rewrites so far, and the query that the client sent.
+    let (url, first) = request;
+    let mut query = lists_of(url);
     let mut own_keys = BTreeSet::new();
     for (key, value) in form_urlencoded::parse(own.unwrap_or_default().as_bytes()) {
         let value = fill(&value, Place::Anywhere);
@@ -235,7 +235,7 @@ fn prepare(
             None => query.push((key.into_owned(), filled)),
         }
     }
-    let query = stringify(&query, &before);
+    let query = stringify(&query, first);
     let mut out = fill(site, Place::Host) + &path;
     if !query.is_empty() {
         out.push('?');
@@ -246,6 +246,18 @@ fn prepare(
         out.push_str(&hash);
     }
     out
+}
+
+/// The query as `url.parse` gives it: the values of one name are together.
+fn lists_of(url: &Url) -> Vec<(String, Vec<String>)> {
+    let mut query: Vec<(String, Vec<String>)> = vec![];
+    for (key, value) in url.query_pairs().into_owned() {
+        match query.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, values)) => values.push(value),
+            None => query.push((key, vec![value])),
+        }
+    }
+    query
 }
 
 /// `stringifyQuery` (`server/server-route-utils.ts`). Only what the request had (`before`) is encoded
@@ -268,14 +280,7 @@ fn stringify(query: &[(String, Vec<String>)], before: &[(String, String)]) -> St
 /// (`proxyRequest` in `server/lib/router-utils/proxy-request.ts`).
 pub fn encode_query(to: &mut Url, request: &Url) {
     let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
-    let mut query: Vec<(String, Vec<String>)> = vec![];
-    for (key, value) in to.query_pairs().into_owned() {
-        match query.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, values)) => values.push(value),
-            None => query.push((key, vec![value])),
-        }
-    }
-    let query = stringify(&query, &before);
+    let query = stringify(&lists_of(to), &before);
     to.set_query(Some(query.as_str()).filter(|q| !q.is_empty()));
 }
 
@@ -411,8 +416,9 @@ mod tests {
             let regex = Regex::new(&format!("^{source}$")).expect("pattern");
             let groups = Groups::new(&regex.find(url.path()).expect("match"), url.path());
             let captures = Captures::from([("v".to_owned(), captured.to_owned())]);
+            let first: Vec<_> = url.query_pairs().into_owned().collect();
             assert_eq!(
-                redirect(to, &groups, &captures, &url),
+                redirect(to, &groups, &captures, (&url, &first)),
                 location,
                 "{to} {request}"
             );

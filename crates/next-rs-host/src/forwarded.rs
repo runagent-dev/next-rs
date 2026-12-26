@@ -103,11 +103,12 @@ pub fn set(headers: &mut HeaderMap, peer: SocketAddr, port: u16) {
     if let Ok(chain) = HeaderValue::from_bytes(&chain.join(&b", "[..])) {
         headers.insert(FOR, chain);
     }
-    set_missing(headers, peer, port);
+    set_missing(headers, peer, port, "localhost");
 }
 
 /// Sets those that middleware took away, as `next start` does again before the page.
-pub fn set_missing(headers: &mut HeaderMap, peer: SocketAddr, port: u16) {
+/// `own` is the name of this server, for a request without a host.
+pub fn set_missing(headers: &mut HeaderMap, peer: SocketAddr, port: u16, own: &str) {
     if !headers.contains_key(FOR)
         && let Ok(ip) = HeaderValue::from_str(&peer.ip().to_canonical().to_string())
     {
@@ -115,7 +116,9 @@ pub fn set_missing(headers: &mut HeaderMap, peer: SocketAddr, port: u16) {
     }
     if !headers.contains_key(HOST) {
         let host = headers.get(header::HOST).cloned();
-        headers.insert(HOST, host.unwrap_or(HeaderValue::from_static("localhost")));
+        if let Some(host) = host.or_else(|| HeaderValue::from_str(own).ok()) {
+            headers.insert(HOST, host);
+        }
     }
     if !headers.contains_key(PORT) {
         headers.insert(PORT, HeaderValue::from(port));

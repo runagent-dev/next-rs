@@ -106,6 +106,20 @@ test('BLD-3 middleware in Go is refused by name', () => {
   for (const runtime of ['nodejs', 'edge']) assert.deepEqual(found(runtime), []);
 });
 
+test('BLD-3 RTE-6 an address with a page in both folders is refused by name, with languages', () => {
+  const app = (pathname) => ({ id: pathname, pathname, runtime: 'nodejs' });
+  const found = (pages, appPages, prerenders = [], i18n = { locales: ['en', 'fr'] }) => unsupported({
+    outputs: { pages: pages.map(app), pagesApi: [], appPages: appPages.map(app), appRoutes: [], prerenders },
+    config: { basePath: '', i18n },
+  });
+  const reason = (path) => `${path}: is a page of the app folder and, with i18n, of the pages folder`;
+  assert.deepEqual(found(['/live', '/post/[id]'], ['/en/live', '/fr/post/[id]', '/still']), [reason('/en/live'), reason('/fr/post/[id]')]);
+  assert.deepEqual(found(['/live'], ['/[lang]/live'], [{ pathname: '/fr/live', parentOutputId: '/[lang]/live' }]), [reason('/fr/live')]);
+  assert.deepEqual(found(['/live', '/404', '/en/404'], ['/[lang]/live', '/en/other', '/404', '/_not-found']), []);
+  // Without languages the build itself refuses it.
+  assert.deepEqual(found(['/live'], ['/en/live'], [], null), []);
+});
+
 test('RTE-1 a parameter from a condition has the name that next start gives it', () => {
   // `getSafeParamName` in shared/lib/router/utils/prepare-destination.ts: only the letters of the key.
   const rule = (has, destination) => {

@@ -47,7 +47,7 @@ export function imageSettings({ images, experimental = {} }, manifest) {
 }
 
 /** What next-rs cannot run yet, as "<name>: <reason>". Refused by name, never skipped (BLD-3). */
-export function unsupported({ outputs }) {
+export function unsupported({ outputs, config = {} }) {
   const found = new Set();
   const functions = [...outputs.pages, ...outputs.pagesApi, ...outputs.appPages, ...outputs.appRoutes];
   for (const o of functions) {
@@ -57,6 +57,19 @@ export function unsupported({ outputs }) {
   }
   // Without it, a login check in middleware would be skipped.
   if (outputs.middleware?.runtime === 'go') found.add('proxy.go: is middleware in Go');
+  // With `i18n`, a page of the Pages Router has an address in each language, and the app folder can have a page
+  // there too. `next start` chooses by how the client wrote the address. We know one page for each.
+  const { locales = [] } = config.i18n ?? {};
+  const pages = [...outputs.pages, ...outputs.pagesApi, ...(outputs.staticFiles ?? []).filter((o) => o.filePath.endsWith('.html'))].map((o) => o.pathname);
+  const base = config.basePath ?? '';
+  const inside = (path) => path.slice(base.length);
+  const localized = new Set(pages.flatMap((path) => [path, ...locales.map((locale) => `${base}/${locale}${inside(path) === '/' ? '' : inside(path)}`)]));
+  const appIds = new Set([...outputs.appPages, ...outputs.appRoutes].map((o) => o.id));
+  const appPaths = [...outputs.appPages, ...outputs.appRoutes, ...(outputs.prerenders ?? []).filter((o) => appIds.has(o.parentOutputId))].map((o) => o.pathname);
+  for (const path of appPaths) {
+    const isError = /^\/(404|500|_error|_not-found)$/.test(inside(path).replace(/^\/([^/]+)(?=\/)/, (first, name) => (locales.includes(name) ? '' : first)));
+    if (locales.length > 0 && !isError && localized.has(path)) found.add(`${path}: is a page of the app folder and, with i18n, of the pages folder`);
+  }
   return [...found].sort();
 }
 

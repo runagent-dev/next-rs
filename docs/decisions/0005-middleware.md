@@ -66,6 +66,10 @@ as in `next start`. Files keep their address.
   misses the page.
 - `/en/_next/data/<build>/a.json`, which no client router asks for, gives data in `next start` and 404 here.
 - A `content-type` that middleware sets does not change the type of a prerendered page. In `next start` it does.
+- A rewrite to `/a?q=:path*` whose `:path*` is absent gives the page `q=` here, and the text `:path*` in `next start`.
+  And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
+- With `i18n`, an address such as `/en/a` can be a page of both folders. `next start` chooses by how the client wrote
+  it. `next-rs build` refuses such an app by name.
 - A client cannot send any `x-middleware-*` header except `x-middleware-prefetch`. `next start` removes only those
   that it uses.
 - With `-H 127.0.0.1`, `next start` does not know itself by the name `localhost` that middleware sees. It sends itself

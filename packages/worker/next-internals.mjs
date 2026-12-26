@@ -84,7 +84,8 @@ export async function runMiddleware(require, projectDir, manifest, { req, res, u
     // `urlQueryToSearchParams` puts the values of one name together.
     const [path, search] = url.split(/\?(.*)/s);
     const query = new URLSearchParams();
-    for (const [name, values] of Object.entries(parse(search))) for (const value of [values].flat()) query.append(name, value);
+    // All of them, as the page gets: without a word, Node stops after 1000.
+    for (const [name, values] of Object.entries(parse(search, '&', '=', { maxKeys: 0 }))) for (const value of [values].flat()) query.append(name, value);
     url = query.size > 0 ? `${path}?${query}` : path;
   }
   // `signalFromNodeResponse`: the client went away.

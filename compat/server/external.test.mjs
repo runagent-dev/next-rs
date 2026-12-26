@@ -77,6 +77,8 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
       ['GET', '/mw/a', { 'x-hostless': '1' }],
       // The client router hears of a rewrite to the servers in `clientParamParsingOrigins`.
       ...['/up/a', '/up/a?x=1', '/user/7?z=1', '/has?name=ann', '/fallback/a', '/nothing/here?a=1', '/mw/a?x=1'].map((path) => ['GET', path, { rsc: '1' }]),
+      // Middleware changes the query, and then a rule of next.config sends it to the other server.
+      ...['', '?own=a+b&src=x', '?src=a%2Fb'].flatMap((query) => [{}, { rsc: '1' }].map((headers) => ['GET', `/campaign${query}`, headers])),
       ['HEAD', '/up/gone'], ['GET', '/up/gone', { 'accept-encoding': 'gzip' }],
     ]);
   });

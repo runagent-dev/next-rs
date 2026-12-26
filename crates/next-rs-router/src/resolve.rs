@@ -42,6 +42,8 @@ pub(crate) struct Request<'a> {
 pub(crate) struct About {
     pub origin: url::Origin,
     pub is_data: bool,
+    /// `initQuery`: the query before any rewrite.
+    pub first_query: Vec<(String, String)>,
     /// A request for RSC data hears of rewrites. Holds its search.
     pub rsc: Option<String>,
     /// Middleware rewrote the query, and its answer to that wins.
@@ -125,9 +127,11 @@ fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
 fn match_route(
     rule: &Compiled,
     url: &Url,
-    headers: &HeaderMap,
+    request: &Request<'_>,
     like_next_start: bool,
 ) -> Option<Matched> {
+    let headers = request.headers;
+    let first = &request.about.first_query[..];
     let path = url.path();
     let groups = Groups::new(&rule.regex.find(path)?, path);
     let captures = check_has(&rule.has, url, headers)?;
@@ -166,7 +170,7 @@ fn match_route(
         own_query: fill(&own_query.join("&")),
         destination: to.map(|to| {
             if like_next_start && is_external(to) {
-                destination::external(to, &groups, &captures, url, &lists)
+                destination::external(to, &groups, &captures, (url, first), &lists)
             } else {
                 fill_in(to, place)
             }
@@ -179,7 +183,10 @@ fn match_route(
             .map(|(k, v)| {
                 let is_location = is_redirect && k.eq_ignore_ascii_case("location");
                 if is_location && like_next_start {
-                    return (k.clone(), destination::redirect(v, &groups, &captures, url));
+                    return (
+                        k.clone(),
+                        destination::redirect(v, &groups, &captures, (url, first)),
+                    );
                 }
                 (fill(k), fill(v))
             })
@@ -223,6 +230,7 @@ impl Router {
             about: About {
                 origin: url.origin(),
                 is_data: self.is_data_url(url),
+                first_query: url.query_pairs().into_owned().collect(),
                 rsc: is_rsc.then(|| url.query().unwrap_or_default().to_owned()),
                 keeps_query: false,
             },
@@ -397,6 +405,7 @@ impl Router {
             about: About {
                 origin: url.origin(),
                 is_data: false,
+                first_query: url.query_pairs().into_owned().collect(),
                 rsc: None,
                 keeps_query: false,
             },
@@ -408,8 +417,7 @@ impl Router {
     fn apply_rules(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
             let seen = self.seen_by(rule, state);
-            let Some(matched) = match_route(rule, &seen, request.headers, self.like_next_start)
-            else {
+            let Some(matched) = match_route(rule, &seen, request, self.like_next_start) else {
                 continue;
             };
             set_headers(&mut state.headers, &matched, self.like_next_start);
@@ -500,9 +508,7 @@ impl Router {
     /// The `afterFiles` and `fallback` loops: each rewrite is followed by a look at the outputs.
     fn apply_rewrites(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
-            let Some(matched) =
-                match_route(rule, &state.url, request.headers, self.like_next_start)
-            else {
+            let Some(matched) = match_route(rule, &state.url, request, self.like_next_start) else {
                 continue;
             };
             set_headers(&mut state.headers, &matched, self.like_next_start);
@@ -558,7 +564,7 @@ impl Router {
     ) -> impl Iterator<Item = Matched> + 'a {
         self.dynamic_routes
             .iter()
-            .filter_map(move |rule| match_route(rule, url, request.headers, self.like_next_start))
+            .filter_map(move |rule| match_route(rule, url, request, self.like_next_start))
     }
 
     /// `checkDynamicRoutes`, and the last look at dynamic routes in `resolveRoutes`.
@@ -607,7 +613,7 @@ impl Router {
                     lists: BTreeSet::new(),
                 });
             }
-            let matched = match_route(rule, url, request.headers, true)?;
+            let matched = match_route(rule, url, request, true)?;
             Some(target(url, &matched, route.to_owned()))
         })
     }
@@ -667,9 +673,7 @@ impl Router {
     /// Sets the target and the headers of `onMatch` rules (`applyOnMatchHeaders`).
     fn set_target(&self, resolution: &mut Resolution, target: Target, request: &Request<'_>) {
         for rule in &self.on_match {
-            if let Some(matched) =
-                match_route(rule, &target.url, request.headers, self.like_next_start)
-            {
+            if let Some(matched) = match_route(rule, &target.url, request, self.like_next_start) {
                 set_headers(&mut resolution.headers, &matched, self.like_next_start);
             }
         }

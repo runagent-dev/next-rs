@@ -305,7 +305,10 @@ impl Service {
                 Turn::Answer(response) => return Ok(response),
                 Turn::Next(mut request, resolution) => {
                     if resolution.external_rewrite.is_none() {
-                        forwarded::set_missing(request.headers_mut(), peer, self.settings.port);
+                        let own = &self.settings.authority;
+                        let own = own.rsplit_once(':').map_or(&**own, |(name, _)| name);
+                        let headers = request.headers_mut();
+                        forwarded::set_missing(headers, peer, self.settings.port, own);
                     }
                     (request, *resolution)
                 }
@@ -472,6 +475,9 @@ impl Service {
         let is_data = request.uri().path().contains("/_next/data/");
         // No address of the client router, and `next start` does not name the page then.
         let has_slash = request.uri().path().ends_with('/');
+        // With middleware, `answer` sets the header, and middleware can take it away.
+        let is_plain = !self.router.has_middleware() || request.headers().contains_key(DATA);
+        let is_named = is_data && !has_slash && is_plain;
         if let Some(response) = refuse(&request, output, (kind, error), &headers) {
             return Ok(response);
         }
@@ -517,7 +523,7 @@ impl Service {
                 if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
-                if is_data && has_slash {
+                if is_data && !is_named {
                     response.headers_mut().remove("x-nextjs-matched-path");
                 }
                 return Ok(response);
@@ -536,7 +542,7 @@ impl Service {
             lists: lists.cloned().collect(),
             query,
             params,
-            names_route: is_data && !has_slash && route.contains('['),
+            names_route: is_named && route.contains('['),
         };
         self.run(request, invoke, name, route).await
     }

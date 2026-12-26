@@ -713,7 +713,12 @@ async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
 /// Does what is left after the end of a worker.
 async fn clean_up(running: Running, shared: &Shared) {
     end_group(shared.config.sleep, running.group).await;
-    last_lines(running.output, LAST_WORDS).await;
+    let most = if shared.config.is_one_of_many() {
+        SLOW_READER
+    } else {
+        LAST_WORDS
+    };
+    last_lines(shared, running.output, LAST_WORDS, most).await;
 }
 
 /// The tasks that pass the output of a worker on.
@@ -725,7 +730,7 @@ struct Output {
 }
 
 /// Waits until the output of a process that ended is passed on.
-async fn last_lines(output: Output, most_quiet: Duration) {
+async fn last_lines(shared: &Shared, output: Output, most_quiet: Duration, most: Duration) {
     let Output { tasks, writing } = output;
     let begin = Instant::now();
     let mut quiet = begin;
@@ -736,7 +741,12 @@ async fn last_lines(output: Output, most_quiet: Duration) {
         }
         // A program that the worker started may keep a pipe open and write nothing. And nobody may read our
         // own output any more.
-        if now - quiet >= most_quiet || now - begin >= SLOW_READER {
+        if now - quiet >= most_quiet || now - begin >= most {
+            return;
+        }
+        // The server cannot wait any longer either.
+        let deadline = *shared.deadline.borrow();
+        if deadline.is_some_and(|at| now >= at + LAST_WORDS) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -819,7 +829,7 @@ async fn crashed(
     // Before the next start: a message of the old worker must not arrive late.
     let _ = running.messages.await;
     // What it wrote is in the pipe already. The next start does not wait long for a program that keeps it open.
-    last_lines(running.output, LAST_WORDS / 5).await;
+    last_lines(shared, running.output, LAST_WORDS / 5, LAST_WORDS).await;
     let why = format!("the worker stopped: {}", describe(exit));
     log::error(format_args!("{why}"));
     (running.heap_full.load(Ordering::Relaxed), why)
@@ -1159,7 +1169,7 @@ async fn start(
             let _ = child.kill().await;
             end_group(shared.config.sleep, group).await;
             unfinished.0 = None;
-            last_lines(output, LAST_WORDS).await;
+            last_lines(shared, output, LAST_WORDS, LAST_WORDS).await;
             Err(Failure {
                 message,
                 heap_full: heap_full.load(Ordering::Relaxed),

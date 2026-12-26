@@ -267,6 +267,13 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.ok(Math.min(...times) < 900, `${times} ms`);
     // The next line in the log is that of another app, or ours.
     assert.match(server.log, /^\[app0\] no end$/m);
+    // Nor one that goes on writing, which we do not end.
+    const { pid } = JSON.parse((await get(server, 'app0', '/api/child?writes', { method: 'POST' })).body);
+    t.after(() => process.kill(-pid, 'SIGKILL'));
+    await get(server, 'app0', '/api/crash', { method: 'POST' });
+    const began = Date.now();
+    while (server.log.split('the worker stopped').length <= 4) await pause(5);
+    assert.ok(Date.now() - began < 3000, `${Date.now() - began} ms`);
   });
 
   test('APP-2 a replaced worker that hangs ends after the drain timeout', { skip }, async (t) => {

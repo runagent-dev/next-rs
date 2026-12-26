@@ -141,6 +141,17 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal(await server.stop(), STOPPED);
   });
 
+  test('RUN-1 a log that nobody reads does not hold up the stop', { skip }, async () => {
+    const server = await nextRs(dir, { args: ['--drain-timeout', '20'] });
+    server.child.stderr.pause();
+    await fetchRaw(server, '/api/flood?errors', { method: 'POST' });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const began = Date.now();
+    await server.stop();
+    // Bun writes at once, so its worker is stuck and ends with the drain timeout, as before.
+    if (!isBun) assert.ok(Date.now() - began < 6000, `${Date.now() - began} ms`);
+  });
+
   test('RUN-1 the worker starts in the folder of the server, as relative paths in NODE_OPTIONS need', { skip: skip || (isBun && 'Bun does not read NODE_OPTIONS') }, async () => {
     // The harness starts the server in the root of the repository.
     const server = await nextRs(dir, { env: { NODE_OPTIONS: '--require=./package.json' } });

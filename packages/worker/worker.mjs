@@ -297,7 +297,9 @@ async function drain() {
   if (isOneOfMany && handled && process.env.NEXT_MANUAL_SIG_HANDLE) return;
   // Node writes to a full pipe later, and the exit does not wait for that.
   const written = [process.stdout, process.stderr].map((out) => out.writableLength > 0 && new Promise((resolve) => out.write('', resolve)));
-  await Promise.all(written);
+  // A reader that is stuck holds up only an exit that has time: `next start` does not wait at all.
+  const most = new Promise((resolve) => setTimeout(resolve, isOneOfMany ? 5000 : 1000));
+  await Promise.race([Promise.all(written), most]);
   process.exit(DRAINED);
 }
 

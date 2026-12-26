@@ -1,9 +1,9 @@
 // Middleware (`proxy.ts`, `middleware.ts`) against `next start`. In the fixture a request says what the
 // middleware does, with the header `x-do` or the parameter `do`.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, root, skip } from './harness.mjs';
@@ -130,6 +130,52 @@ describe('middleware', { concurrency: 4 }, () => {
     const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
     const paths = ['/', '/nope', '/404', '/500', '/_next/data/BUILD/index.json', '/_next/data/BUILD/nope.json', '/_next/data/BUILD/404.json', '/_next/data/BUILD/500.json'];
     await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ['HEAD', path], ...['headers', 'status', 'throw', 'see'].map((name) => ['GET', path, as(name)])]));
+  });
+
+  test('RTE-1 RTE-6 an intercepting route behind middleware and a parameter equals next start', { skip, concurrency: 8 }, async (t) => {
+    const files = {
+      'proxy.js': `import { NextResponse } from 'next/server';
+export function proxy({ nextUrl }) {
+  if (nextUrl.pathname.startsWith('/en')) return;
+  nextUrl.pathname = '/en' + nextUrl.pathname;
+  return NextResponse.rewrite(nextUrl);
+}
+export const config = { matcher: ['/((?!_next).*)'] };`,
+      'app/[lang]/layout.jsx': 'export default ({ children, modal }) => <><div>{children}</div><div>{modal}</div></>;',
+      'app/[lang]/page.jsx': 'export default () => <p>list</p>;',
+      'app/[lang]/@modal/default.jsx': 'export default () => null;',
+      'app/[lang]/[user]/p/[id]/page.jsx': 'export default async ({ params }) => <p>page {JSON.stringify(await params)}</p>;',
+      'app/[lang]/@modal/(.)[user]/p/[id]/page.jsx': 'export default async ({ params }) => <p>modal {JSON.stringify(await params)}</p>;',
+      'app/[lang]/more/[...rest]/page.jsx': 'export default async ({ params }) => <p>page {JSON.stringify(await params)}</p>;',
+      'app/[lang]/@modal/(.)more/[...rest]/page.jsx': 'export default async ({ params }) => <p>modal {JSON.stringify(await params)}</p>;',
+    };
+    const app = await build('fixtures/apps/app-only', { prepare: (dir) => {
+      rmSync(join(dir, 'app'), { recursive: true });
+      const all = { ...files, 'app/layout.jsx': 'export default ({ children }) => <html><body>{children}</body></html>;' };
+      for (const [file, content] of Object.entries(all)) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true });
+        writeFileSync(join(dir, file), content);
+      }
+    } });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    const prefetch = { 'next-router-prefetch': '1', 'next-router-segment-prefetch': '/_tree' };
+    const requests = [];
+    for (const path of ['/', '/ann/p/1', '/en/ann/p/1', '/a%20b/p/%C3%A9', '/more/a/b']) {
+      requests.push(['GET', path], ['GET', path, { 'next-url': '/en' }]);
+      for (const from of ['/en', '/en/x', '/', undefined]) {
+        for (const more of [{}, prefetch]) {
+          const headers = { ...rsc, ...more, ...(from && { 'next-url': from }) };
+          // The address with the hash of these headers, which shows the page.
+          const { headers: { location } } = await fetchRaw(servers[0], path, { headers });
+          requests.push(['GET', path, headers], ['GET', location?.[0] ?? `${path}?_rsc`, headers]);
+        }
+      }
+    }
+    const list = requests.find(([, path, headers]) => path.startsWith('/ann/p/1?') && headers['next-url'] === '/en');
+    assert.match((await fetchRaw(servers[1], list[1], { headers: { ...list[2], 'accept-encoding': 'identity' } })).body, /modal .*ann/);
+    await compare(t, app, servers, requests);
+    // Reviewed difference: `next start` fails with 500 when middleware rewrites to a path that nobody can decode.
+    assert.equal((await fetchRaw(servers[1], '/%2/p/1')).status, 400);
   });
 
   test('RTE-6 middleware that sees addresses as they are equals next start', { skip, concurrency: 8 }, async (t) => {

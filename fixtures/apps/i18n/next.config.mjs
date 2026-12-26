@@ -14,7 +14,10 @@ export default {
     ],
   },
   rewrites: async () => ({
-    beforeFiles: [{ source: '/first', destination: '/about' }],
+    beforeFiles: [
+      { source: '/first', destination: '/about' },
+      { source: '/:locale/rest/:path*', destination: '/api/:path*', locale: false },
+    ],
     afterFiles: [
       { source: '/seen/:id', destination: '/post/:id' },
       { source: '/to-live', destination: '/live?from=rule' },

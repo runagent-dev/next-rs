@@ -24,7 +24,7 @@ const write = (files) => (dir) => {
 const pages = ['', '/about', '/live?a=1&b=2', '/timed', '/post/one', '/post/plain', '/post/new', '/post/none', '/post/deux%20%C3%A9', '/only/a', '/only/b', '/only/c', '/fb/x', '/any', '/any/a/b?x=1', '/index/about', '/nope', '/404', '/500', '/_error', '/live?gone=1', '/live?move=/about', '/live?boom=1'];
 const locales = ['', '/en', '/fr', '/nl-NL', '/nl', '/de', '/FR', '/nl-nl'];
 const everywhere = locales.flatMap((locale) => pages.map((page) => `${locale}${page}` || '/').map((path) => path.replace(/^\?/, '/?')));
-const rules = ['/first', '/seen/one', '/to-live?q=1', '/raw/one', '/xx/raw/one', '/plain', '/file', '/hello?a=1', '/late/a/b', '/old', '/old/7?a=1', '/vieux', '/out'];
+const rules = ['/first', '/rest/hello', '/rest/7?a=1', '/rest/nope', '/seen/one', '/to-live?q=1', '/raw/one', '/xx/raw/one', '/plain', '/file', '/hello?a=1', '/late/a/b', '/old', '/old/7?a=1', '/vieux', '/out'];
 const ruled = ['', '/en', '/fr', '/nl-NL', '/nl', '/DE'].flatMap((locale) => rules.map((rule) => locale + rule));
 const others = [
   '/x.txt', '/en/x.txt', '/EN/x.txt', '/fr/x.txt', '/de/x.txt', '/fr/y.txt', '/y.txt', '/en/fr/y.txt', '/nl/z.txt', '/api/hello', '/en/api/hello', '/fr/api/hello', '/api/7?a=1', '/fr/api/7', '/en/_next/static/nope.js', '/_next/static/nope.js', '/fr/_next/static/nope.js', '/_next/nope', '/_next/image', '/en/_next/image', '/fr/_next/image', '/de/_next/image',

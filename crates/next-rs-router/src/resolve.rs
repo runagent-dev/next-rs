@@ -286,7 +286,11 @@ impl Router {
             return *done;
         }
         let dynamic = |url: &Url| match (&self.i18n, &state.locale) {
-            (Some(i18n), Some(asked)) => self.dynamic_of(i18n, asked, url, request),
+            // `checkTrue` looks at all again: `check_fs` leaves the API out after a locale.
+            (Some(i18n), Some(asked)) => {
+                let exact = self.exact_of(i18n, asked, url, request);
+                exact.or_else(|| self.dynamic_of(i18n, asked, url, request))
+            }
             _ => self.dynamic(url, request, None),
         };
         let target = if self.like_next_start {

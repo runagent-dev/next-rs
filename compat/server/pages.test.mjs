@@ -40,7 +40,7 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
   test('BLD-1 RTE-3 an app of static pages, built by its own build script, equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-static');
     // `/made` exists only when the script of the app ran, not just `next build`.
-    const paths = ['/', '/?a=1', '/made', '/index', '/nope', '/boom', '/500', '/_next/static/nope.js', '/cdn/_next/static/nope.js', '/_next/static/service-worker/sw.js', '/_next/image?url=%2Fa.png&w=64&q=75'];
+    const paths = ['/', '/?a=1', '/made', '/word/a', '/word/%C3%A9', '/word/%2', '/word/%ff', '/word/%zz', '/word/a%', '/index', '/nope', '/boom', '/500', '/_next/static/nope.js', '/cdn/_next/static/nope.js', '/_next/static/service-worker/sw.js', '/_next/image?url=%2Fa.png&w=64&q=75'];
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
     assert.match((await fetchRaw(servers[1], '/made')).body, /made by the build script/);

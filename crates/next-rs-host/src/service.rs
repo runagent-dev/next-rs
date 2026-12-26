@@ -478,8 +478,13 @@ impl Service {
         } else {
             page
         };
+        let params = self.params(route, &target.url_pathname);
+        // A path that is not UTF-8 is an error of the client, also for a page that is only a file.
+        let is_text = !matches!(params, Some(Err(_)));
+        let run = run.or(self.manifest.error.run.as_ref().filter(|_| !is_text));
         // Without a function, the page of the build is the only answer.
         if let Some(page) = variant
+            && is_text
             && (run.is_none()
                 || (readable
                     && !must_run
@@ -517,9 +522,20 @@ impl Service {
             headers,
             lists: lists.cloned().collect(),
             query,
-            params: self.params(route, &target.url_pathname),
+            params,
             names_route: is_data && route.contains('['),
         };
+        self.run(request, invoke, name, route).await
+    }
+
+    /// Lets the worker answer with the output `name` of `route`.
+    async fn run(
+        &self,
+        request: Request<RequestBody>,
+        invoke: Invoke<'_>,
+        name: &str,
+        route: &str,
+    ) -> Result<Response<Body>, Error> {
         let names_route = invoke.names_route;
         let mut response = if self.is_revalidation(request.headers()) {
             self.replace(Some(name), request, invoke).await?

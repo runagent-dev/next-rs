@@ -58,4 +58,5 @@ A WebSocket that a rewrite sends to another server does not open: we answer the 
   that it uses.
 - With `-H 127.0.0.1`, `next start` does not know itself by the name `localhost` that middleware sees. It sends itself
   a request for each rewrite, and middleware runs again. We rewrite in place.
+- When middleware rewrites to a path that nobody can decode, such as `/en/%2`, `next start` answers 500. We answer 400.
 - Of a body that is too long, `next start` drops the whole chunk that goes over the limit. We keep what fits.

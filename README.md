@@ -3,7 +3,7 @@
 # next-rs
 
 A Rust host for Next.js apps. The goal: run existing apps with far less memory and CPU. Status:
-Phase 1 (drop-in server), not ready for production. See [the PRD](docs/prd.md).
+Phase 2 (many apps on one server), not ready for production. See [the PRD](docs/prd.md).
 
 ## Try it
 
@@ -18,6 +18,27 @@ target/release/next-rs start path/to/app/.next-rs # replaces `next start`
 Rust sends static files and prerendered pages. The original Next.js handlers render the rest in a
 Node process that starts on the first request that needs it. With `--runtime bun` they run on Bun:
 more requests per second, but [more memory and some differences](docs/testing.md#the-worker-on-bun).
+
+### Many apps on one server
+
+```toml
+# next-rs.toml
+[server]
+listen = "0.0.0.0:3000"
+admin_socket = "admin.sock"
+
+[[apps]]
+name = "shop"
+build = "/srv/shop/.next-rs"
+hosts = ["shop.example.com"]
+env_file = "shop.env"
+```
+
+`next-rs serve -c next-rs.toml` finds the app by the host name. An app that nobody uses for 10 minutes sleeps: its
+worker ends, its files and prerendered pages still work, and the next request that needs the worker starts it again.
+`next-rs status` shows what each app does and uses. An app with timers of its own needs `always_on = true`
+([decision](docs/decisions/0004-many-apps.md)). With 20 small apps of which 2 are in use, next-rs needed 10% of the
+memory of 20 times `next start` ([measurements and limits](bench/results/many.md)).
 
 `next/image` works without sharp and without a worker: Rust makes the images, each in a process
 of its own ([decision](docs/decisions/0003-image-optimizer.md),

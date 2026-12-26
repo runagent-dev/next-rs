@@ -130,14 +130,17 @@ describe('many apps', { concurrency: 4 }, () => {
 
   test('APP-2 a stream that has begun keeps the app awake', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
+    const gone = new AbortController();
     let begun;
     const started = new Promise((resolve) => (begun = resolve));
-    const slow = get(server, 'app0', '/slow', { onChunk: () => begun() });
+    const open = get(server, 'app0', '/api/stream', { method: 'POST', signal: gone.signal, onChunk: () => begun() }).catch(() => {});
     await started;
-    await pause(500);
-    const [{ state, activeRequests }] = (await server.status()).apps;
-    assert.deepEqual([state, activeRequests], ['ready', 1]);
-    assert.match((await slow).body, /late content/);
+    await pause(600);
+    const [{ state, activeRequests, wakes }] = (await server.status()).apps;
+    assert.deepEqual([state, activeRequests, wakes], ['ready', 1, 1]);
+    gone.abort();
+    await open;
+    await until(server, 'app0', (app) => app.state === 'asleep');
   });
 
   test('APP-2 an app hears SIGTERM before it sleeps, as before a stop', { skip }, async (t) => {

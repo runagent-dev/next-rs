@@ -24,7 +24,9 @@ use std::time::Duration;
 use next_rs_protocol::control::{
     self, DRAINED, FromWorker, MAX_MESSAGE, OLDEST_VERSION, PROTOCOL_VERSION, Tag, ToWorker,
 };
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{
+    Pid, Signal, WaitOptions, kill_process_group, test_kill_process_group, waitpgid,
+};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
@@ -513,7 +515,8 @@ struct Running {
     tags: u64,
     messages: JoinHandle<()>,
     heap_full: Arc<AtomicBool>,
-    stderr: Option<JoinHandle<()>>,
+    /// The tasks that pass its output on.
+    output: Vec<JoinHandle<()>>,
 }
 
 /// Why a start failed.
@@ -684,18 +687,46 @@ fn ended_by_signal(
 /// it, and a worker that drains closes the connections where it sees none.
 async fn replace(running: Running, shared: Arc<Shared>, stop: CancellationToken) {
     let _ = timeout(LAST_REQUESTS, stop.cancelled()).await;
-    let group = running.group;
-    drain(running, &shared, shared.config.sleep.drain()).await;
-    end_group(&shared, group).await;
+    let most = shared.config.sleep.drain();
+    finish(running, &shared, most).await;
 }
 
 /// How long the programs that a worker started get to end.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
+/// Ends the worker after its work, or after `most`.
+async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
+    drain(&mut running, shared, most).await;
+    clean_up(running, shared).await;
+}
+
+/// Does what is left after the end of a worker.
+async fn clean_up(running: Running, shared: &Shared) {
+    end_group(shared.config.sleep, running.group).await;
+    last_lines(running.output).await;
+}
+
+/// Waits until the output of a process that ended is passed on.
+async fn last_lines(output: Vec<JoinHandle<()>>) {
+    let all = async {
+        for task in output {
+            let _ = task.await;
+        }
+    };
+    // Bounded, because a program that the worker started may keep a pipe open.
+    let _ = timeout(LAST_WORDS, all).await;
+}
+
+/// Notes the end of the processes of `group` that are our children. Those that lost their parent are, when
+/// the server is the first process of a container. Until then they still count as a part of the group.
+fn reap(group: Pid) {
+    while let Ok(Some(_)) = waitpgid(group, WaitOptions::NOHANG) {}
+}
+
 /// Ends what a worker started and left behind. An app that sleeps and wakes would collect such programs.
 /// Under `next start` they go on, so with `Sleep::Never` they do here too.
-async fn end_group(shared: &Shared, group: Option<Pid>) {
-    let Some(group) = group.filter(|_| shared.config.sleep != Sleep::Never) else {
+async fn end_group(sleep: Sleep, group: Option<Pid>) {
+    let Some(group) = group.filter(|_| sleep != Sleep::Never) else {
         return;
     };
     // The number stays taken as long as one process of the group is there.
@@ -703,10 +734,16 @@ async fn end_group(shared: &Shared, group: Option<Pid>) {
         return;
     }
     let end = Instant::now() + LAST_WORDS;
-    while test_kill_process_group(group).is_ok() {
-        if Instant::now() >= end {
-            let _ = kill_process_group(group, Signal::KILL);
+    let mut is_killed = false;
+    loop {
+        reap(group);
+        // After the kill, only one that hangs in the system can still be there.
+        if test_kill_process_group(group).is_err() || Instant::now() >= end + LAST_WORDS / 2 {
             return;
+        }
+        if Instant::now() >= end && !is_killed {
+            is_killed = true;
+            let _ = kill_process_group(group, Signal::KILL);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -737,9 +774,8 @@ async fn retire(mut running: Running, shared: Arc<Shared>) {
     let signal = name.to_owned();
     // An error means that the worker is gone; its exit comes next.
     let _ = running.control.send(ToWorker::Signal { signal });
-    let group = running.group;
-    drain(running, &shared, shared.config.sleep.drain()).await;
-    end_group(&shared, group).await;
+    let most = shared.config.sleep.drain();
+    finish(running, &shared, most).await;
     shared.draining.fetch_sub(1, Ordering::Relaxed);
 }
 
@@ -756,10 +792,7 @@ async fn crashed(
     });
     // Before the next start: a message of the old worker must not arrive late.
     let _ = running.messages.await;
-    if let Some(stderr) = running.stderr {
-        // Bounded, because a child of the worker may keep the pipe open.
-        let _ = timeout(Duration::from_secs(1), stderr).await;
-    }
+    last_lines(running.output).await;
     let why = format!("the worker stopped: {}", describe(exit));
     log::error(format_args!("{why}"));
     (running.heap_full.load(Ordering::Relaxed), why)
@@ -848,9 +881,7 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     }
                     End::Stop => {
                         set(&shared, State::Closed);
-                        let group = running.group;
-                        drain(running, &shared, None).await;
-                        end_group(&shared, group).await;
+                        finish(running, &shared, None).await;
                         break;
                     }
                 };
@@ -858,12 +889,12 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     set(&shared, State::Closed);
                     let after = AfterSignal::Exited(code);
                     shared.after_signal.send_replace(Some(after));
-                    end_group(&shared, running.group).await;
+                    clean_up(running, &shared).await;
                     break;
                 }
                 let (shared, group) = (Arc::clone(&shared), running.group);
                 let crash = crashed(&shared, running, exit).await;
-                replaced.spawn(async move { end_group(&shared, group).await });
+                replaced.spawn(async move { end_group(shared.config.sleep, group).await });
                 crash
             }
             Err(failure) if failure.stopped && !was_stopped => {
@@ -971,8 +1002,7 @@ fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> 
         .kill_on_drop(true);
     if config.is_one_of_many() {
         command
-            // Our variables win over the `.env` files of the app exactly as they are.
-            .arg("exact-env")
+            .arg("one-of-many")
             // Bun reads `.env` where it starts, and the folder of the server can have one with its secrets
             // (SEC-1). This folder has none; the worker reads those of the app itself.
             .current_dir(&config.build);
@@ -1046,14 +1076,17 @@ async fn start(
     let mut unfinished = Unfinished::new(config, group);
     let heap_full = Arc::new(AtomicBool::new(false));
     let label = log::label(&config.name);
+    let mut output = vec![];
     if let Some(pipe) = child.stdout.take() {
         let out = tokio::io::stdout();
-        tokio::spawn(forward(pipe, out, label.clone(), Arc::default()));
+        let task = forward(pipe, out, label.clone(), Arc::default());
+        output.push(tokio::spawn(task));
     }
-    let stderr = child.stderr.take().map(|pipe| {
+    if let Some(pipe) = child.stderr.take() {
         let out = tokio::io::stderr();
-        tokio::spawn(forward(pipe, out, label, Arc::clone(&heap_full)))
-    });
+        let task = forward(pipe, out, label, Arc::clone(&heap_full));
+        output.push(tokio::spawn(task));
+    }
 
     let handshake = shake_hands(shared, &listener, generation);
     let mut stopped = false;
@@ -1088,16 +1121,14 @@ async fn start(
                 tags,
                 messages: listen(shared, reader, generation),
                 heap_full,
-                stderr,
+                output,
             })
         }
         Err(message) => {
             let _ = child.kill().await;
-            end_group(shared, group).await;
+            end_group(shared.config.sleep, group).await;
             unfinished.0 = None;
-            if let Some(stderr) = stderr {
-                let _ = timeout(Duration::from_secs(1), stderr).await;
-            }
+            last_lines(output).await;
             Err(Failure {
                 message,
                 heap_full: heap_full.load(Ordering::Relaxed),
@@ -1134,6 +1165,7 @@ async fn forward(
             line.extend_from_slice(label.as_bytes());
         }
     }
+    let _ = out.flush().await;
 }
 
 /// Handles the messages of a ready worker until it closes the socket.
@@ -1212,12 +1244,12 @@ async fn send(writer: &mut OwnedWriteHalf, message: &ToWorker) -> io::Result<()>
 }
 
 /// Ends the worker after its work. Kills it when the server cannot wait any longer, or after `most`.
-async fn drain(mut running: Running, shared: &Shared, most: Option<Duration>) {
+async fn drain(running: &mut Running, shared: &Shared, most: Option<Duration>) {
     if let Some(alive) = &running.alive {
         alive.look();
     }
     let mut signal = shared.signal.subscribe();
-    pass_signal(&mut running, shared);
+    pass_signal(running, shared);
     // An error means that the worker is gone already.
     let _ = running.control.send(ToWorker::Drain);
     let mut deadline = shared.deadline.subscribe();
@@ -1257,7 +1289,7 @@ async fn drain(mut running: Running, shared: &Shared, most: Option<Duration>) {
                 let _ = running.child.kill().await;
                 return;
             }
-            Ok(()) = signal.changed() => pass_signal(&mut running, shared),
+            Ok(()) = signal.changed() => pass_signal(running, shared),
         }
     }
 }
@@ -1310,5 +1342,30 @@ mod tests {
         revalidated(&shared, tag(6000.0), 1);
         assert_eq!(*shared.late_tag.borrow(), 2);
         assert_eq!(tags_after(&shared, 1, 2), (2, vec![tag(6000.0)]));
+    }
+
+    #[tokio::test]
+    async fn app_2_what_an_app_leaves_behind_is_gone_also_when_the_server_is_the_first_process() {
+        // As in a container without an init: orphans become our children.
+        let own = rustix::process::getpid();
+        rustix::process::set_child_subreaper(Some(own)).expect("allowed");
+        for (script, most) in [
+            ("sleep 100 & sleep 100 &", LAST_WORDS / 2),
+            // This one ignores SIGTERM.
+            ("trap '' TERM; sleep 100 &", LAST_WORDS * 2),
+        ] {
+            let mut child = Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .spawn()
+                .expect("starts");
+            let group = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?));
+            child.wait().await.expect("ends");
+            let begin = Instant::now();
+            end_group(Sleep::AlwaysOn { drain: LAST_WORDS }, group).await;
+            assert!(begin.elapsed() < most, "{script}: {:?}", begin.elapsed());
+            let left = test_kill_process_group(group.expect("a process"));
+            assert!(left.is_err(), "{script}");
+        }
     }
 }

@@ -149,7 +149,8 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('APP-2 what a worker started ends with it', { skip }, async (t) => {
-    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
+    // Long enough to look at the program before the app sleeps, also on a busy machine.
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '1s' } });
     const child = async () => JSON.parse((await get(server, 'app0', '/api/child', { method: 'POST' })).body).pid;
     const first = await child();
     assert.ok(isAlive(first));
@@ -189,6 +190,24 @@ describe('many apps', { concurrency: 4 }, () => {
     // The kernel needs a moment after the signal.
     await pause(100);
     assert.deepEqual([isAlive(pid), isAlive(child)], [false, false]);
+  });
+
+  test('APP-2 the last lines of an app are in the log when the server stops', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 4));
+    for (let i = 0; i < 4; i++) await get(server, `app${i}`, '/api/on-signal?lines=700', { method: 'POST' });
+    await server.stop();
+    for (let i = 0; i < 4; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, 700, `app${i}`);
+  });
+
+  test('RUN-1 with NEXT_MANUAL_SIG_HANDLE an app of many has the drain timeout to end itself', { skip }, async (t) => {
+    const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
+    const server = await nextRsServe(copies(t, 2, (i) => ({ env, idle_timeout: i ? '10m' : '300ms' })));
+    for (const app of ['app0', 'app1']) await get(server, app, '/api/on-signal?clean=700', { method: 'POST' });
+    await until(server, 'app0', (app) => app.state === 'asleep');
+    assert.match(server.log, /\[app0\] the app is clean/);
+    // One app does not decide when the server stops, nor how.
+    assert.equal(await server.stop(), 143);
+    assert.match(server.log, /\[app1\] the app is clean/);
   });
 
   test('APP-2 a replaced worker that hangs ends after the drain timeout', { skip }, async (t) => {

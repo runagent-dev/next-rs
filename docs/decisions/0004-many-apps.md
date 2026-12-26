@@ -20,7 +20,7 @@ does not name an app. So each app gets a second listener, at `127.0.0.1` (and `:
 Only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`, then its `env_file`. `start` still passes everything on,
 because there the environment is that of the app. An `env_file` reads as a `.env` file of Next.js, but a `$` stays
 a `$` and a line that is no variable is an error. These variables win over the `.env` files of the app, exactly as
-they are.
+they are. A relative path in one, such as in `NODE_OPTIONS`, starts at the build folder of the app.
 
 ## When an app sleeps
 
@@ -43,6 +43,14 @@ risks of the PRD name it as the fallback for Phase 2.
 Programs that a worker started end with it: they get SIGTERM, and SIGKILL after a second. Otherwise each sleep
 could leave some behind. When the server stops before a worker is ready, they get SIGKILL
 at once. A program in a process group of its own (`detached: true`) goes on.
+
+An app that sets `NEXT_MANUAL_SIG_HANDLE` in its `env_file` ends its worker itself, as under `next start`, and has
+`drain_timeout` for that. It does not decide when the server stops. Without the variable, a handler for SIGTERM is
+called but not waited for when it is asynchronous. That is so under `start` too.
+
+In a container the server can be the first process. It then also notes the end of the programs that a worker left
+behind, but not of those in a process group of their own: for these, run the container with an init
+(`docker run --init`).
 
 While the server stops, the private addresses stay open until all workers have ended, so that open answers and
 background work can still get files and pages of their own app that need no worker.

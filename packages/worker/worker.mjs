@@ -1,9 +1,10 @@
 // Runs the built Next.js handlers of one app. The next-rs server starts it, on Node or Bun:
 //
-//   node worker.mjs <build-dir> <http-socket> <control-socket> [exact-env]
+//   node worker.mjs <build-dir> <http-socket> <control-socket> [one-of-many]
 //
-// With `exact-env`, the variables of this process stay as they are. Otherwise a `$NAME` in one that a .env
-// file of the app has too becomes a value, as under `next start`.
+// With `one-of-many`, the server has other apps too. Then the variables of this process stay as they are,
+// where otherwise a `$NAME` in one that a .env file of the app has too becomes a value, as under `next start`.
+// And with NEXT_MANUAL_SIG_HANDLE the app ends its worker, and only that, within the drain timeout.
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
@@ -62,7 +63,8 @@ const projectDir = join(files, manifest.projectDir);
 // Handlers find their manifests from the working directory, as under `next start`.
 process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
-const given = process.argv[5] === 'exact-env' ? { ...process.env } : {};
+const isOneOfMany = process.argv[5] === 'one-of-many';
+const given = isOneOfMany ? { ...process.env } : {};
 createRequire(import.meta.url)('./env/index.cjs').loadEnvConfig(projectDir, false, { info() {}, error: console.error });
 Object.assign(process.env, given);
 
@@ -279,6 +281,8 @@ async function drain() {
   // Before the background work, which a handler of the app may add to.
   await handled;
   while (background.size > 0) await Promise.all(background);
+  // Without a handler of the app for the signal, there is nothing to wait for.
+  if (isOneOfMany && handled && process.env.NEXT_MANUAL_SIG_HANDLE) return;
   process.exit(DRAINED);
 }
 

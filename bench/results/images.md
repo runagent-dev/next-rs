@@ -36,7 +36,9 @@ empty cache. 3 runs in turns; the median and the range. Raw numbers:
   ([images-b637b12.json](images-b637b12.json)), but its files of photos are about 11% larger.
 - An AVIF of these noisy pictures has 36% more bytes. Photos have fewer than those of
   `next start` (below).
-- Here an image that is made takes longer to arrive in the other formats too: 41% for WebP, 34% for JPEG.
+- An image that is made arrived later in the other formats too: 41% for WebP, 34% for JPEG. The processes that make
+  images give way to all other work of the machine (`nice 10`), and it was busier than in the run before, where
+  WebP arrived 9% sooner than from `next start` with the same code for WebP.
 - A JPEG takes 22% more CPU time. Only browsers without WebP get one.
 
 Next.js makes an image in the process of the app and keeps the memory. We make it in a process that ends.

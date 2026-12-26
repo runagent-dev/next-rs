@@ -7,8 +7,9 @@ use super::pixels::{Image, average};
 use super::{Error, Job, encode_error};
 
 /// An image with more pixels for each thread gets the fast preset of the encoder: a third of the time, and
-/// files of photos that are about 11% larger. The other preset took up to 6.5 s of processor time for a
-/// million pixels (`bench/avif.mjs`), of the 42 s that `Job::processor_seconds` gives each thread.
+/// files of photos that are about 11% larger. For a million pixels the other preset took up to 6.5 s of
+/// processor time for photos (`bench/avif.mjs`) and 7.5 s for noise, of the 42 s that
+/// `Job::processor_seconds` gives each thread.
 const FAST_ABOVE: usize = 1_000_000;
 
 /// The quantizer index at which `heifer-av1-enc` comes as near to the source as sharp does with
@@ -43,8 +44,10 @@ fn detail(luma: &[u16], width: usize) -> f32 {
 }
 
 /// The thorough way only when the threads have the time for it.
-fn speed(width: u32, height: u32, threads: usize) -> SpeedPreset {
-    if width as usize * height as usize > FAST_ABOVE * threads {
+fn speed(width: u32, height: u32, has_alpha: bool, threads: usize) -> SpeedPreset {
+    // The transparency is a picture of its own.
+    let pictures = 1 + usize::from(has_alpha);
+    if width as usize * height as usize * pictures > FAST_ABOVE * threads {
         SpeedPreset::Fast
     } else {
         SpeedPreset::Thorough
@@ -56,7 +59,12 @@ pub(super) fn encode_avif(image: &Image, job: &Job) -> Result<Vec<u8>, Error> {
     let quality = (f32::from(job.quality) * 50.0 / 80.0).round().max(1.0);
     let config = EncoderConfig::default()
         .with_full_range(true)
-        .with_speed(speed(image.width, image.height, job.threads))
+        .with_speed(speed(
+            image.width,
+            image.height,
+            image.layout.has_alpha(),
+            job.threads,
+        ))
         .with_threads(job.threads);
 
     let mut cleaned;
@@ -183,10 +191,13 @@ mod tests {
     /// counts all processors of the machine, and a large image that takes the slow way there is never done.
     #[test]
     fn cac_7_only_an_avif_with_many_pixels_for_each_thread_is_made_the_fast_way() {
-        let is_fast =
-            |width, height, threads| matches!(speed(width, height, threads), SpeedPreset::Fast);
+        let is_fast = |width, height, threads| {
+            matches!(speed(width, height, false, threads), SpeedPreset::Fast)
+        };
         // What most pages ask for has the better way on one processor too.
         assert!(!is_fast(1200, 800, 1));
+        // Transparency is a second picture.
+        assert!(matches!(speed(1200, 800, true, 1), SpeedPreset::Fast));
         assert_eq!(
             [1, 2, 4, 8].map(|threads| is_fast(1920, 1280, threads)),
             [true, true, false, false]

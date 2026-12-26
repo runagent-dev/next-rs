@@ -440,18 +440,20 @@ test('SEC-7 an image that takes too much processor time is given up', { skip, ti
   assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU']);
 });
 
-test('SEC-7 the process of an image may do nothing but make it', { skip: skip || process.platform !== 'linux', timeout: 40_000 }, async () => {
-  const [, server] = apps.open.servers;
-  const answer = fetchRaw(server, image('/huge.jpg?filter', { w: 3840 }), { headers: accepts.avif });
-  const pid = await maker(server);
-  // It takes a moment from its start. 2 is SECCOMP_MODE_FILTER.
-  for (const end = Date.now() + 5000; Date.now() < end && !readFileSync(`/proc/${pid}/status`, 'utf8').includes('Seccomp:\t2'); ) await new Promise((resolve) => setTimeout(resolve, 5));
-  process.kill(pid, 'SIGSTOP');
-  // Each thread has the filter.
-  const threads = readdirSync(`/proc/${pid}/task`).map((id) => readFileSync(`/proc/${pid}/task/${id}/status`, 'utf8'));
-  process.kill(pid, 'SIGCONT');
+test('SEC-7 the process of an image may do nothing but make it', { skip: skip || process.platform !== 'linux', timeout: 60_000 }, async () => {
+  const program = execFile(binary, ['optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '7', '4'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  program.stdin.end(files['huge.jpg']);
+  const ended = once(program, 'exit');
+  // The threads of the encoder start late.
+  const tasks = () => readdirSync(`/proc/${program.pid}/task`);
+  while (program.exitCode === null && tasks().length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+  program.kill('SIGSTOP');
+  const threads = tasks().map((id) => readFileSync(`/proc/${program.pid}/task/${id}/status`, 'utf8'));
+  program.kill('SIGCONT');
+  assert.ok(threads.length > 1);
+  // 2 is SECCOMP_MODE_FILTER.
   assert.deepEqual(threads.map((status) => /^NoNewPrivs:\t(\d)\nSeccomp:\t(\d)/m.exec(status)?.slice(1)), threads.map(() => ['1', '2']));
-  assert.equal((await answer).headers['content-type'][0], 'image/avif');
+  assert.deepEqual(await ended, [0, null]);
 });
 
 test('SEC-7 a limit of processor time that the server has counts for its images too', { skip, timeout: 60_000 }, async () => {

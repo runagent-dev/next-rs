@@ -63,7 +63,7 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   takes 2 to 3 times the processor time of sharp, once for each kept image. An image with more than a million
   pixels for each thread (half as many with transparency) gets the fast preset of our encoder: the size of
   sharp's file, 12% more at the same SSIM, and 0.8 times its processor time. A picture with much noise can be
-  up to about 45% larger. The preset `Slow` took a minute or more for one image. In a page of text, ours is a
+  up to about 45% larger (47% in [one measurement](../../bench/results/images-b637b12.json)). The preset `Slow` took a minute or more for one image. In a page of text, ours is a
   little worse as well. Its quality setting is a fit to measurements, so single images can be much smaller or
   larger than those of sharp.
 - A JPEG whose horizontal sampling has a factor of 3 is not optimized. Such files are rare.
@@ -99,7 +99,7 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   with the crate `seccompiler` of Firecracker's makers, Apache-2.0 or BSD-3-Clause) leaves it only memory without
   code, threads, and what is open already. It can send no signal to the server and read no memory of another
   process. It still has the files that whoever started the server left open for it; the server itself leaves
-  none. Where the system refuses the filter, images are made without it.
+  none. Where the system refuses the filter, images are made without it, and the log says so.
 - **An image that the app makes is for everybody, as in `next start`.** The app gets no cookie and no
   authorization, but it gets the address of the visitor who came first. `private` and `no-store` of the source do
   not count. An app must not make images for one visitor behind `next/image`.

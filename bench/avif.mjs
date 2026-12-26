@@ -6,6 +6,7 @@
 // its preset. Both encoders get the same pixels. Ours runs as the server runs it, with a given number of
 // threads, at 4 qualities, so that the size at the nearness of sharp's file can be told. 6 files at a time, about 2 minutes.
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { loadavg } from 'node:os';
@@ -84,10 +85,12 @@ if (command === 'run') {
     for (let job; (job = jobs.shift()); ) await job();
   }));
   load.push(loadavg()[0]);
+  // The website may change its photos one day.
+  const photos = Object.fromEntries(PHOTOS.map((id) => [id, createHash('sha256').update(readFileSync(join(folder, `${id}.jpg`))).digest('hex')]));
   const commit = (await exec('git', ['describe', '--always', '--dirty'], { cwd: root })).stdout.trim();
   const out = options.out ?? join(root, 'target/bench/avif.json');
   mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, `${JSON.stringify({ about: { date: new Date().toISOString(), commit, load }, results }, null, 1)}\n`);
+  writeFileSync(out, `${JSON.stringify({ about: { date: new Date().toISOString(), commit, load, photos }, results }, null, 1)}\n`);
   console.log('| Width, threads | Size | at the same PSNR | at the same SSIM | CPU time | Most CPU, s |\n| --- | --- | --- | --- | --- | --- |');
   for (const { width, threads } of CASES) {
     const of = PHOTOS.map((id) => {

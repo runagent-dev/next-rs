@@ -46,9 +46,17 @@ test('SEC-10 a withdrawn advisory does not hide its twin', () => {
   assert.equal(judge([{ name: 'gif', version: '1.0.0', advisories: [withdrawn, danger] }], []).problems.length, 1);
 });
 
+test('SEC-10 a crate without a maintainer can have a vulnerability too', () => {
+  const unmaintained = { id: 'RUSTSEC-1', aliases: ['CVE-1'], affected: [{ database_specific: { informational: 'unmaintained' } }] };
+  assert.equal(judge([{ name: 'gif', version: '1.0.0', advisories: [unmaintained, { id: 'GHSA-1', aliases: ['CVE-1'] }] }], []).problems.length, 1);
+});
+
 test('SEC-10 a crate that nobody can look up is an error', () => {
   const lock = '[[package]]\nname = "fork"\nversion = "1.0.0"\nsource = "git+https://example.com/fork#ab"\n';
   assert.throws(() => cargoPackages(lock), /fork/);
+  assert.throws(() => cargoPackages(lock.replace('git+https://example.com/fork#ab', 'registry+https://crates.example.com/index')), /fork/);
+  const packages = { 'node_modules/fork': { version: '1.0.0', resolved: 'git+ssh://git@example.com/fork.git#ab' } };
+  assert.throws(() => npmPackages(JSON.stringify({ packages })), /fork/);
 });
 
 test('SEC-10 code that is unsound is a problem', () => {

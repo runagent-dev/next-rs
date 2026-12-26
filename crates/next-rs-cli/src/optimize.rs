@@ -63,5 +63,10 @@ fn confine(job: &Job) {
         let _ = setrlimit(resource, none);
     }
     // The last step: the others need more than it leaves.
-    let _ = crate::filter::apply();
+    if let Err(e) = crate::filter::apply() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "images are made without a filter for system calls: {e}"
+        );
+    }
 }

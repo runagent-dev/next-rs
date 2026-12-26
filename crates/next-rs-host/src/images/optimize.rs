@@ -8,6 +8,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,6 +18,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+
+use super::complain;
 
 /// The most bytes that an optimized image can have.
 const MOST: u64 = 256 << 20;
@@ -51,6 +54,9 @@ pub struct Optimizer {
     slots: Semaphore,
     /// How many threads make one image. `getSharp` takes half of the processors too.
     pub threads: usize,
+    /// What a process said although it made its image: that the system gives it less protection. The log has it
+    /// once, because each image says it.
+    warning: OnceLock<String>,
 }
 
 impl Optimizer {
@@ -62,6 +68,7 @@ impl Optimizer {
             program,
             slots: Semaphore::new(slots.min(Semaphore::MAX_PERMITS)),
             threads: (cores / 2).clamp(1, 8),
+            warning: OnceLock::new(),
         }
     }
 
@@ -70,7 +77,7 @@ impl Optimizer {
         let _slot = slot.map_err(|e| Failed::now(&io::Error::other(e)))?;
         let mut child = self.start(job).map_err(|e| Failed::now(&e))?;
         let id = child.id();
-        let work = work(&mut child, source);
+        let work = self.work(&mut child, source);
         if job.seconds == 0 {
             return work.await;
         }
@@ -109,6 +116,27 @@ impl Optimizer {
             .kill_on_drop(true)
             .spawn()
     }
+
+    async fn work(&self, child: &mut Child, source: Bytes) -> Result<Bytes, Failed> {
+        let done = talk(child, source).await;
+        let (status, image, why) = done.map_err(|e| Failed::now(&e))?;
+        let why = String::from_utf8_lossy(&why);
+        let why = why.trim();
+        if status.success() && !image.is_empty() && image.len() as u64 <= MOST {
+            if !why.is_empty() && self.warning.set(why.to_owned()).is_ok() {
+                complain(format_args!("{why}"));
+            }
+            return Ok(image.into());
+        }
+        // Someone stops the server with all of its processes, or the system ran out of memory. Other
+        // signals come from the image: the process crashed.
+        let from_outside = [Signal::TERM, Signal::INT, Signal::HUP, Signal::KILL];
+        let signal = status.signal();
+        Err(Failed {
+            why: format!("{why} ({status})"),
+            is_short: from_outside.iter().any(|s| signal == Some(s.as_raw())),
+        })
+    }
 }
 
 /// Whether the machine had little time for a process that did not end in `limit`.
@@ -137,23 +165,6 @@ fn processor_time(id: u32) -> Option<Duration> {
     let ticks = times.next()?.ok()? + times.next()?.ok()?;
     let second = rustix::param::clock_ticks_per_second();
     Some(Duration::from_millis(ticks * 1000 / second.max(1)))
-}
-
-async fn work(child: &mut Child, source: Bytes) -> Result<Bytes, Failed> {
-    let done = talk(child, source).await;
-    let (status, image, why) = done.map_err(|e| Failed::now(&e))?;
-    if status.success() && !image.is_empty() && image.len() as u64 <= MOST {
-        return Ok(image.into());
-    }
-    let why = String::from_utf8_lossy(&why);
-    // Someone stops the server with all of its processes, or the system ran out of memory. Other
-    // signals come from the image: the process crashed.
-    let from_outside = [Signal::TERM, Signal::INT, Signal::HUP, Signal::KILL];
-    let signal = status.signal();
-    Err(Failed {
-        why: format!("{} ({status})", why.trim()),
-        is_short: from_outside.iter().any(|s| signal == Some(s.as_raw())),
-    })
 }
 
 async fn talk(child: &mut Child, source: Bytes) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
@@ -190,13 +201,38 @@ mod tests {
 
     #[tokio::test]
     async fn cac_7_an_image_without_processor_time_is_tried_again() {
+        // `exec`, so that the end of the process ends all of it.
+        let (_folder, optimizer) = with_program("exec sleep 60");
+        let failed = optimizer.run(Bytes::from_static(b"x"), &job()).await;
+        assert!(failed.expect_err("too slow").is_short);
+    }
+
+    #[tokio::test]
+    async fn sec_7_a_process_with_less_protection_says_so() {
+        let (_folder, optimizer) = with_program("cat; echo no filter >&2");
+        for _ in 0..2 {
+            let image = optimizer.run(Bytes::from_static(b"x"), &job()).await;
+            assert_eq!(image.expect("an image"), "x");
+        }
+        assert_eq!(
+            optimizer.warning.get().map(String::as_str),
+            Some("no filter")
+        );
+    }
+
+    /// An optimizer that runs this script.
+    fn with_program(script: &str) -> (tempfile::TempDir, Optimizer) {
         let folder = tempfile::tempdir().expect("folder");
         let program = folder.path().join("program");
-        // `exec`, so that the end of the process ends all of it.
-        std::fs::write(&program, "#!/bin/sh\nPATH=/bin:/usr/bin\nexec sleep 60\n").expect("a file");
+        let script = format!("#!/bin/sh\nPATH=/bin:/usr/bin\n{script}\n");
+        std::fs::write(&program, script).expect("a file");
         let rights = std::fs::Permissions::from_mode(0o700);
         std::fs::set_permissions(&program, rights).expect("a program");
-        let job = Job {
+        (folder, Optimizer::new(program, None))
+    }
+
+    fn job() -> Job {
+        Job {
             from: Format::Png,
             to: Format::Webp,
             width: 64,
@@ -205,10 +241,7 @@ mod tests {
             mozjpeg: true,
             seconds: 1,
             threads: 8,
-        };
-        let optimizer = Optimizer::new(program, None);
-        let failed = optimizer.run(Bytes::from_static(b"x"), &job).await;
-        assert!(failed.expect_err("too slow").is_short);
+        }
     }
 
     #[test]

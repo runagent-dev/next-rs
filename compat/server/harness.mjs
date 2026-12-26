@@ -73,12 +73,16 @@ async function start(command, args, options, port) {
   return server;
 }
 
+/** Where both servers listen. For `localhost` that is ::1 on some computers. */
+const firstAddress = async (hostname) => (await lookup(hostname, { order: 'verbatim' })).address;
+
 export async function nextStart(dir, { env: more = {}, hostname = '127.0.0.1' } = {}) {
   // Next.js does not say which port it got for 0. Another test can take a free one before it does.
   for (let tries = 1; ; tries++) {
     const port = await freePort();
     try {
-      return await start(process.execPath, ['--dns-result-order=ipv4first', next, 'start', '-H', hostname, '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+      const server = await start(process.execPath, ['--dns-result-order=verbatim', next, 'start', '-H', hostname, '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+      return Object.assign(server, { host: await firstAddress(hostname) });
     } catch (error) {
       if (tries === 5 || !/EADDRINUSE/.test(error.message)) throw error;
     }
@@ -90,9 +94,7 @@ export async function nextRs(dir, { args = [], env: more = {}, files, hostname =
   const command = [binary, 'start', join(dir, '.next-rs'), '-H', hostname, '-p', '0', '--runtime', runtime, ...args];
   if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
   const server = await start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, 0);
-  // It listens on the first address of the name. For `localhost` that is ::1 on some computers.
-  const { address: host } = await lookup(hostname, { order: 'verbatim' });
-  return Object.assign(server, { host });
+  return Object.assign(server, { host: await firstAddress(hostname) });
 }
 
 /** The text of a `next-rs.toml`: every value here is a text, a list, a number or a boolean, which JSON writes as TOML does. */

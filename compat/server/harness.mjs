@@ -1,8 +1,9 @@
 // Builds a fixture and serves it with `next start` and with `next-rs start`.
 import { execFile, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -76,6 +77,37 @@ export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
   const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), '--runtime', runtime, ...args];
   if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
   return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, port);
+}
+
+/** The text of a `next-rs.toml`: every value here is a text, a list, a number or a boolean, which JSON writes as TOML does. */
+const toToml = (table) => Object.entries(table).map(([key, value]) => `${key} = ${JSON.stringify(value)}\n`).join('');
+
+/**
+ * `next-rs serve` for many apps. Each app has `name`, `build` and `hosts`, and `env` as an object for its `env_file`.
+ * `server.folder` has the config and the admin socket.
+ */
+export async function nextRsServe(apps, { defaults = {}, env: more = {} } = {}) {
+  const port = await freePort();
+  const folder = mkdtempSync(join(tmpdir(), 'next-rs-serve-'));
+  cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+  const tables = apps.map(({ env: own, ...app }) => {
+    if (!own) return app;
+    writeFileSync(join(folder, `${app.name}.env`), Object.entries(own).map(([name, value]) => `${name}=${value}\n`).join(''));
+    return { ...app, env_file: `${app.name}.env` };
+  });
+  const config = [
+    `[server]\n${toToml({ listen: `127.0.0.1:${port}`, admin_socket: 'admin.sock' })}`,
+    `[defaults]\n${toToml({ runtime, ...defaults })}`,
+    ...tables.map((app) => `[[apps]]\n${toToml(app)}`),
+  ];
+  writeFileSync(join(folder, 'next-rs.toml'), config.join('\n'));
+  const server = await start(binary, ['serve', '-c', join(folder, 'next-rs.toml')], { cwd: root, env: { ...env, ...more } }, port);
+  /** What `next-rs status --json` says. */
+  server.status = async () => {
+    const { stdout } = await promisify(execFile)(binary, ['status', '--json', '-c', join(folder, 'next-rs.toml')]);
+    return JSON.parse(stdout);
+  };
+  return Object.assign(server, { folder });
 }
 
 /** One request, with the path exactly as given. Resolves with the whole response. */

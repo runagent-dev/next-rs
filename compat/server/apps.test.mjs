@@ -1,0 +1,236 @@
+// Many apps on one server: `next-rs serve`. Each test has a server of its own.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { cpSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { promisify } from 'node:util';
+import { binary, build, cleanup, fetchRaw, nextRsServe, skip, workers } from './harness.mjs';
+
+let dir;
+before(async () => {
+  if (!skip) dir = await build('fixtures/apps/basic');
+}, { timeout: 120_000 });
+after(cleanup);
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** `count` apps, each with a copy of the build: `app0` at `app0.test` and so on. */
+function copies(t, count, more = () => ({})) {
+  const folder = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  return Array.from({ length: count }, (_, i) => {
+    const copy = join(folder, `app${i}`);
+    cpSync(join(dir, '.next-rs'), copy, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+    return { name: `app${i}`, build: copy, hosts: [`app${i}.test`], ...more(i) };
+  });
+}
+
+const get = (server, app, path, options = {}) => fetchRaw(server, path, { ...options, headers: { host: `${app}.test`, ...options.headers } });
+
+/** Asks until `check` accepts the status of the app. */
+async function until(server, name, check, ms = 15_000) {
+  for (const deadline = Date.now() + ms; ; await pause(50)) {
+    const app = (await server.status()).apps.find((a) => a.name === name);
+    if (check(app)) return app;
+    assert.ok(Date.now() < deadline, `${JSON.stringify(app)}\n${server.log}`);
+  }
+}
+
+describe('many apps', { concurrency: 4 }, () => {
+  test('APP-1 the host name selects the app, and an unknown one gets 404', { skip }, async (t) => {
+    const [a, b] = copies(t, 2, (i) => ({ env: { SECRET: `of-${i}` } }));
+    const server = await nextRsServe([{ ...a, hosts: ['app0.test', 'www.app0.test'] }, b]);
+    const secret = async (host) => JSON.parse((await fetchRaw(server, '/api/env', { headers: { host } })).body).secret;
+    for (const host of ['app0.test', 'www.app0.test', 'APP0.Test', 'app0.test:8080', 'app0.test.']) assert.equal(await secret(host), 'of-0', host);
+    assert.equal(await secret('app1.test'), 'of-1');
+    for (const host of ['app2.test', 'x.app0.test', 'localhost', '127.0.0.1', '']) {
+      for (const path of ['/', '/hi.txt', '/api/env']) assert.equal((await fetchRaw(server, path, { headers: { host } })).status, 404, `${host}${path}`);
+    }
+  });
+
+  test('APP-1 SEC-1 20 apps share no state and no environment', { skip, timeout: 120_000 }, async (t) => {
+    const apps = copies(t, 20, (i) => (i === 0 ? {} : { env: { SECRET: `of-${i}` } }));
+    const server = await nextRsServe(apps, { env: { SECRET: 'of-the-server', FROM_FILE: 'of-the-server' }, defaults: { memory_profile: 'compact' } });
+    const answers = await Promise.all(apps.map(async ({ name }) => JSON.parse((await get(server, name, '/api/env')).body)));
+    assert.equal((await workers(server)).length, 20);
+    answers.forEach((answer, i) => assert.equal(answer.secret, i === 0 ? null : `of-${i}`));
+    assert.ok(answers.every((a) => a.file !== 'of-the-server'));
+    // The app finds itself at an address of its own, as if it were alone.
+    assert.equal(new Set(answers.map((a) => a.port)).size, 20);
+    // What one app revalidates stays as it was in the others.
+    const page = '/big/1';
+    const old = (await get(server, 'app0', page)).body;
+    assert.equal((await get(server, 'app0', `/api/refresh?path=${page}`)).status, 200);
+    assert.notEqual((await get(server, 'app0', page)).body, old);
+    for (const { name } of apps.slice(1)) assert.equal((await get(server, name, page)).body, old, name);
+    assert.equal(await server.stop(), 143);
+    // Neither the environment nor the log of the server has a secret.
+    assert.doesNotMatch(server.log, /of-/);
+  });
+
+  test('APP-2 an idle app sleeps, still serves its files, and wakes again', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '1s' } });
+    assert.equal((await server.status()).apps[0].state, 'asleep');
+    for (let round = 1; round <= 2; round++) {
+      assert.equal((await get(server, 'app0', '/dash')).status, 200);
+      const awake = (await server.status()).apps[0];
+      assert.equal(awake.state, 'ready');
+      assert.ok(awake.memoryBytes > 10e6, `${awake.memoryBytes} bytes`);
+      const asleep = await until(server, 'app0', (app) => app.state === 'asleep');
+      assert.deepEqual([asleep.wakes, asleep.crashes, asleep.memoryBytes, asleep.pid], [round, 0, 0, null]);
+      assert.deepEqual(await workers(server), []);
+      for (const path of ['/hi.txt', '/docs/a']) assert.equal((await get(server, 'app0', path)).status, 200);
+      assert.equal((await server.status()).apps[0].state, 'asleep');
+    }
+  });
+
+  test('APP-2 an app with an open response or unfinished background work is not idle', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 2), { defaults: { idle_timeout: '1s' } });
+    const gone = new AbortController();
+    const open = get(server, 'app0', '/api/hang', { signal: gone.signal }).catch(() => {});
+    assert.equal((await get(server, 'app1', '/api/later', { method: 'POST' })).body, 'soon');
+    await until(server, 'app0', (app) => app.state === 'ready');
+    // The work of `after` takes 1.5 s, and the idle time starts after it.
+    const began = Date.now();
+    await until(server, 'app1', (app) => app.state !== 'ready');
+    assert.ok(Date.now() - began > 2000, `${Date.now() - began} ms`);
+    assert.match(server.log, /\[app1\] work ends/);
+    const { state, activeRequests } = (await server.status()).apps[0];
+    assert.deepEqual([state, activeRequests], ['ready', 1]);
+    gone.abort();
+    await open;
+    await until(server, 'app0', (app) => app.state === 'asleep');
+  });
+
+  test('APP-2 requests at the moment when an app falls asleep do not fail', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
+    for (let i = 0; i < 12; i++) {
+      const answers = await Promise.all([0, 1, 2, 3].map(() => get(server, 'app0', '/dash')));
+      assert.ok(answers.every((a) => a.status === 200), server.log);
+      await pause(185 + i * 3);
+    }
+    const [app] = (await server.status()).apps;
+    assert.ok(app.wakes > 1 && app.crashes === 0, JSON.stringify(app));
+  });
+
+  test('APP-3 100 simultaneous requests wake one worker, and all succeed', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1));
+    const answers = await Promise.all(Array.from({ length: 100 }, () => get(server, 'app0', '/dash')));
+    assert.ok(answers.every((a) => a.status === 200));
+    assert.equal((await workers(server)).length, 1);
+    const [app] = (await server.status()).apps;
+    assert.deepEqual([app.wakes, app.requests, app.activeRequests], [1, 100, 0]);
+    assert.ok(app.lastWakeMs > 0);
+  });
+
+  test('APP-3 no more than queue_limit requests wait for a worker', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { queue_limit: 5 } });
+    const answers = await Promise.all(Array.from({ length: 20 }, () => get(server, 'app0', '/dash')));
+    const count = (status) => answers.filter((a) => a.status === status).length;
+    assert.deepEqual([count(200), count(503)], [5, 15]);
+    // The limit is only for those who wait.
+    const later = await Promise.all(Array.from({ length: 20 }, () => get(server, 'app0', '/dash')));
+    assert.ok(later.every((a) => a.status === 200));
+  });
+
+  test('APP-4 the crashes of one app do not touch the others', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 3));
+    let done = false;
+    const seen = [];
+    const others = ['app1', 'app2'].map(async (name) => {
+      while (!done) seen.push((await get(server, name, '/dash')).status);
+    });
+    for (let i = 1; i <= 4; i++) {
+      // It answers first and ends a moment later.
+      assert.equal((await get(server, 'app0', '/api/crash', { method: 'POST' })).status, 200);
+      await until(server, 'app0', (app) => app.crashes === i);
+    }
+    done = true;
+    await Promise.all(others);
+    assert.deepEqual([...new Set(seen)], [200]);
+    const { apps } = await server.status();
+    assert.deepEqual(apps.map((a) => a.crashes), [4, 0, 0]);
+    assert.match(server.log, /\[app0\] the worker stopped: exit code 7/);
+    // After the pause it works again.
+    const back = await until(server, 'app0', (app) => app.state !== 'failed');
+    assert.equal(back.state, 'asleep');
+    assert.equal((await get(server, 'app0', '/dash')).status, 200);
+  });
+
+  test('APP-4 an app that crashes again and again gets 503 at once, for a time', { skip }, async (t) => {
+    const [good, bad] = copies(t, 2);
+    const server = await nextRsServe([good, { ...bad, runtime: 'false' }]);
+    const deadline = Date.now() + 20_000;
+    let app;
+    do {
+      assert.equal((await get(server, 'app1', '/dash')).status, 503);
+      app = (await server.status()).apps[1];
+      assert.ok(Date.now() < deadline, JSON.stringify(app));
+    } while (app.state !== 'failed');
+    assert.match(app.reason, /stopped before it was ready/);
+    const began = Date.now();
+    assert.equal((await get(server, 'app1', '/dash')).status, 503);
+    assert.ok(Date.now() - began < 500);
+    // Its files need no worker.
+    assert.equal((await get(server, 'app1', '/hi.txt')).status, 200);
+    assert.equal((await get(server, 'app0', '/dash')).status, 200);
+  });
+
+  test('APP-6 an app that is always on starts with the server, stays, and comes back', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1, () => ({ always_on: true })), { defaults: { idle_timeout: '200ms' } });
+    const { pid } = await until(server, 'app0', (app) => app.state === 'ready');
+    await pause(1000);
+    assert.equal((await server.status()).apps[0].pid, pid);
+    await get(server, 'app0', '/api/crash', { method: 'POST' });
+    const again = await until(server, 'app0', (app) => app.state === 'ready' && app.pid !== pid);
+    assert.equal(again.crashes, 1);
+  });
+
+  test('OBS-1 the status shows state, memory, CPU, requests and wake time of each app', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 2));
+    for (const path of ['/hi.txt', '/dash', '/dash']) await get(server, 'app0', path);
+    const status = await server.status();
+    assert.equal(status.pid, server.child.pid);
+    assert.ok(status.memoryBytes > 1e6);
+    const [a, b] = status.apps;
+    const [pid] = await workers(server);
+    assert.deepEqual([a.name, a.state, a.pid, a.hosts, a.requests, a.workerRequests], ['app0', 'ready', pid, ['app0.test'], 3, 2]);
+    assert.ok(a.cpuSeconds > 0.05 && a.memoryBytes > 10e6 && a.lastWakeMs > 10, JSON.stringify(a));
+    const none = { name: 'app1', state: 'asleep', reason: null, hosts: ['app1.test'], pid: null, memoryBytes: 0, cpuSeconds: 0, requests: 0, workerRequests: 0, activeRequests: 0, wakes: 0, crashes: 0, lastWakeMs: null };
+    assert.deepEqual(b, none);
+    // And for people.
+    const { stdout } = await promisify(execFile)(binary, ['status', '-c', join(server.folder, 'next-rs.toml')]);
+    assert.match(stdout, /^app0 +ready .*\napp1 +asleep /m);
+  });
+
+  test('SEC-5 only the user of the server can use the admin socket, and a second server does not take it', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1));
+    const socket = join(server.folder, 'admin.sock');
+    assert.equal(statSync(socket).mode & 0o777, 0o600);
+    const second = await promisify(execFile)(binary, ['serve', '-c', join(server.folder, 'next-rs.toml')], { timeout: 10_000 }).catch((e) => e);
+    assert.equal(second.code, 1);
+    assert.equal((await server.status()).apps.length, 1);
+    await server.stop();
+    assert.throws(() => statSync(socket), { code: 'ENOENT' });
+    const none = await promisify(execFile)(binary, ['status', '--json', '-c', join(server.folder, 'next-rs.toml')]).catch((e) => e);
+    assert.equal(none.code, 1);
+    assert.match(none.stderr, /admin\.sock/);
+  });
+
+  test('APP-1 a stop ends the workers of all apps after their open requests', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 3));
+    let begun = 0;
+    let all;
+    const started = new Promise((resolve) => (all = resolve));
+    const onChunk = () => ++begun >= 3 && all();
+    const slow = ['app0', 'app1', 'app2'].map((name) => get(server, name, '/slow', { onChunk }));
+    await started;
+    const pids = await workers(server);
+    assert.equal(await server.stop(), 143);
+    assert.deepEqual((await Promise.all(slow)).map((a) => a.status), [200, 200, 200]);
+    assert.equal(pids.length, 3);
+    for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  });
+});

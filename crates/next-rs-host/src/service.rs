@@ -196,6 +196,7 @@ impl Service {
 
     /// Ends the work that no client waits for.
     pub fn stop(&self) {
+        self.proxy.disconnect();
         if let Some(images) = &self.images {
             images.stop();
         }
@@ -1072,7 +1073,7 @@ fn temporary(location: &str, config_headers: &HeaderMap) -> Result<Response<Body
     Ok(response)
 }
 
-fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
+pub fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
     let mut response = Response::new(body::full(text));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -1092,7 +1093,7 @@ fn header_size(request: &Request<RequestBody>) -> usize {
 }
 
 /// An answer to a request that we do not read to its end, so the connection cannot serve another.
-fn closing(status: StatusCode) -> Response<Body> {
+pub fn closing(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(body::empty());
     *response.status_mut() = status;
     let close = HeaderValue::from_static("close");

@@ -1,0 +1,142 @@
+//! `next-rs serve`: serves many builds, each at its own host names.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use next_rs_host::{App, Options};
+use next_rs_supervisor::{Sleep, log};
+
+use crate::start::{own_program, resolve_address, run_server, worker};
+use crate::{config, env_file};
+
+pub const USAGE: &str = "\
+usage: next-rs serve [-c <file>]
+
+Serves many builds of `next-rs build` at one address. The host name of a request selects the app. An
+app gets a worker when a request needs one, and sleeps when nobody used it for some time: then it needs
+no memory, and its static files and prerendered pages still work.
+
+  -c, --config <file>      the settings (default: ./next-rs.toml)
+
+The file, with the default of each setting. Only `name`, `build` and `hosts` of an app are needed. A
+relative path starts at the folder of the file:
+
+  [server]
+  listen = \"0.0.0.0:3000\"
+  admin_socket = \"admin.sock\"   # for `next-rs status` (default: none)
+  trusted_proxies = []          # whose x-forwarded-* headers to believe, such as \"10.0.0.0/8\"
+
+  [defaults]                    # an app can have its own value of each, except drain_timeout
+  idle_timeout = \"10m\"          # without a request, an open answer or `after` work
+  start_timeout = \"30s\"
+  drain_timeout = \"30s\"         # what open requests get when the server or a worker stops
+  runtime = \"node\"              # or \"bun\", or a path
+  memory_profile = \"balanced\"   # or \"compact\" or \"performance\"
+  max_heap = \"2GiB\"             # for compact and balanced
+  queue_limit = 256             # the requests that can wait for a worker; others get 503
+
+  [[apps]]
+  name = \"shop\"
+  build = \"/srv/shop/.next-rs\"
+  hosts = [\"shop.example.com\"]
+  env_file = \"shop.env\"         # the variables of the app (default: none)
+  always_on = false             # true for an app with timers of its own: it never sleeps
+
+An app gets no variable of this process except PATH, HOME, LANG, LC_ALL, TZ and TMPDIR.";
+
+/// What a program needs to work at all. Everything else can be a secret of the server or of another
+/// app (SEC-1).
+const SHARED: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
+
+pub fn run(args: &[&str]) -> ExitCode {
+    let file = match args {
+        [] => config::DEFAULT_FILE,
+        ["-c" | "--config", file] => file,
+        _ => {
+            log::error(format_args!("expected -c <file> only\n\n{USAGE}"));
+            return ExitCode::from(2);
+        }
+    };
+    match serve(file) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            log::error(format_args!("{e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
+    let config = config::load(file.as_ref())?;
+    let drain = config.drain_timeout;
+    let mut builds = HashMap::new();
+    let mut apps = vec![];
+    for app in config.apps {
+        let name = app.name.clone();
+        let app = to_serve(app, drain).map_err(|e| format!("the app {name}: {e}"))?;
+        if let Some(other) = builds.insert(app.build.clone(), name.clone()) {
+            // A worker writes to its build.
+            let why = "They would share their cached pages. Give each its own copy";
+            return Err(format!("{other} and {name} have the same build. {why}").into());
+        }
+        apps.push(app);
+    }
+    let proxies = config.server.trusted_proxies.iter().map(|range| {
+        let network = range.parse();
+        network.map_err(|e| format!("trusted_proxies: {e}"))
+    });
+    let options = Options {
+        address: resolve_address(&config.server.listen)?,
+        // As under `next start` behind a proxy: apps know their public name themselves.
+        hostname: "localhost".to_owned(),
+        trusted_proxies: proxies.collect::<Result<_, _>>()?,
+        request_timeout: Duration::from_mins(5),
+        drain_timeout: drain,
+        program: own_program()?,
+        admin_socket: config.server.admin_socket,
+    };
+    run_server(apps, options)
+}
+
+fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
+    let build = app.build.canonicalize();
+    let build = build.map_err(|e| format!("cannot open the build {}: {e}", app.build.display()))?;
+    let mut worker = worker(&build, app.runtime, app.memory_profile, app.max_heap);
+    worker.name = Arc::from(app.name);
+    worker.start_timeout = app.start_timeout;
+    worker.queue_limit = Some(app.queue_limit);
+    worker.sleep = if app.always_on {
+        Sleep::AlwaysOn
+    } else {
+        let idle = app.idle_timeout;
+        Sleep::After { idle, drain }
+    };
+    // One app does not decide for the others when the server stops.
+    worker.manual_signals = false;
+    worker.env = environment(app.env_file)?;
+    Ok(App {
+        build,
+        hosts: Some(app.hosts),
+        worker,
+    })
+}
+
+fn environment(file: Option<PathBuf>) -> Result<Vec<(OsString, OsString)>, String> {
+    let shared = SHARED.map(|name| std::env::var_os(name).map(|value| (name.into(), value)));
+    let mut all: Vec<(OsString, OsString)> = shared.into_iter().flatten().collect();
+    if let Some(file) = file {
+        let shown = file.display();
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("cannot read {shown}: {e}"))?;
+        let own = env_file::parse(&text).map_err(|e| format!("{shown}: {e}"))?;
+        all.extend(
+            own.into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+    }
+    Ok(all)
+}

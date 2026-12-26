@@ -3,10 +3,11 @@
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
-use next_rs_host::{Network, Options, serve};
-use next_rs_supervisor::{Config, Heap, log};
+use next_rs_host::{App, Network, Options, serve};
+use next_rs_supervisor::{Config, Heap, Sleep, log};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use crate::build::worker_script;
@@ -47,8 +48,9 @@ struct Args {
 
 /// How a worker trades CPU for memory (RUN-3). Compact and balanced start with a small heap, and
 /// the supervisor makes it larger for an app that needs it (RUN-4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Profile {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
     Compact,
     Balanced,
     Performance,
@@ -172,7 +174,6 @@ fn raise_file_limit() {
 }
 
 fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
-    raise_file_limit();
     let build = args
         .build
         .canonicalize()
@@ -184,19 +185,41 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         request_timeout: args.request_timeout,
         drain_timeout: args.drain_timeout,
         program: own_program()?,
-        worker: worker(&build, args.runtime, args.profile, args.max_heap),
+        admin_socket: None,
     };
+    if is_bun(&args.runtime) && args.profile.limits().is_some() {
+        let name = format!("{:?}", args.profile).to_lowercase();
+        log::error(format_args!(
+            "Bun has no limit for its heap, so --memory-profile {name} does nothing"
+        ));
+    }
+    let mut worker = worker(&build, args.runtime, args.profile, args.max_heap);
+    // One app: our environment is its environment, except for what is only for us.
+    worker.env = std::env::vars_os()
+        .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
+        .collect();
+    let app = App {
+        build,
+        hosts: None,
+        worker,
+    };
+    run_server(vec![app], options)
+}
+
+/// Serves until a signal, and gives the exit code.
+pub fn run_server(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn std::error::Error>> {
+    raise_file_limit();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let code = runtime.block_on(serve(&build, options));
+    let code = runtime.block_on(serve(apps, options));
     // Without this, a question to a name server that does not answer holds the process.
     runtime.shutdown_timeout(Duration::from_secs(1));
     code
 }
 
 /// The file of this program. On Linux the link works also after an update replaced the file.
-fn own_program() -> std::io::Result<PathBuf> {
+pub fn own_program() -> std::io::Result<PathBuf> {
     let link = PathBuf::from("/proc/self/exe");
     if link.exists() {
         return Ok(link);
@@ -209,15 +232,14 @@ fn is_bun(runtime: &Path) -> bool {
     runtime.file_stem().is_some_and(|name| name == "bun")
 }
 
-fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Config {
-    let mut limits = profile.limits();
-    if is_bun(&runtime) && limits.take().is_some() {
-        let name = format!("{profile:?}").to_lowercase();
-        log::error(format_args!(
-            "Bun has no limit for its heap, so --memory-profile {name} does nothing"
-        ));
-    }
+/// The worker of a build, as `start` runs it and still without an environment.
+pub fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Config {
+    // Bun has no limit for its heap.
+    let limits = profile.limits().filter(|_| !is_bun(&runtime));
     Config {
+        name: Arc::default(),
+        sleep: Sleep::Never,
+        queue_limit: None,
         runtime,
         flags: limits
             .map(|(_, young)| format!("--max-semi-space-size={young}").into())
@@ -229,13 +251,24 @@ fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -> Co
         }),
         script: worker_script(build),
         build: build.to_owned(),
-        // One app: our environment is its environment, except for what is only for us.
-        env: std::env::vars_os()
-            .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
-            .collect(),
+        env: vec![],
         start_timeout: Duration::from_secs(30),
         manual_signals: std::env::var_os("NEXT_MANUAL_SIG_HANDLE").is_some_and(|v| !v.is_empty()),
     }
+}
+
+/// The address in a text such as `0.0.0.0:3000`.
+pub fn resolve_address(text: &str) -> Result<SocketAddr, String> {
+    let example = "is not an address with a port, such as 0.0.0.0:3000";
+    let (host, port) = text
+        .rsplit_once(':')
+        .ok_or_else(|| format!("`{text}` {example}"))?;
+    let port = port.parse().map_err(|_| format!("`{text}` {example}"))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    resolve(host, port)
 }
 
 fn resolve(hostname: &str, port: u16) -> Result<SocketAddr, String> {

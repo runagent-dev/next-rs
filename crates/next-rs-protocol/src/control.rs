@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Both sides must speak the same version; the worker says it in `ready`.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The exit code of a worker that ends because of `drain`. With any other the app ended it.
 pub const DRAINED: i32 = 94;
@@ -37,6 +37,12 @@ pub enum FromWorker {
     /// The app has no handler of its own for the signal, so nothing in it will end the worker.
     #[serde(rename = "signal.unhandled")]
     SignalUnhandled,
+    /// The app has `waitUntil` work, so it is not idle, also without a request.
+    #[serde(rename = "waitUntil.start")]
+    WaitUntilStart,
+    /// All of that work is done.
+    #[serde(rename = "waitUntil.end")]
+    WaitUntilEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,11 +95,11 @@ mod tests {
     fn run_1_messages_have_a_length_prefix_and_a_type() {
         let bytes = encode(&ToWorker::Drain).expect("encodes");
         assert_eq!(bytes, b"\x00\x00\x00\x10{\"type\":\"drain\"}");
-        let hello = decode(br#"{"type":"hello","protocol":4,"pid":7}"#).expect("decodes");
+        let hello = decode(br#"{"type":"hello","protocol":5,"pid":7}"#).expect("decodes");
         assert_eq!(
             hello,
             FromWorker::Hello {
-                protocol: 4,
+                protocol: 5,
                 pid: 7
             }
         );

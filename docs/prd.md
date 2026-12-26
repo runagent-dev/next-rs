@@ -307,7 +307,7 @@ hosts = ["jobs.example.com"]
 always_on = true
 ```
 
-Unknown keys are errors. The defaults above are starting values to tune during Phase 2. Settings for later phases stay unavailable until that phase ships.
+Unknown keys are errors. The defaults above are starting values to tune during Phase 2. `next-rs serve --help` lists what the current version has; `max_heap` (default `2GiB`) is the cap of RUN-4. Settings for later phases stay unavailable until that phase ships.
 
 ## Performance targets
 

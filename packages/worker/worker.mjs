@@ -15,7 +15,7 @@ import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { addTags, prepare, properError, watchRevalidation } from './next-internals.mjs';
 
-const PROTOCOL = 4;
+const PROTOCOL = 5;
 /** `DRAINED` in the same file: says that the server, not the app, ended this process. */
 const DRAINED = 94;
 /** `MAX_MESSAGE` in crates/next-rs-protocol/src/control.rs. */
@@ -96,7 +96,12 @@ const background = new Set();
 function waitUntil(promise) {
   const done = Promise.resolve(promise)
     .catch((error) => console.error(error))
-    .finally(() => background.delete(done));
+    .finally(() => {
+      background.delete(done);
+      if (background.size === 0) send({ type: 'waitUntil.end' });
+    });
+  // The server lets an idle app sleep. With this work it is not idle.
+  if (background.size === 0) send({ type: 'waitUntil.start' });
   background.add(done);
 }
 

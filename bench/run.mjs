@@ -13,6 +13,7 @@ import { cpus, loadavg, release, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { cpu, pss } from './lib/processes.mjs';
 import { cpuList, median, order, percentile, table } from './lib/stats.mjs';
 
 const exec = promisify(execFile);
@@ -47,27 +48,6 @@ const SYSTEMS = {
     ? { 'next start on Bun': nextStart(bun), 'next-rs on Bun': rs('--runtime', bun) }
     : { 'next-rs balanced': rs('--memory-profile', 'balanced'), 'next-rs compact': rs('--memory-profile', 'compact') }),
 };
-
-/** The server process and everything that it started. */
-function family(pid) {
-  const parents = new Map();
-  for (const name of readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
-    try {
-      const parent = Number(readFileSync(`/proc/${name}/stat`, 'utf8').replace(/^.*\) /, '').split(' ')[1]);
-      parents.set(Number(name), parent);
-    } catch {} // It ended meanwhile.
-  }
-  const all = [pid];
-  for (const one of all) for (const [child, parent] of parents) if (parent === one) all.push(child);
-  return all;
-}
-
-const pss = (pid) => family(pid).reduce((sum, p) => sum + Number(/^Pss:\s+(\d+)/m.exec(readFileSync(`/proc/${p}/smaps_rollup`, 'utf8'))[1]) / 1024, 0);
-/** CPU time in milliseconds. The kernel counts it in ticks of 10 ms. */
-const cpu = (pid) => family(pid).reduce((sum, p) => {
-  const fields = readFileSync(`/proc/${p}/stat`, 'utf8').replace(/^.*\) /, '').split(' ');
-  return sum + (Number(fields[11]) + Number(fields[12])) * 10;
-}, 0);
 
 let scopeCount = 0;
 /** The memory that the kernel counts for the server, with its share of the file cache, in MiB. */

@@ -1,0 +1,118 @@
+//! Reads an `env_file`: the variables of one app.
+//!
+//! The format is that of the `.env` files of Next.js (`parse` of dotenv, in `@next/env`), with two
+//! differences. A `$` is only a `$`, because a password can have one. And a line that is not a
+//! variable is an error, where dotenv leaves it out.
+
+/// The variables in the order of the file. An error names the line and never its text, which can be
+/// a secret (SEC-1).
+pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut rest = text.as_str();
+    let mut all = vec![];
+    while !rest.is_empty() {
+        let line = text[..text.len() - rest.len()].matches('\n').count() + 1;
+        let wrong = |what: &str| format!("line {line} {what}");
+        let end = rest.find('\n').unwrap_or(rest.len());
+        let this = rest[..end].trim_start();
+        if this.is_empty() || this.starts_with('#') {
+            rest = rest.get(end + 1..).unwrap_or_default();
+            continue;
+        }
+        let (name, plain) = rest[..end]
+            .split_once('=')
+            .ok_or_else(|| wrong("has no `=`"))?;
+        let name = name.trim();
+        let name = match name.split_once(char::is_whitespace) {
+            Some(("export", name)) => name.trim_start(),
+            _ => name,
+        };
+        let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+        if name.is_empty() || !name.chars().all(is_part) {
+            return Err(wrong("does not start with the name of a variable"));
+        }
+        // A value in quotes can have more lines, so it is not only `plain`.
+        let from_value = &rest[end - plain.trim_start().len()..];
+        let quote = from_value
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\'' | '`'));
+        let value;
+        (value, rest) = if let Some(quote) = quote {
+            let inside = &from_value[1..];
+            let close = closing(inside, quote)
+                .ok_or_else(|| wrong(&format!("has a {quote} without its end")))?;
+            let after = &inside[close + 1..];
+            let end = after.find('\n').unwrap_or(after.len());
+            let left = after[..end].trim_start();
+            if !left.is_empty() && !left.starts_with('#') {
+                return Err(wrong("has more text after its value"));
+            }
+            let mut value = inside[..close].to_owned();
+            if quote == '"' {
+                value = value.replace("\\n", "\n").replace("\\r", "\r");
+            }
+            (value, after.get(end + 1..).unwrap_or_default())
+        } else {
+            let value = plain.split('#').next().unwrap_or_default();
+            let next = rest.get(end + 1..).unwrap_or_default();
+            (value.trim().to_owned(), next)
+        };
+        if value.contains('\0') {
+            return Err(wrong("has a zero byte"));
+        }
+        all.push((name.to_owned(), value));
+    }
+    Ok(all)
+}
+
+/// Where the quote ends that began before `text`. As in dotenv, `\"` does not end it, and the
+/// backslash stays in the value.
+fn closing(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    text.char_indices().find_map(|(at, c)| {
+        let is_end = c == quote && !escaped;
+        escaped = c == '\\' && !escaped;
+        is_end.then_some(at)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn app_1_an_env_file_reads_as_in_next_js() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/env/basic");
+        let read = |name: &str| std::fs::read_to_string(format!("{folder}/{name}")).expect("reads");
+        let ours = parse(&read("app.env")).expect("parses");
+        let ours: BTreeMap<_, _> = ours.into_iter().collect();
+        let golden: BTreeMap<String, String> =
+            serde_json::from_str(&read("expected.env.json")).expect("golden");
+        assert_eq!(ours, golden);
+    }
+
+    #[test]
+    fn sec_1_an_error_in_an_env_file_does_not_show_its_text() {
+        for (text, line) in [
+            ("A=1\nhunter2\n", 2),
+            ("A=1\n\nB=\"hunter2\nx\n", 3),
+            ("A=\"1\n2\"\nB='x' hunter2", 3),
+            ("hunter2 x=1", 1),
+            ("=hunter2", 1),
+            ("A=hunter2\0", 1),
+        ] {
+            let error = parse(text).expect_err(text);
+            assert!(error.starts_with(&format!("line {line} ")), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn app_1_a_dollar_is_only_a_dollar() {
+        let all = parse("A=pa$$word$HOME\r\nB='$A'").expect("parses");
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(all, [pair("A", "pa$$word$HOME"), pair("B", "$A")]);
+    }
+}

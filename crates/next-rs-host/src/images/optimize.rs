@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -47,6 +47,14 @@ impl fmt::Display for Failed {
     }
 }
 
+/// The right to make an image, of all apps of this server together: each has slots of its own, and many apps
+/// at once would need the memory of many times as many images.
+static MACHINE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(cores().max(4)));
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
 pub struct Optimizer {
     /// This program, for `next_rs_image::run`.
     program: PathBuf,
@@ -62,7 +70,7 @@ pub struct Optimizer {
 impl Optimizer {
     pub fn new(program: PathBuf, concurrency: Option<usize>) -> Self {
         // More at a time only cost more memory. The processes are polite (`nice`), so requests go first.
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let cores = cores();
         let slots = concurrency.unwrap_or(cores.clamp(1, 4));
         Self {
             program,
@@ -75,6 +83,9 @@ impl Optimizer {
     pub async fn run(&self, source: Bytes, job: &Job) -> Result<Bytes, Failed> {
         let slot = self.slots.acquire().await;
         let _slot = slot.map_err(|e| Failed::now(&io::Error::other(e)))?;
+        // After the own slot, so that an app with many images waits for itself first.
+        let shared = MACHINE.acquire().await;
+        let _shared = shared.map_err(|e| Failed::now(&io::Error::other(e)))?;
         let mut child = self.start(job).map_err(|e| Failed::now(&e))?;
         let id = child.id();
         let work = self.work(&mut child, source);

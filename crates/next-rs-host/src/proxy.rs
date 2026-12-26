@@ -187,6 +187,12 @@ impl Proxy {
         }
     }
 
+    /// Closes the connections that no request uses.
+    pub fn disconnect(&self) {
+        let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = None;
+    }
+
     /// Sends `request` to the worker, which starts first when it is asleep. When the client goes
     /// away, the caller drops this future or the body; that closes the connection to the worker,
     /// and Next.js aborts the request (RTE-5).
@@ -210,8 +216,10 @@ impl Proxy {
         // A worker that just crashed may still count as ready for a moment. Nothing was sent when
         // the connection fails, so the request can try the next worker.
         let mut retries = 3;
+        // Until the answer is sent whole: an app with an open stream does not sleep.
+        let busy = self.supervisor.busy();
         loop {
-            let worker = self.supervisor.worker().await?;
+            let worker = self.supervisor.worker(&busy).await?;
             let back = Arc::new(Mutex::new(None));
             let returning = Returning {
                 body: Some(body),
@@ -223,7 +231,7 @@ impl Proxy {
                 Ok(response) => {
                     let (mut parts, body) = response.into_parts();
                     remove_hop_by_hop(&mut parts.headers);
-                    return Ok(Response::from_parts(parts, body::incoming(body)));
+                    return Ok(Response::from_parts(parts, body::incoming(body, busy)));
                 }
                 Err(e) if e.is_connect() => {
                     if is_missing(&e) {

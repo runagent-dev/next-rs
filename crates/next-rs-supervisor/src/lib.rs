@@ -2,27 +2,31 @@
 //!
 //! The worker starts when the first request needs it, so an app that serves only files has none.
 //! However many requests wait, one worker starts. After a crash the next request starts it again,
-//! with a growing delay when crashes repeat.
+//! with a growing delay when crashes repeat. An app that nobody uses can sleep: its worker ends.
 
 #![warn(clippy::print_stderr, clippy::print_stdout)]
 
+mod activity;
 pub mod log;
 mod sockets;
+pub mod usage;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use next_rs_protocol::control::{
     self, DRAINED, FromWorker, MAX_MESSAGE, PROTOCOL_VERSION, Tag, ToWorker,
 };
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
 use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
@@ -31,12 +35,16 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::Activity;
 use crate::sockets::Sockets;
 
 const FIRST_DELAY: Duration = Duration::from_millis(100);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 /// A worker that ran this long was healthy: its crash starts a new series.
 const HEALTHY: Duration = Duration::from_secs(10);
+
+/// With a longer pause than this after a crash, requests get an error instead of waiting for it.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// The size of the tags in one message, far below [`MAX_MESSAGE`].
 const TAGS_PER_MESSAGE: usize = 512 * 1024;
@@ -55,8 +63,24 @@ pub struct Heap {
     pub cap: u32,
 }
 
+/// How long an app keeps its worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sleep {
+    /// From the first request that needs it until the server stops.
+    Never,
+    /// Until nobody used it for this long. The worker then gets `drain` to end.
+    After { idle: Duration, drain: Duration },
+    /// All the time, also without a request (APP-6).
+    AlwaysOn,
+}
+
 /// How to run the worker.
 pub struct Config {
+    /// The name of the app in the log. Empty when the server has only one.
+    pub name: Arc<str>,
+    pub sleep: Sleep,
+    /// How many requests can wait for a worker. `None` is no limit.
+    pub queue_limit: Option<usize>,
     /// The JavaScript runtime, for example `node`.
     pub runtime: PathBuf,
     /// Flags for the runtime, before the script.
@@ -95,10 +119,103 @@ impl std::error::Error for Unavailable {}
 
 #[derive(Clone)]
 enum State {
-    /// Asleep, starting or waiting to start again.
-    Down,
+    /// No worker, and nobody needs one. Also between a crash and the next request.
+    Asleep,
+    /// A request waits for the worker.
+    Starting,
+    /// It crashed again and again. Until the pause is over, requests get an error.
+    Failed,
     Ready(Arc<Worker>),
     Closed,
+}
+
+/// A request that needs the worker, until its whole answer is sent. Meanwhile the app does not sleep.
+pub struct Busy(Arc<Shared>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.activity.end();
+    }
+}
+
+/// A place in the queue of those who wait for a worker.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    fn take(waiting: &'a AtomicUsize, limit: Option<usize>) -> Option<Self> {
+        let place = Self(waiting);
+        // With `place` gone, the number is right again.
+        let before = waiting.fetch_add(1, Ordering::Relaxed);
+        limit.is_none_or(|limit| before < limit).then_some(place)
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The processes of an app and their processor time.
+#[derive(Default)]
+struct Processes {
+    /// Each with the time that we saw last.
+    alive: BTreeMap<u32, Duration>,
+    ended: Duration,
+}
+
+/// One process, as long as it runs.
+struct Alive {
+    shared: Arc<Shared>,
+    pid: u32,
+}
+
+impl Alive {
+    fn new(shared: &Arc<Shared>, pid: u32) -> Self {
+        let mut processes = shared.processes();
+        processes.alive.insert(pid, Duration::ZERO);
+        drop(processes);
+        Self {
+            shared: Arc::clone(shared),
+            pid,
+        }
+    }
+
+    /// Notes the processor time while the process is still there.
+    fn look(&self) {
+        let now = usage::processor_time(self.pid);
+        self.shared.processes().alive.insert(self.pid, now);
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        let mut processes = self.shared.processes();
+        let last = processes.alive.remove(&self.pid);
+        processes.ended += last.unwrap_or_default();
+    }
+}
+
+/// What an app does and uses (OBS-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// `asleep`, `starting`, `ready`, `draining` or `failed` (docs/prd.md, "App lifecycle").
+    pub state: &'static str,
+    /// Why it failed.
+    pub reason: Option<String>,
+    pub pid: Option<u32>,
+    /// Bytes, of all its workers.
+    pub memory: u64,
+    /// Of all its workers so far. What a worker used right before a crash is not in it.
+    pub processor_time: Duration,
+    /// The requests for the worker now, and all so far.
+    pub active: u64,
+    pub requests: u64,
+    /// How many workers got ready, and how long the last one took.
+    pub wakes: u64,
+    pub last_wake: Option<Duration>,
+    /// How many workers stopped without being asked, or did not start.
+    pub crashes: u64,
 }
 
 #[derive(Clone)]
@@ -106,6 +223,9 @@ struct Status {
     state: State,
     /// How many starts failed, and why the last one did.
     failures: (u64, String),
+    wakes: u64,
+    last_wake: Option<Duration>,
+    crashes: u64,
 }
 
 /// A cache tag that a worker revalidated.
@@ -143,9 +263,20 @@ struct Shared {
     /// When a worker that drains is killed.
     deadline: watch::Sender<Option<Instant>>,
     status: watch::Sender<Status>,
+    activity: Activity,
+    waiting: AtomicUsize,
+    processes: std::sync::Mutex<Processes>,
+    /// The workers that fell asleep and finish what they have.
+    draining: AtomicUsize,
 }
 
 impl Shared {
+    fn processes(&self) -> std::sync::MutexGuard<'_, Processes> {
+        self.processes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn new(config: Config, on_tag: OnTag) -> Self {
         Self {
             config,
@@ -159,10 +290,17 @@ impl Shared {
             after_signal: watch::channel(None).0,
             deadline: watch::channel(None).0,
             status: watch::channel(Status {
-                state: State::Down,
+                state: State::Asleep,
                 failures: (0, String::new()),
+                wakes: 0,
+                last_wake: None,
+                crashes: 0,
             })
             .0,
+            activity: Activity::new(),
+            waiting: AtomicUsize::new(0),
+            processes: std::sync::Mutex::default(),
+            draining: AtomicUsize::new(0),
         }
     }
 }
@@ -198,7 +336,8 @@ impl Supervisor {
         }
         let shared = Arc::new(Shared::new(config, Box::new(on_tag)));
         let stop = CancellationToken::new();
-        let task = tokio::spawn(run(Arc::clone(&shared), stop.clone()));
+        let name = Arc::clone(&shared.config.name);
+        let task = tokio::spawn(log::of(name, run(Arc::clone(&shared), stop.clone())));
         Ok(Self {
             shared,
             stop,
@@ -206,12 +345,21 @@ impl Supervisor {
         })
     }
 
-    /// The worker, started first when there is none.
+    /// Says that a request needs the worker, until the result is dropped.
+    #[must_use]
+    pub fn busy(&self) -> Busy {
+        self.shared.activity.begin();
+        Busy(Arc::clone(&self.shared))
+    }
+
+    /// The worker, started first when there is none. It stays as long as `_busy`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the worker does not start, or after [`Self::stop`].
-    pub async fn worker(&self) -> Result<Arc<Worker>, Unavailable> {
+    /// Returns an error when the worker does not start, when it crashed too often, when too many
+    /// requests wait for it, or after [`Self::stop`].
+    pub async fn worker(&self, _busy: &Busy) -> Result<Arc<Worker>, Unavailable> {
+        let mut place = None;
         let mut status = self.shared.status.subscribe();
         let failures = status.borrow().failures.0;
         loop {
@@ -220,10 +368,18 @@ impl Supervisor {
                 match &now.state {
                     State::Ready(worker) => return Ok(Arc::clone(worker)),
                     State::Closed => return Err(Unavailable("the server is stopping".into())),
-                    State::Down if now.failures.0 > failures => {
+                    State::Failed => return Err(Unavailable(now.failures.1.clone())),
+                    State::Asleep | State::Starting if now.failures.0 > failures => {
                         return Err(Unavailable(now.failures.1.clone()));
                     }
-                    State::Down => self.shared.demand.notify_one(),
+                    State::Asleep | State::Starting => self.shared.demand.notify_one(),
+                }
+            }
+            if place.is_none() {
+                let limit = self.shared.config.queue_limit;
+                place = Place::take(&self.shared.waiting, limit);
+                if place.is_none() {
+                    return Err(Unavailable("too many requests wait for the worker".into()));
                 }
             }
             if status.changed().await.is_err() {
@@ -238,6 +394,48 @@ impl Supervisor {
         match &self.shared.status.borrow().state {
             State::Ready(worker) => Some(Arc::clone(worker)),
             _ => None,
+        }
+    }
+
+    /// What the app does and uses now. Reads files of `/proc`, which can take some milliseconds.
+    #[must_use]
+    pub fn report(&self) -> Report {
+        let pids: Vec<u32> = self.shared.processes().alive.keys().copied().collect();
+        let memory = pids.iter().map(|pid| usage::memory(*pid)).sum();
+        let times: Vec<Duration> = pids.iter().map(|p| usage::processor_time(*p)).collect();
+        let processor_time = {
+            let mut processes = self.shared.processes();
+            for (pid, time) in pids.iter().zip(times) {
+                if let Some(last) = processes.alive.get_mut(pid) {
+                    // A process that just ended has no time any more.
+                    *last = time.max(*last);
+                }
+            }
+            processes.ended + processes.alive.values().sum::<Duration>()
+        };
+        let status = self.shared.status.borrow().clone();
+        let (active, requests) = self.shared.activity.requests();
+        let is_draining = self.shared.draining.load(Ordering::Relaxed) > 0;
+        Report {
+            state: match status.state {
+                State::Asleep if !is_draining => "asleep",
+                State::Asleep | State::Closed => "draining",
+                State::Starting => "starting",
+                State::Failed => "failed",
+                State::Ready(_) => "ready",
+            },
+            reason: matches!(status.state, State::Failed).then_some(status.failures.1),
+            pid: match &status.state {
+                State::Ready(worker) => Some(worker.pid),
+                _ => None,
+            },
+            memory,
+            processor_time,
+            active,
+            requests,
+            wakes: status.wakes,
+            last_wake: status.last_wake,
+            crashes: status.crashes,
         }
     }
 
@@ -281,6 +479,7 @@ impl Supervisor {
 /// A started worker process.
 struct Running {
     worker: Arc<Worker>,
+    alive: Option<Alive>,
     _sockets: Sockets,
     child: Child,
     /// Messages to the worker. A task writes them, so that a worker that does not read holds nothing
@@ -318,7 +517,23 @@ enum End {
     Exit(io::Result<ExitStatus>),
     /// Its socket is gone.
     Lost,
+    /// Nobody uses it, and no request can get it any more.
+    Idle,
     Stop,
+}
+
+/// Lets the app sleep, unless somebody needs the worker again. A request says that it is there before
+/// it looks at the state, and the state cannot change during this look at the requests. So either we
+/// see the request here, or it sees that there is no worker.
+fn fall_asleep(shared: &Shared, idle: Duration) -> bool {
+    shared.status.send_if_modified(|status| {
+        let is_idle = shared.activity.is_idle(idle);
+        if is_idle {
+            shared.draining.fetch_add(1, Ordering::Relaxed);
+            status.state = State::Asleep;
+        }
+        is_idle
+    })
 }
 
 async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationToken) -> End {
@@ -326,6 +541,13 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
     let mut late_tag = shared.late_tag.subscribe();
     let mut lost = shared.lost.subscribe();
     let generation = running.worker.generation;
+    let idle = async |shared: &Shared| match shared.config.sleep {
+        Sleep::After { idle, .. } => {
+            shared.activity.idle(idle).await;
+            idle
+        }
+        Sleep::Never | Sleep::AlwaysOn => std::future::pending().await,
+    };
     loop {
         signal.mark_unchanged();
         pass_signal(running, shared);
@@ -345,6 +567,9 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
             () = stop.cancelled() => return End::Stop,
             Ok(_) = lost.wait_for(|lost| *lost == generation) => return End::Lost,
             Ok(()) = late_tag.changed() => {}
+            time = idle(shared) => if fall_asleep(shared, time) {
+                return End::Idle;
+            },
         }
     }
 }
@@ -420,6 +645,73 @@ fn ended_by_app(exit: &io::Result<ExitStatus>) -> Option<u8> {
     Some(u8::try_from(code).unwrap_or(1))
 }
 
+/// The exit code when a signal to the server ended the worker, through the app's own handler.
+fn ended_by_signal(
+    running: &Running,
+    shared: &Shared,
+    exit: &io::Result<ExitStatus>,
+) -> Option<u8> {
+    running.signal?;
+    if shared.config.manual_signals {
+        return Some(exit.as_ref().map_or(1, |status| exit_code(*status)));
+    }
+    ended_by_app(exit)
+}
+
+/// Lets a worker without a socket finish the requests that it has. Some can still be on their way to
+/// it, and a worker that drains closes the connections where it sees none.
+async fn replace(running: Running, shared: Arc<Shared>, stop: CancellationToken) {
+    let _ = timeout(LAST_REQUESTS, stop.cancelled()).await;
+    drain(running, &shared, None).await;
+}
+
+/// Ends the worker of an app that fell asleep.
+async fn retire(running: Running, shared: Arc<Shared>) {
+    let most = match shared.config.sleep {
+        Sleep::After { drain, .. } => Some(drain),
+        Sleep::Never | Sleep::AlwaysOn => None,
+    };
+    drain(running, &shared, most).await;
+    shared.draining.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// The time after repeated crashes when requests get an error. `false` when the server stops.
+async fn pause(shared: &Shared, stop: &CancellationToken, until: Instant, why: String) -> bool {
+    shared.status.send_modify(|status| {
+        status.state = State::Failed;
+        status.failures.1 = why;
+    });
+    tokio::select! {
+        () = stop.cancelled() => return false,
+        () = sleep_until(until) => {}
+    }
+    // Of the requests that got an error. The next one asks again.
+    forget_demand(shared).await;
+    set(shared, State::Asleep);
+    true
+}
+
+async fn forget_demand(shared: &Shared) {
+    tokio::select! {
+        biased;
+        () = shared.demand.notified() => {}
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// Gives the worker, which took `time` to start, to those who wait for it.
+async fn ready(shared: &Shared, running: &Running, time: Duration) {
+    shared.activity.started();
+    shared.status.send_modify(|status| {
+        status.state = State::Ready(Arc::clone(&running.worker));
+        status.wakes += 1;
+        status.last_wake = Some(time);
+    });
+    // Several requests may have asked for this one worker. What is left of that must not start
+    // another one after a crash.
+    forget_demand(shared).await;
+}
+
 async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     let _closed = Closed(Arc::clone(&shared));
     let mut heap = shared.config.heap;
@@ -428,72 +720,68 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
     // The workers that lost their socket and finish what they have.
     let mut replaced = JoinSet::new();
     let mut was_stopped = false;
+    let mut demanded = Instant::now();
     for generation in 1.. {
         let started = tokio::select! {
             () = stop.cancelled() => break,
             started = async {
-                shared.demand.notified().await;
+                if shared.config.sleep != Sleep::AlwaysOn {
+                    shared.demand.notified().await;
+                }
+                set(&shared, State::Starting);
                 sleep_until(not_before).await;
+                demanded = Instant::now();
                 start(&shared, generation, heap).await
             } => started,
         };
         while replaced.try_join_next().is_some() {}
         let began = Instant::now();
-        let heap_full = match started {
+        let (heap_full, why) = match started {
             Ok(mut running) => {
                 was_stopped = false;
-                set(&shared, State::Ready(Arc::clone(&running.worker)));
-                // Several requests may have asked for this one worker. What is left of that must
-                // not start another one after a crash.
-                tokio::select! {
-                    biased;
-                    () = shared.demand.notified() => {}
-                    () = std::future::ready(()) => {}
-                }
+                ready(&shared, &running, demanded.elapsed()).await;
                 let exit = match watch_over(&mut running, &shared, &stop).await {
                     End::Exit(exit) => exit,
                     End::Lost => {
                         log::error(format_args!("the worker lost its socket; starting another"));
-                        set(&shared, State::Down);
-                        // It finishes the requests that it has. Some can still be on their way to it,
-                        // and a worker that drains closes the connections where it sees none.
-                        let (shared, stop) = (Arc::clone(&shared), stop.clone());
-                        replaced.spawn(async move {
-                            let _ = timeout(LAST_REQUESTS, stop.cancelled()).await;
-                            drain(running, &shared).await;
-                        });
+                        set(&shared, State::Asleep);
+                        replaced.spawn(log::of(log::app(), {
+                            replace(running, Arc::clone(&shared), stop.clone())
+                        }));
+                        continue;
+                    }
+                    End::Idle => {
+                        // It served well, so the next one starts without a pause.
+                        delay = Duration::ZERO;
+                        let retired = retire(running, Arc::clone(&shared));
+                        replaced.spawn(log::of(log::app(), retired));
                         continue;
                     }
                     End::Stop => {
                         set(&shared, State::Closed);
-                        drain(running, &shared).await;
+                        drain(running, &shared, None).await;
                         break;
                     }
                 };
-                if shared.config.manual_signals && running.signal.is_some() {
-                    set(&shared, State::Closed);
-                    let code = exit.ok().map_or(1, exit_code);
-                    let after = AfterSignal::Exited(code);
-                    shared.after_signal.send_replace(Some(after));
-                    break;
-                }
-                if running.signal.is_some()
-                    && let Some(code) = ended_by_app(&exit)
-                {
+                if let Some(code) = ended_by_signal(&running, &shared, &exit) {
                     set(&shared, State::Closed);
                     let after = AfterSignal::Exited(code);
                     shared.after_signal.send_replace(Some(after));
                     break;
                 }
-                set(&shared, State::Down);
+                shared.status.send_modify(|status| {
+                    status.state = State::Asleep;
+                    status.crashes += 1;
+                });
                 // Before the next start: a message of the old worker must not arrive late.
                 let _ = running.messages.await;
                 if let Some(stderr) = running.stderr {
                     // Bounded, because a child of the worker may keep the pipe open.
                     let _ = timeout(Duration::from_secs(1), stderr).await;
                 }
-                log::error(format_args!("the worker stopped: {}", describe(exit)));
-                running.heap_full.load(Ordering::Relaxed)
+                let why = format!("the worker stopped: {}", describe(exit));
+                log::error(format_args!("{why}"));
+                (running.heap_full.load(Ordering::Relaxed), why)
             }
             Err(failure) if failure.stopped && !was_stopped => {
                 // The next one gets no such signal, unless somebody sends another.
@@ -504,9 +792,11 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
             Err(failure) => {
                 log::error(format_args!("{}", failure.message));
                 shared.status.send_modify(|status| {
-                    status.failures = (status.failures.0 + 1, failure.message);
+                    status.state = State::Asleep;
+                    status.failures = (status.failures.0 + 1, failure.message.clone());
+                    status.crashes += 1;
                 });
-                failure.heap_full
+                (failure.heap_full, failure.message)
             }
         };
         delay = if began.elapsed() >= HEALTHY {
@@ -517,6 +807,9 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         not_before = Instant::now() + delay;
         if heap_full && let Some(heap) = &mut heap {
             grow(heap);
+        }
+        if delay > PATIENCE && !pause(&shared, &stop, not_before, why).await {
+            break;
         }
     }
     while replaced.join_next().await.is_some() {}
@@ -536,7 +829,7 @@ fn grow(heap: &mut Heap) {
     let next = heap.start.saturating_mul(2).min(heap.cap);
     if next == heap.start {
         log::error(format_args!(
-            "the app needs more than its largest heap of {next} MiB. Raise it with --max-heap"
+            "the app needs more than its largest heap of {next} MiB. Raise it with --max-heap, or max_heap in next-rs.toml"
         ));
     } else {
         log::error(format_args!(
@@ -558,6 +851,32 @@ fn describe(exit: io::Result<ExitStatus>) -> String {
     }
 }
 
+/// The process of a worker.
+fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> Command {
+    let mut command = Command::new(&config.runtime);
+    command.args(&config.flags);
+    if let Some(heap) = heap {
+        command.arg(format!("--max-old-space-size={}", heap.start));
+    }
+    command
+        .arg(&config.script)
+        .args([&config.build, http, control])
+        .env_clear()
+        .envs(config.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        // With several apps, each line needs the name of its app.
+        .stdout(if config.name.is_empty() {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(Stdio::piped())
+        // Its own group: Ctrl-C reaches only us, and we drain the worker.
+        .process_group(0)
+        .kill_on_drop(true);
+    command
+}
+
 async fn start(
     shared: &Arc<Shared>,
     generation: u64,
@@ -577,32 +896,25 @@ async fn start(
     let listener = UnixListener::bind(&control)
         .map_err(|e| plain(format!("cannot make the socket {}: {e}", control.display())))?;
 
-    let mut command = Command::new(&config.runtime);
-    command.args(&config.flags);
-    if let Some(heap) = heap {
-        command.arg(format!("--max-old-space-size={}", heap.start));
-    }
-    command
-        .arg(&config.script)
-        .args([&config.build, &http, &control])
-        .env_clear()
-        .envs(config.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        // Its own group: Ctrl-C reaches only us, and we drain the worker.
-        .process_group(0)
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|e| {
-        let runtime = config.runtime.display();
-        plain(format!(
-            "cannot start the runtime {runtime}: {e}. Is it installed?"
-        ))
-    })?;
+    let mut child = command(config, heap, &http, &control)
+        .spawn()
+        .map_err(|e| {
+            let runtime = config.runtime.display();
+            plain(format!(
+                "cannot start the runtime {runtime}: {e}. Is it installed?"
+            ))
+        })?;
+    let alive = child.id().map(|pid| Alive::new(shared, pid));
     let heap_full = Arc::new(AtomicBool::new(false));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| tokio::spawn(forward(pipe, Arc::clone(&heap_full))));
+    let label = log::label(&config.name);
+    if let Some(pipe) = child.stdout.take() {
+        let out = tokio::io::stdout();
+        tokio::spawn(forward(pipe, out, label.clone(), Arc::default()));
+    }
+    let stderr = child.stderr.take().map(|pipe| {
+        let out = tokio::io::stderr();
+        tokio::spawn(forward(pipe, out, label, Arc::clone(&heap_full)))
+    });
 
     let handshake = async {
         let (stream, _) = listener.accept().await?;
@@ -645,6 +957,7 @@ async fn start(
                 pid,
                 socket: http,
             }),
+            alive,
             _sockets: sockets,
             child,
             control: write_all(control),
@@ -668,24 +981,28 @@ async fn start(
     }
 }
 
-/// Passes the worker's errors on to our stderr, and notes when its heap is full.
-async fn forward(pipe: tokio::process::ChildStderr, heap_full: Arc<AtomicBool>) {
+/// Passes the output of the worker on, with `label` before each line, and notes when its heap is full.
+async fn forward(
+    pipe: impl AsyncRead + Unpin,
+    mut out: impl AsyncWrite + Unpin,
+    label: String,
+    heap_full: Arc<AtomicBool>,
+) {
     let mut lines = BufReader::new(pipe);
-    let mut out = tokio::io::stderr();
-    let mut line = Vec::new();
+    let mut line = label.clone().into_bytes();
     while let Ok(1..) = lines.read_until(b'\n', &mut line).await {
         if String::from_utf8_lossy(&line).contains(HEAP_FULL) {
             heap_full.store(true, Ordering::Relaxed);
         }
         let _ = out.write_all(&line).await;
-        line.clear();
+        line.truncate(label.len());
     }
 }
 
 /// Handles the messages of a ready worker until it closes the socket.
 fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> JoinHandle<()> {
     let shared = Arc::clone(shared);
-    tokio::spawn(async move {
+    tokio::spawn(log::of(log::app(), async move {
         loop {
             match receive(&mut reader).await {
                 Ok(Some(FromWorker::RevalidateTag(tag))) => {
@@ -695,6 +1012,12 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
                 Ok(Some(FromWorker::SignalUnhandled)) => {
                     let after = Some(AfterSignal::Unhandled);
                     shared.after_signal.send_replace(after);
+                }
+                Ok(Some(FromWorker::WaitUntilStart)) => {
+                    shared.activity.background(generation, true);
+                }
+                Ok(Some(FromWorker::WaitUntilEnd)) => {
+                    shared.activity.background(generation, false);
                 }
                 Ok(Some(FromWorker::Hello { .. } | FromWorker::Ready)) => {}
                 Ok(None) => return,
@@ -707,7 +1030,7 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
                 }
             }
         }
-    })
+    }))
 }
 
 /// Keeps the tag for the next worker. When a replaced worker sent it, the current one hears of it too.
@@ -751,17 +1074,33 @@ async fn send(writer: &mut OwnedWriteHalf, message: &ToWorker) -> io::Result<()>
     writer.write_all(&control::encode(message)?).await
 }
 
-async fn drain(mut running: Running, shared: &Shared) {
+/// Ends the worker after its work. Kills it when the server cannot wait any longer, or after `most`.
+async fn drain(mut running: Running, shared: &Shared, most: Option<Duration>) {
+    if let Some(alive) = &running.alive {
+        alive.look();
+    }
     let mut signal = shared.signal.subscribe();
     pass_signal(&mut running, shared);
     // An error means that the worker is gone already.
     let _ = running.control.send(ToWorker::Drain);
     let mut deadline = shared.deadline.subscribe();
     let late = async {
-        let at = deadline.wait_for(Option::is_some).await.map(|at| *at);
-        // An error: the supervisor is gone, and nobody waits for the worker any more.
-        if let Ok(Some(at)) = at {
-            sleep_until(at).await;
+        let own = async {
+            match most {
+                Some(most) => tokio::time::sleep(most).await,
+                None => std::future::pending().await,
+            }
+        };
+        let server = async {
+            let at = deadline.wait_for(Option::is_some).await.map(|at| *at);
+            // An error: the supervisor is gone, and nobody waits for the worker any more.
+            if let Ok(Some(at)) = at {
+                sleep_until(at).await;
+            }
+        };
+        tokio::select! {
+            () = own => {}
+            () = server => {}
         }
     };
     tokio::pin!(late);
@@ -815,6 +1154,9 @@ mod tests {
     #[test]
     fn cac_1_the_last_revalidation_wins_whichever_worker_made_it() {
         let config = Config {
+            name: Arc::default(),
+            sleep: Sleep::Never,
+            queue_limit: None,
             runtime: PathBuf::new(),
             flags: vec![],
             heap: None,

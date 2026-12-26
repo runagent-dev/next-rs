@@ -1,0 +1,41 @@
+# 0004: how many apps share one server
+
+Date: 2026-12-26. Status: accepted for Phase 2. Requirements: APP-1 to APP-4, APP-6, OBS-1, SEC-1, SEC-5.
+
+## Each app also has a private address
+
+`next-rs serve` listens at one public address and finds the app by the `host` header. An unknown name gets 404.
+
+Next.js also sends requests to the app itself: `res.revalidate()` and the redirect of a Server Action go to
+`__NEXT_PRIVATE_ORIGIN`. Apps do the same with `http://localhost:${PORT}`. At the public address such a request
+does not name an app. So each app gets a second listener, at `127.0.0.1` and a free port, where only it answers.
+`PORT` and `request.url` in the app have that port. For the app this is as `next start` behind a proxy.
+
+- An app that calls `http://localhost:3000` with a fixed port gets 404. It has to use `PORT` or its public URL.
+- The port changes with each start of the server.
+- Any program on the machine can reach that port, as it can reach the port of `next start`.
+
+## What a worker gets of our environment
+
+Only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`, then its `env_file`. `start` still passes everything on,
+because there the environment is that of the app. An `env_file` reads as a `.env` file of Next.js, but a `$` stays
+a `$` and a line that is no variable is an error.
+
+## When an app sleeps
+
+After `idle_timeout` (10 minutes) without a request for the worker, an open answer or `waitUntil` work. The worker
+says when that work begins and ends (protocol 5). Then it gets `drain`, as at a stop of the server, and a request
+that comes meanwhile starts a new one. Files and prerendered pages do not wake an app and do not keep it awake.
+
+What sleep takes away: everything in the memory of the worker, such as a counter, a timer or an interval. An app
+with timers needs `always_on = true`. APP-6 is P1, but without it such an app could not move to `serve`, and the
+risks of the PRD name it as the fallback for Phase 2.
+
+## When an app fails
+
+A crashed worker starts again at the next request, after 100 ms, then 200 ms, and so on up to 5 s. While that pause
+is short, requests wait. When it is longer than 1 s, they get 503 at once until it is over: the state `failed`.
+At most `queue_limit` requests of an app wait for its worker; others get 503.
+
+An error in the config, in an `env_file` or in one build keeps the whole server from starting, with the name of the
+app. Two apps cannot have the same build folder, because a worker writes its new pages there.

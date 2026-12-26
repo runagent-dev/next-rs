@@ -57,21 +57,28 @@ fn queue() -> Option<&'static SyncSender<Entry>> {
     let start = || {
         let (queue, entries) = sync_channel(MAX_WAITING);
         let thread = std::thread::Builder::new().name("log".to_owned());
-        thread.spawn(move || write(&entries)).ok()?;
+        thread
+            .spawn(move || write(&entries, &LOST, io::stderr(), io::stdout()))
+            .ok()?;
         Some(queue)
     };
     QUEUE.get_or_init(start).as_ref()
 }
 
-fn write(entries: &Receiver<Entry>) {
+fn write(
+    entries: &Receiver<Entry>,
+    lost: &AtomicU64,
+    mut errors: impl io::Write,
+    mut output: impl io::Write,
+) {
     for entry in entries {
-        let lost = LOST.swap(0, Ordering::Relaxed);
+        let lost = lost.swap(0, Ordering::Relaxed);
         if lost > 0 {
-            let _ = writeln!(io::stderr(), "next-rs: {lost} lines of the log are lost");
+            let _ = writeln!(errors, "next-rs: {lost} lines of the log are lost");
         }
         let _ = match entry {
-            Entry::Error(line) => writeln!(io::stderr(), "{line}"),
-            Entry::Info(line) => writeln!(io::stdout(), "{line}"),
+            Entry::Error(line) => writeln!(errors, "{line}"),
+            Entry::Info(line) => writeln!(output, "{line}"),
             Entry::Flush(done) => done.try_send(()).map_err(io::Error::other),
         };
     }
@@ -167,5 +174,24 @@ impl Sink for Own {
             // It says nothing, and goes away.
             let _ = is_done.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_4_the_log_says_how_many_lines_were_lost() {
+        let (queue, entries) = sync_channel(2);
+        for line in ["one", "two"] {
+            queue.send(Entry::Error(line.to_owned())).expect("room");
+        }
+        drop(queue);
+        let (mut errors, mut output) = (vec![], vec![]);
+        write(&entries, &AtomicU64::new(3), &mut errors, &mut output);
+        let errors = String::from_utf8(errors).expect("text");
+        assert_eq!(errors, "next-rs: 3 lines of the log are lost\none\ntwo\n");
+        assert_eq!(output, b"");
     }
 }

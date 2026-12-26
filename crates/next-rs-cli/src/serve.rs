@@ -44,7 +44,8 @@ relative path starts at the folder of the file:
   [[apps]]
   name = \"shop\"
   build = \"/srv/shop/.next-rs\"
-  hosts = [\"shop.example.com\"]
+  hosts = [\"shop.example.com\"]  # a proxy in front must pass this name on in `host`;
+                                # x-forwarded-host does not select an app
   env_file = \"shop.env\"         # the variables of the app (default: none)
   always_on = false             # true for an app with timers of its own: it never sleeps
 
@@ -82,7 +83,11 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
         let app = to_serve(app, drain).map_err(|e| format!("the app {name}: {e}"))?;
         for folder in ["", "files", "cache"] {
             // Each of them can be a link. What is missing has no pages to share.
-            let Ok(folder) = app.build.join(folder).canonicalize() else {
+            let path = app.build.join(folder);
+            let Ok(folder) = path.canonicalize() else {
+                if path.is_symlink() {
+                    return Err(leads_nowhere(&name, &path).into());
+                }
                 continue;
             };
             // A worker writes there.
@@ -100,11 +105,7 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
             // Also a hard link, as `cp -al` makes it, is the same file.
             let Ok(meta) = path.metadata() else {
                 if path.is_symlink() {
-                    let path = path.display();
-                    let why = "A worker could make what is there, also for another app";
-                    return Err(
-                        format!("the app {name}: the link {path} leads nowhere. {why}").into(),
-                    );
+                    return Err(leads_nowhere(&name, &path).into());
                 }
                 continue;
             };
@@ -136,6 +137,12 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
         admin_socket: config.server.admin_socket,
     };
     run_server(apps, options)
+}
+
+fn leads_nowhere(app: &str, link: &Path) -> String {
+    let link = link.display();
+    let why = "A worker could make what is there, also for another app";
+    format!("the app {app}: the link {link} leads nowhere. {why}")
 }
 
 /// Where Next.js writes in a build: its pages and the values of `fetch` (`file-system-cache.ts`), with the

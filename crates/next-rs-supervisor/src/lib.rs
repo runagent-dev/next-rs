@@ -35,7 +35,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::activity::Activity;
@@ -206,7 +206,10 @@ impl Alive {
     /// Notes the processor time while the process is still there.
     fn look(&self) {
         let now = usage::processor_time(self.pid);
-        self.shared.processes().alive.insert(self.pid, now);
+        if let Some(last) = self.shared.processes().alive.get_mut(&self.pid) {
+            // A process that just ended has no time any more.
+            *last = now.max(*last);
+        }
     }
 }
 
@@ -228,7 +231,7 @@ pub struct Report {
     pub pid: Option<u32>,
     /// Bytes, of all its workers.
     pub memory: u64,
-    /// Of all its workers so far. What a worker used right before a crash is not in it.
+    /// Of all its workers so far. What a worker used in the last `LOOK` before a crash is not in it.
     pub processor_time: Duration,
     /// The requests for the worker now, and all so far.
     pub active: u64,
@@ -570,6 +573,9 @@ fn fall_asleep(shared: &Shared, idle: Duration) -> bool {
     })
 }
 
+/// How often we note the processor time of a worker: after a crash nobody can ask for it any more.
+const LOOK: Duration = Duration::from_secs(2);
+
 async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationToken) -> End {
     let mut signal = shared.signal.subscribe();
     let mut late_tag = shared.late_tag.subscribe();
@@ -582,6 +588,8 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
         }
         Sleep::Never | Sleep::AlwaysOn { .. } => std::future::pending().await,
     };
+    let mut look = tokio::time::interval(LOOK);
+    look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         signal.mark_unchanged();
         pass_signal(running, shared);
@@ -603,6 +611,9 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
             Ok(()) = late_tag.changed() => {}
             time = idle(shared) => if fall_asleep(shared, time) {
                 return End::Idle;
+            },
+            _ = look.tick() => if let Some(alive) = &running.alive {
+                alive.look();
             },
         }
     }
@@ -1201,6 +1212,7 @@ fn forward<P: AsyncRead + Unpin, S: Sink>(
         let mut lines = BufReader::with_capacity(64 * 1024, pipe);
         let mut ready = label.clone().into_bytes();
         let mut this = 0;
+        let mut was_cut = false;
         while let Ok(1..) = (&mut lines)
             .take(MAX_LINE)
             .read_until(b'\n', &mut ready)
@@ -1209,12 +1221,19 @@ fn forward<P: AsyncRead + Unpin, S: Sink>(
             if String::from_utf8_lossy(&ready[this..]).contains(HEAP_FULL) {
                 heap_full.store(true, Ordering::Relaxed);
             }
-            // The next line in the log can be that of another app.
-            if !label.is_empty() && !ready.ends_with(b"\n") {
-                ready.push(b'\n');
+            if was_cut && ready[this + label.len()..] == *b"\n" {
+                // Of the line that we ended already.
+                ready.truncate(this);
+                was_cut = false;
+            } else {
+                // The next line in the log can be that of another app.
+                was_cut = !label.is_empty() && !ready.ends_with(b"\n");
+                if was_cut {
+                    ready.push(b'\n');
+                }
             }
             // Lines that are here already leave together: each write costs a change of threads.
-            if !lines.buffer().contains(&b'\n') {
+            if !ready.is_empty() && !lines.buffer().contains(&b'\n') {
                 writing.fetch_add(1, Ordering::Relaxed);
                 let late = async {
                     ended.cancelled().await;
@@ -1477,6 +1496,29 @@ mod tests {
         )
         .await;
         assert_eq!(same.concat(), input.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn app_1_the_end_of_a_line_that_was_cut_is_no_line_of_its_own() {
+        let part = "x".repeat(usize::try_from(MAX_LINE).expect("small"));
+        for (input, expected) in [
+            (format!("{part}\n"), format!("[a] {part}\n")),
+            (
+                format!("{part}\n\nnext\n"),
+                format!("[a] {part}\n[a] \n[a] next\n"),
+            ),
+        ] {
+            let mut out = vec![];
+            forward(
+                input.as_bytes(),
+                &mut out,
+                "[a] ".to_owned(),
+                Arc::default(),
+                &Output::default(),
+            )
+            .await;
+            assert!(out.concat() == expected.as_bytes(), "{} bytes", input.len());
+        }
     }
 
     #[tokio::test]

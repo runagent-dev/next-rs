@@ -397,6 +397,11 @@ describe('many apps', { concurrency: 4 }, () => {
     // Nor when it is not there yet: the first app that writes makes it.
     rmSync(empty, { recursive: true });
     await assert.rejects(nextRsServe([a, b]), /app0: the link .*fetch-cache leads nowhere/);
+    for (const { build } of [a, b]) {
+      rmSync(join(build, 'cache'), { recursive: true, force: true });
+      symlinkSync(empty, join(build, 'cache'));
+    }
+    await assert.rejects(nextRsServe([a, b]), /app0: the link .*app0\/cache leads nowhere/);
   });
 
   test('APP-1 an app that writes a line without an end does not fill the memory of the server', { skip }, async (t) => {
@@ -518,6 +523,16 @@ describe('many apps', { concurrency: 4 }, () => {
     // And for people.
     const { stdout } = await promisify(execFile)(binary, ['status', '-c', join(server.folder, 'next-rs.toml')]);
     assert.match(stdout, /^app0 +ready .*\napp1 +asleep /m);
+  });
+
+  test('OBS-1 the CPU time of a worker that crashed counts, also when nobody asked before', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1));
+    await get(server, 'app0', '/dash');
+    // The server looks every 2 seconds.
+    await pause(3000);
+    await get(server, 'app0', '/api/crash', { method: 'POST' });
+    const app = await until(server, 'app0', ({ crashes, pid }) => crashes === 1 && pid === null);
+    assert.ok(app.cpuSeconds > 0.05, JSON.stringify(app));
   });
 
   test('SEC-5 only the user of the server can use the admin socket, and a second server does not take it', { skip }, async (t) => {

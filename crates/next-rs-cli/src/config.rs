@@ -159,7 +159,29 @@ pub fn load(file: &Path) -> Result<Config, String> {
     parse(&text, folder).map_err(|e| format!("{shown}: {}", e.trim_end()))
 }
 
-/// Without the text of the line, which can be a secret (SEC-1).
+/// What an error can name.
+const SETTINGS: [&str; 18] = [
+    "server",
+    "defaults",
+    "apps",
+    "listen",
+    "admin_socket",
+    "trusted_proxies",
+    "name",
+    "build",
+    "hosts",
+    "env_file",
+    "always_on",
+    "drain_timeout",
+    "idle_timeout",
+    "start_timeout",
+    "runtime",
+    "memory_profile",
+    "max_heap",
+    "queue_limit",
+];
+
+/// Without the text of the line, which can be a secret (SEC-1). Of that, only the name of a setting.
 fn describe(text: &str, error: &toml::de::Error) -> String {
     let message = error.message();
     // `invalid type: string "<the value>", expected a boolean`
@@ -168,9 +190,17 @@ fn describe(text: &str, error: &toml::de::Error) -> String {
         _ => message.to_owned(),
     };
     let before = error.span().and_then(|span| text.get(..span.start));
-    match before.map(|before| before.matches('\n').count() + 1) {
-        Some(line) => format!("line {line}: {message}"),
-        None => message,
+    let Some(line) = before.map(|before| before.matches('\n').count()) else {
+        return message;
+    };
+    let words = text.lines().nth(line).unwrap_or_default();
+    let word = words.split(['=', ']']).next().unwrap_or_default();
+    let word = word.trim_matches([' ', '\t', '[']);
+    let setting = SETTINGS.iter().find(|name| **name == word);
+    let line = line + 1;
+    match setting.filter(|name| !message.contains(&format!("`{name}`"))) {
+        Some(name) => format!("line {line}: `{name}`: {message}"),
+        None => format!("line {line}: {message}"),
     }
 }
 
@@ -358,7 +388,9 @@ mod tests {
         let text = TWO.replacen("[[apps]]", "[[apps]]\nalways_on = \"hunter2, expected\"", 1);
         let error = parse(&text, Path::new("/")).expect_err("no boolean");
         assert!(!error.contains("hunter2"), "{error}");
-        assert!(error.contains("expected a boolean"), "{error}");
+        assert!(error.contains("`always_on`: expected a boolean"), "{error}");
+        let error = parse("[apps]\nname = 1", Path::new("/")).expect_err("one bracket");
+        assert_eq!(error, "line 1: `apps`: expected a sequence");
     }
 
     #[test]
@@ -378,6 +410,7 @@ mod tests {
             ("queue_limit = 7", "max_workers = 2", "max_workers"),
             ("[defaults]", "[cache]", "cache"),
             ("queue_limit = 7", "queue_limit = 0", "nonzero"),
+            ("queue_limit = 7", "queue_limit = -7", "`queue_limit`"),
             (
                 "name = \"jobs\"",
                 "name = \"shop\"",

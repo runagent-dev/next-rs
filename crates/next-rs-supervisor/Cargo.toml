@@ -11,7 +11,7 @@ license.workspace = true
 next-rs-protocol = { path = "../next-rs-protocol" }
 rustix = { version = "1", features = ["param", "process"] }
 tempfile = "3"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = "0.7"
 
 [dev-dependencies]

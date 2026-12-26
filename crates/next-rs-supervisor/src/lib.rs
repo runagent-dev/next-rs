@@ -28,7 +28,7 @@ use rustix::process::{
     Pid, Signal, WaitOptions, kill_process_group, test_kill_process_group, waitpgid,
 };
 use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
 };
 use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -39,6 +39,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::activity::Activity;
+use crate::log::{Own, Sink};
 use crate::sockets::Sockets;
 
 const FIRST_DELAY: Duration = Duration::from_millis(100);
@@ -430,6 +431,9 @@ impl Supervisor {
     /// What the app does and uses now. Reads files of `/proc`, which can take some milliseconds.
     #[must_use]
     pub fn report(&self) -> Report {
+        // First of all: an app that sleeps now has no memory any more, but not the other way round.
+        let status = self.shared.status.borrow().clone();
+        let is_draining = self.shared.draining.load(Ordering::Relaxed) > 0;
         let pids: Vec<u32> = self.shared.processes().alive.keys().copied().collect();
         let memory = pids.iter().map(|pid| usage::memory(*pid)).sum();
         let times: Vec<Duration> = pids.iter().map(|p| usage::processor_time(*p)).collect();
@@ -443,9 +447,7 @@ impl Supervisor {
             }
             processes.ended + processes.alive.values().sum::<Duration>()
         };
-        let status = self.shared.status.borrow().clone();
         let (active, requests) = self.shared.activity.requests();
-        let is_draining = self.shared.draining.load(Ordering::Relaxed) > 0;
         Report {
             state: match status.state {
                 State::Asleep if !is_draining => "asleep",
@@ -727,11 +729,18 @@ struct Output {
     tasks: Vec<JoinHandle<()>>,
     /// How many of them write now, to a reader that can be slow.
     writing: Arc<AtomicUsize>,
+    /// The worker is gone. From now on they do not wait for ever for that reader: each has a pipe open.
+    ended: CancellationToken,
 }
 
 /// Waits until the output of a process that ended is passed on.
 async fn last_lines(shared: &Shared, output: Output, most_quiet: Duration, most: Duration) {
-    let Output { tasks, writing } = output;
+    let Output {
+        tasks,
+        writing,
+        ended,
+    } = output;
+    ended.cancel();
     let begin = Instant::now();
     let mut quiet = begin;
     while tasks.iter().any(|task| !task.is_finished()) {
@@ -1117,15 +1126,11 @@ async fn start(
     let label = log::label(&config.name);
     let mut output = Output::default();
     if let Some(pipe) = child.stdout.take() {
-        let out = tokio::io::stdout();
-        let writing = Arc::clone(&output.writing);
-        let task = forward(pipe, out, label.clone(), Arc::default(), writing);
+        let task = forward(pipe, Own::Output, label.clone(), Arc::default(), &output);
         output.tasks.push(tokio::spawn(task));
     }
     if let Some(pipe) = child.stderr.take() {
-        let out = tokio::io::stderr();
-        let writing = Arc::clone(&output.writing);
-        let task = forward(pipe, out, label, Arc::clone(&heap_full), writing);
+        let task = forward(pipe, Own::Error, label, Arc::clone(&heap_full), &output);
         output.tasks.push(tokio::spawn(task));
     }
 
@@ -1183,34 +1188,50 @@ async fn start(
 const MAX_LINE: u64 = 64 * 1024;
 
 /// Passes the output of the worker on, with `label` before each line, and notes when its heap is full.
-async fn forward(
-    pipe: impl AsyncRead + Unpin,
-    mut out: impl AsyncWrite + Unpin,
+fn forward<P: AsyncRead + Unpin, S: Sink>(
+    pipe: P,
+    mut out: S,
     label: String,
     heap_full: Arc<AtomicBool>,
-    writing: Arc<AtomicUsize>,
-) {
-    let mut lines = BufReader::new(pipe);
-    let mut line = label.clone().into_bytes();
-    while let Ok(1..) = (&mut lines)
-        .take(MAX_LINE)
-        .read_until(b'\n', &mut line)
-        .await
-    {
-        if String::from_utf8_lossy(&line).contains(HEAP_FULL) {
-            heap_full.store(true, Ordering::Relaxed);
+    output: &Output,
+) -> impl Future<Output = ()> + use<P, S> {
+    let (writing, ended) = (Arc::clone(&output.writing), output.ended.clone());
+    async move {
+        // As much as a pipe holds.
+        let mut lines = BufReader::with_capacity(64 * 1024, pipe);
+        let mut ready = label.clone().into_bytes();
+        let mut this = 0;
+        while let Ok(1..) = (&mut lines)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut ready)
+            .await
+        {
+            if String::from_utf8_lossy(&ready[this..]).contains(HEAP_FULL) {
+                heap_full.store(true, Ordering::Relaxed);
+            }
+            // The next line in the log can be that of another app.
+            if !label.is_empty() && !ready.ends_with(b"\n") {
+                ready.push(b'\n');
+            }
+            // Lines that are here already leave together: each write costs a change of threads.
+            if !lines.buffer().contains(&b'\n') {
+                writing.fetch_add(1, Ordering::Relaxed);
+                let late = async {
+                    ended.cancelled().await;
+                    tokio::time::sleep(SLOW_READER).await;
+                };
+                let is_written = tokio::select! {
+                    () = out.write(std::mem::take(&mut ready)) => true,
+                    () = late => false,
+                };
+                writing.fetch_sub(1, Ordering::Relaxed);
+                if !is_written {
+                    return;
+                }
+            }
+            this = ready.len();
+            ready.extend_from_slice(label.as_bytes());
         }
-        // The next line in the log can be that of another app.
-        if !label.is_empty() && !line.ends_with(b"\n") {
-            line.push(b'\n');
-        }
-        writing.fetch_add(1, Ordering::Relaxed);
-        let _ = out.write_all(&line).await;
-        // Only this waits for the reader.
-        let _ = out.flush().await;
-        writing.fetch_sub(1, Ordering::Relaxed);
-        line.clear();
-        line.extend_from_slice(label.as_bytes());
     }
 }
 
@@ -1344,6 +1365,13 @@ async fn drain(running: &mut Running, shared: &Shared, most: Option<Duration>) {
 mod tests {
     use super::*;
 
+    /// Each write.
+    impl Sink for &mut Vec<Vec<u8>> {
+        async fn write(&mut self, text: Vec<u8>) {
+            self.push(text);
+        }
+    }
+
     #[test]
     fn run_4_the_heap_doubles_up_to_the_cap() {
         let mut heap = Heap {
@@ -1426,10 +1454,10 @@ mod tests {
             &mut out,
             label,
             Arc::default(),
-            Arc::default(),
+            &Output::default(),
         )
         .await;
-        let out = String::from_utf8(out).expect("text");
+        let out = String::from_utf8(out.concat()).expect("text");
         assert!(out.ends_with("\n[a] short\n[a] no end\n"));
         // Whole lines, so that no line of another app can come between the parts.
         let most = label_length + usize::try_from(MAX_LINE).expect("small");
@@ -1445,9 +1473,25 @@ mod tests {
             &mut same,
             String::new(),
             Arc::default(),
-            Arc::default(),
+            &Output::default(),
         )
         .await;
-        assert_eq!(same, input.as_bytes());
+        assert_eq!(same.concat(), input.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn app_1_lines_that_wait_leave_together() {
+        let input = "a line of an app\n".repeat(1000);
+        let mut out = vec![];
+        let label = "[a] ".to_owned();
+        forward(
+            input.as_bytes(),
+            &mut out,
+            label,
+            Arc::default(),
+            &Output::default(),
+        )
+        .await;
+        assert!(out.len() < 10, "{} writes", out.len());
     }
 }

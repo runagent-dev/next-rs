@@ -1,7 +1,7 @@
 // Many apps on one server: `next-rs serve`. Each test has a server of its own.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -153,11 +153,16 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('APP-2 what a worker started ends with it', { skip }, async (t) => {
-    // Long enough to look at the program before the app sleeps, also on a busy machine.
-    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '1s' } });
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
     const child = async () => JSON.parse((await get(server, 'app0', '/api/child', { method: 'POST' })).body).pid;
+    // An open request keeps the app awake while we look.
+    const gone = new AbortController();
+    const open = get(server, 'app0', '/api/hang', { signal: gone.signal }).catch(() => {});
+    await until(server, 'app0', (app) => app.activeRequests === 1);
     const first = await child();
     assert.ok(isAlive(first));
+    gone.abort();
+    await open;
     await until(server, 'app0', (app) => app.state === 'asleep');
     assert.ok(!isAlive(first));
     // Also after a crash and at a stop.
@@ -231,6 +236,26 @@ describe('many apps', { concurrency: 4 }, () => {
     await server.exited;
   });
 
+  test('APP-4 an app that fails again and again leaves nothing behind while nobody reads the log', { skip }, async (t) => {
+    const [app] = copies(t, 1);
+    const runtime = join(app.build, 'runtime.sh');
+    // More than all the pipes on the way hold.
+    writeFileSync(runtime, '#!/bin/sh\nhead -c 1000000 /dev/zero | tr "\\0" x | fold >&2\nexit 1\n', { mode: 0o755 });
+    const server = await nextRsServe([{ ...app, runtime, always_on: true, start_timeout: '300ms' }]);
+    server.child.stderr.pause();
+    await until(server, 'app0', ({ crashes }) => crashes >= 7, 60_000);
+    const fds = `/proc/${server.child.pid}/fd`;
+    const pipes = () => readdirSync(fds).filter((fd) => {
+      try {
+        return readlinkSync(join(fds, fd)).startsWith('pipe:');
+      } catch {
+        return false; // Closed meanwhile.
+      }
+    }).length;
+    // Those of the last starts go away a little later.
+    for (const end = Date.now() + 10_000; pipes() > 3; await pause(50)) assert.ok(Date.now() < end, `${pipes()} pipes`);
+  });
+
   test('RUN-1 with NEXT_MANUAL_SIG_HANDLE an app of many has the drain timeout to end itself', { skip }, async (t) => {
     const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
     const server = await nextRsServe(copies(t, 2, (i) => ({ env, idle_timeout: i ? '10m' : '300ms' })));
@@ -245,8 +270,9 @@ describe('many apps', { concurrency: 4 }, () => {
   test('APP-2 a stop does not wait for an app that asks itself while it falls asleep', { skip }, async (t) => {
     const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
     const server = await nextRsServe(copies(t, 1, () => ({ env, idle_timeout: '300ms' })), { defaults: { drain_timeout: '15s' } });
-    await get(server, 'app0', '/api/on-signal?clean=1500&ask=/dash', { method: 'POST' });
-    await until(server, 'app0', (app) => app.state === 'draining');
+    await get(server, 'app0', '/api/on-signal?clean=2500&ask=/dash', { method: 'POST' });
+    // Not the status, which takes a while on a busy machine.
+    for (const end = Date.now() + 15_000; !server.log.includes('the app saw SIGTERM'); await pause(5)) assert.ok(Date.now() < end, server.log);
     const began = Date.now();
     await server.stop();
     assert.ok(Date.now() - began < 10_000, server.log);

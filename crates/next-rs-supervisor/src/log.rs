@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{mpsc, oneshot};
+
 tokio::task_local! {
     /// The app that a task works for, when the server has more than one.
     static APP: Arc<str>;
@@ -106,4 +108,64 @@ pub fn error(line: fmt::Arguments<'_>) {
 /// Writes one line of normal output.
 pub fn info(line: fmt::Arguments<'_>) {
     add(Entry::Info(format!("next-rs: {}{line}", label(&app()))));
+}
+
+/// Where the output of a worker goes.
+pub(crate) trait Sink {
+    /// Ends when the text is written.
+    fn write(&mut self, text: Vec<u8>) -> impl Future<Output = ()> + Send;
+}
+
+/// Our own output. One thread for each writes the text of all workers: when nobody reads it, that is the
+/// only one that is stuck, and who waits for it can give up.
+#[derive(Clone, Copy)]
+pub(crate) enum Own {
+    Output,
+    Error,
+}
+
+struct Text {
+    text: Vec<u8>,
+    /// Dropped when it is written.
+    _done: oneshot::Sender<()>,
+}
+
+/// Texts that wait for the thread. Each worker has one at most, unless it gave up.
+const MAX_TEXTS: usize = 16;
+
+impl Own {
+    fn thread(self) -> Option<&'static mpsc::Sender<Text>> {
+        static THREADS: [OnceLock<Option<mpsc::Sender<Text>>>; 2] = [const { OnceLock::new() }; 2];
+        let start = || {
+            let (queue, mut texts) = mpsc::channel::<Text>(MAX_TEXTS);
+            let work = move || {
+                while let Some(Text { text, _done }) = texts.blocking_recv() {
+                    // Nobody may read it any more. Then it is lost.
+                    let _ = match self {
+                        Self::Output => {
+                            let mut out = io::stdout().lock();
+                            out.write_all(&text).and_then(|()| out.flush())
+                        }
+                        Self::Error => io::stderr().write_all(&text),
+                    };
+                }
+            };
+            let thread = std::thread::Builder::new().name("output".to_owned());
+            thread.spawn(work).ok()?;
+            Some(queue)
+        };
+        THREADS[self as usize].get_or_init(start).as_ref()
+    }
+}
+
+impl Sink for Own {
+    async fn write(&mut self, text: Vec<u8>) {
+        let (done, is_done) = oneshot::channel();
+        if let Some(thread) = self.thread()
+            && thread.send(Text { text, _done: done }).await.is_ok()
+        {
+            // It says nothing, and goes away.
+            let _ = is_done.await;
+        }
+    }
 }

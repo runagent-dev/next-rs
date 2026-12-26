@@ -73,8 +73,15 @@ async function start(command, args, options, port) {
 }
 
 export async function nextStart(dir, { env: more = {} } = {}) {
-  const port = await freePort();
-  return start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+  // Next.js does not say which port it got for 0. Another test can take a free one before it does.
+  for (let tries = 1; ; tries++) {
+    const port = await freePort();
+    try {
+      return await start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+    } catch (error) {
+      if (tries === 5 || !/EADDRINUSE/.test(error.message)) throw error;
+    }
+  }
 }
 
 /** `files` is the limit of open files that the server starts with. */

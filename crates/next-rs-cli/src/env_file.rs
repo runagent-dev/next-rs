@@ -7,6 +7,8 @@
 /// The variables in the order of the file. An error names the line and never its text, which can be
 /// a secret (SEC-1).
 pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
+    // Editors on Windows can begin a file with this mark.
+    let text = text.trim_start_matches('\u{feff}');
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut rest = text.as_str();
     let mut all = vec![];
@@ -48,14 +50,9 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
         let value;
         (value, rest) = if let Some(quote) = quote {
             let inside = &from_value[1..];
-            let close = closing(inside, quote)
-                .ok_or_else(|| wrong(&format!("has a {quote} without its end")))?;
+            let close = closing(inside, quote).map_err(wrong)?;
             let after = &inside[close + 1..];
             let end = after.find('\n').unwrap_or(after.len());
-            let left = after[..end].trim_start();
-            if !left.is_empty() && !left.starts_with('#') {
-                return Err(wrong("has more text after its value"));
-            }
             let mut value = inside[..close].to_owned();
             if quote == '"' {
                 value = value.replace("\\n", "\n").replace("\\r", "\r");
@@ -74,15 +71,26 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(all)
 }
 
-/// Where the quote ends that began before `text`. As in dotenv, `\"` does not end it, and the
-/// backslash stays in the value.
-fn closing(text: &str, quote: char) -> Option<usize> {
-    let mut escaped = false;
-    text.char_indices().find_map(|(at, c)| {
-        let is_end = c == quote && !escaped;
-        escaped = c == '\\' && !escaped;
-        is_end.then_some(at)
-    })
+/// Where the quote ends that began before `text`. As in the pattern of dotenv, a quote after a backslash is
+/// a part of the value, unless the line cannot be read that way: `"C:\dir\"`. The backslash stays.
+fn closing(text: &str, quote: char) -> Result<usize, &'static str> {
+    let mut quotes = vec![];
+    for (at, _) in text.match_indices(quote) {
+        quotes.push(at);
+        if !text[..at].ends_with('\\') {
+            break;
+        }
+    }
+    if quotes.is_empty() {
+        return Err("has a quote without its end");
+    }
+    let is_end = |at: &usize| {
+        let after = text[at + 1..].lines().next().unwrap_or_default();
+        let after = after.trim_start();
+        after.is_empty() || after.starts_with('#')
+    };
+    let end = quotes.into_iter().rev().find(is_end);
+    end.ok_or("has more text after its value")
 }
 
 #[cfg(test)]

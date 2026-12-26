@@ -61,11 +61,14 @@ async function start(command, args, options, port) {
   };
   cleanups.push(() => server.stop('SIGKILL'));
   const deadline = Date.now() + 30_000;
-  while (!/ready/i.test(server.log)) {
+  // Not the end of "Address already in use".
+  while (!/\bready\b/i.test(server.log)) {
     if (child.exitCode !== null) await server.closed;
     if (child.exitCode !== null || Date.now() > deadline) throw new Error(`${command} did not start:\n${server.log}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  // With port 0 the system chooses one that is free, also when many tests start servers at once.
+  if (port === 0) server.port = Number(/ready on http:\/\/\S+:(\d+)/.exec(server.log)[1]);
   return server;
 }
 
@@ -76,10 +79,9 @@ export async function nextStart(dir, { env: more = {} } = {}) {
 
 /** `files` is the limit of open files that the server starts with. */
 export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
-  const port = await freePort();
-  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', String(port), '--runtime', runtime, ...args];
+  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', '0', '--runtime', runtime, ...args];
   if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
-  return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, port);
+  return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, 0);
 }
 
 /** The text of a `next-rs.toml`: every value here is a text, a list, a number or a boolean, which JSON writes as TOML does. */
@@ -90,7 +92,6 @@ const toToml = (table) => Object.entries(table).map(([key, value]) => `${key} = 
  * `server.folder` has the config and the admin socket.
  */
 export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare } = {}) {
-  const port = await freePort();
   const folder = mkdtempSync(join(tmpdir(), 'next-rs-serve-'));
   cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
   const tables = apps.map(({ env: own, ...app }) => {
@@ -99,14 +100,14 @@ export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare
     return { ...app, env_file: `${app.name}.env` };
   });
   const config = [
-    `[server]\n${toToml({ listen: `127.0.0.1:${port}`, admin_socket: 'admin.sock' })}`,
+    `[server]\n${toToml({ listen: '127.0.0.1:0', admin_socket: 'admin.sock' })}`,
     `[defaults]\n${toToml({ runtime, ...defaults })}`,
     ...tables.map((app) => `[[apps]]\n${toToml(app)}`),
   ];
   writeFileSync(join(folder, 'next-rs.toml'), config.join('\n'));
   // It can add files to the folder where the server starts.
   await prepare?.(folder);
-  const server = await start(binary, ['serve', '-c', join(folder, 'next-rs.toml')], { cwd: folder, env: { ...env, ...more } }, port);
+  const server = await start(binary, ['serve', '-c', join(folder, 'next-rs.toml')], { cwd: folder, env: { ...env, ...more } }, 0);
   /** What `next-rs status --json` says. */
   server.status = async () => {
     const { stdout } = await promisify(execFile)(binary, ['status', '--json', '-c', join(folder, 'next-rs.toml')]);

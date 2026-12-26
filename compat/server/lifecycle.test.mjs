@@ -97,8 +97,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const [pid] = await workers(server);
     const open = () => readdirSync(`/proc/${pid}/fd`).length;
     const before = open();
+    // The most at one time: on a busy machine, the first ones close before the last answer is here.
+    let most = 0;
+    const watch = setInterval(() => (most = Math.max(most, open())), 20);
     await Promise.all(Array.from({ length: 200 }, () => fetchRaw(server, '/slow')));
-    assert.ok(open() > before + 100, `${open()} files, ${before} before`);
+    clearInterval(watch);
+    assert.ok(Math.max(most, open()) > before + 100, `${most} files, ${before} before`);
     // Some traffic goes on.
     for (let i = 0; i < 16; i++) {
       await fetchRaw(server, '/dash');

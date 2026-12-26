@@ -62,4 +62,6 @@ fn confine(job: &Job) {
     for resource in [Resource::Nofile, Resource::Fsize, Resource::Core] {
         let _ = setrlimit(resource, none);
     }
+    // The last step: the others need more than it leaves.
+    let _ = crate::filter::apply();
 }

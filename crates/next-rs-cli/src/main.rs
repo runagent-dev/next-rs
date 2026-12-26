@@ -3,6 +3,7 @@
 
 mod analyze;
 mod build;
+mod filter;
 mod optimize;
 mod start;
 

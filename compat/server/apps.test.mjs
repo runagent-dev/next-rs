@@ -84,7 +84,8 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('APP-2 an idle app sleeps, still serves its files, and wakes again', { skip }, async (t) => {
-    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '1s' } });
+    // Long enough that a busy machine can ask for the status before the app sleeps.
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '4s' } });
     assert.equal((await server.status()).apps[0].state, 'asleep');
     for (let round = 1; round <= 2; round++) {
       assert.equal((await get(server, 'app0', '/dash')).status, 200);

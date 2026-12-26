@@ -8,8 +8,7 @@ use super::{Error, Job, encode_error};
 
 /// An image with more pixels for each thread gets the fast preset of the encoder: a third of the time, and
 /// files of photos that are about 11% larger. For a million pixels the other preset took up to 6.5 s of
-/// processor time for photos (`bench/avif.mjs`) and 7.5 s for noise, of the 42 s that
-/// `Job::processor_seconds` gives each thread.
+/// processor time for photos (`bench/avif.mjs`), of the 42 s that `Job::processor_seconds` gives each thread.
 const FAST_ABOVE: usize = 1_000_000;
 
 /// The quantizer index at which `heifer-av1-enc` comes as near to the source as sharp does with

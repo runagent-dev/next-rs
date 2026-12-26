@@ -41,6 +41,16 @@ test('SEC-10 what is withdrawn or only unmaintained is a note', () => {
   assert.deepEqual([problems.length, notes.length], [0, 2]);
 });
 
+test('SEC-10 a withdrawn advisory does not hide its twin', () => {
+  const withdrawn = { id: 'GHSA-1', aliases: ['CVE-1'], withdrawn: '2026-01-01T00:00:00Z' };
+  assert.equal(judge([{ name: 'gif', version: '1.0.0', advisories: [withdrawn, danger] }], []).problems.length, 1);
+});
+
+test('SEC-10 a crate that nobody can look up is an error', () => {
+  const lock = '[[package]]\nname = "fork"\nversion = "1.0.0"\nsource = "git+https://example.com/fork#ab"\n';
+  assert.throws(() => cargoPackages(lock), /fork/);
+});
+
 test('SEC-10 code that is unsound is a problem', () => {
   const unsound = { id: 'RUSTSEC-3', summary: 'unsound', affected: [{ database_specific: { informational: 'unsound' } }] };
   assert.equal(judge([{ name: 'a', version: '1.0.0', advisories: [unsound] }], []).problems.length, 1);

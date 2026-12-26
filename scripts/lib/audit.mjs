@@ -5,7 +5,9 @@
 export function cargoPackages(lock) {
   return lock.split('[[package]]').slice(1).flatMap((block) => {
     const value = (key) => new RegExp(`^${key} = "(.*)"$`, 'm').exec(block)?.[1];
-    if (!value('source')?.startsWith('registry+')) return [];
+    const source = value('source');
+    if (!source) return [];
+    if (!source.startsWith('registry+')) throw new Error(`${value('name')} comes from ${source}, which has no advisories`);
     return [{ ecosystem: 'crates.io', name: value('name'), version: value('version') }];
   });
 }
@@ -36,7 +38,8 @@ export function judge(packages, exceptions) {
   for (const { name, version, advisories } of packages) {
     // The same advisory can come from RustSec and from GitHub.
     const seen = new Set();
-    for (const advisory of advisories) {
+    // Those in force first: a withdrawn one must not hide its twin.
+    for (const advisory of advisories.toSorted((a, b) => Boolean(a.withdrawn) - Boolean(b.withdrawn))) {
       const ids = [advisory.id, ...(advisory.aliases ?? [])];
       const text = `${name} ${version}: ${advisory.id} ${advisory.summary ?? ''}`.trim();
       const reviewed = exceptions.find((e) => ids.includes(e.id));

@@ -4,7 +4,7 @@
 //        node bench/avif.mjs help        this text
 // 8 photos of picsum.photos (3000x2000, kept in target/bench/photos) at the widths where the encoder changes
 // its preset. Both encoders get the same pixels. Ours runs as the server runs it, with a given number of
-// threads, at 3 qualities, so that the size at the nearness of sharp's file can be told. 6 files at a time, about 2 minutes.
+// threads, at 4 qualities, so that the size at the nearness of sharp's file can be told. 6 files at a time, about 2 minutes.
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -76,7 +76,7 @@ if (command === 'run') {
       });
       add({ encoder: 'sharp' }, () => theirs(png));
       for (const { threads } of CASES.filter((c) => c.width === width)) {
-        for (const quality of [QUALITY - 8, QUALITY, QUALITY + 8]) add({ encoder: 'next-rs', threads, quality }, () => ours(png, { width, threads }, quality));
+        for (const quality of [QUALITY - 8, QUALITY, QUALITY + 8, QUALITY + 16]) add({ encoder: 'next-rs', threads, quality }, () => ours(png, { width, threads }, quality));
       }
     }
   }

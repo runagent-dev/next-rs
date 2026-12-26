@@ -59,13 +59,13 @@ The picture is the same to the eye, but not its bytes: our encoders are not thos
 therefore differs too. `compat/server/images.test.mjs` compares the pictures and everything else.
 
 - The size of an AVIF differs from that of sharp. For 8 photos ([measured](../../bench/results/images.md)) ours
-  had 8 to 11% fewer bytes. At the same PSNR they would have 4 to 6% fewer, at the same SSIM 8 to 11% more. It
-  takes about 2.5 times the processor time of sharp, once for each kept image. An image with more than a million pixels for each
-  thread (half as many with transparency) gets the fast preset of our encoder: about the size of sharp's file and 0.8 times its processor
-  time. A picture with much noise can be up to about 45% larger. The preset `Slow` took a minute or more for
-  one image. In a page of
-  text, ours is a little worse as well. Its quality setting is a fit to measurements, so single images
-  can be much smaller or larger than those of sharp.
+  had 8 to 11% fewer bytes. At the same PSNR they would have 4 to 6% fewer, at the same SSIM 8 to 10% more. It
+  takes 2 to 3 times the processor time of sharp, once for each kept image. An image with more than a million
+  pixels for each thread (half as many with transparency) gets the fast preset of our encoder: the size of
+  sharp's file, 12% more at the same SSIM, and 0.8 times its processor time. A picture with much noise can be
+  up to about 45% larger. The preset `Slow` took a minute or more for one image. In a page of text, ours is a
+  little worse as well. Its quality setting is a fit to measurements, so single images can be much smaller or
+  larger than those of sharp.
 - A JPEG whose horizontal sampling has a factor of 3 is not optimized. Such files are rare.
 - A CMYK JPEG without a profile gets its colors from a formula that was fitted to what sharp makes.
 - An image of the app that is larger than `maximumResponseBody` gets the answer 413. `next start` never
@@ -95,10 +95,11 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
 ## Consequences
 
 - A process costs a few milliseconds for each image that is made. A kept image costs none.
-- A decoder that someone takes over is still a process of the same user. It could send signals to the server and
-  the workers and, where the system allows it (`kernel.yama.ptrace_scope` is 0), read their memory. It also
-  has the files that whoever started the server left open for it; the server itself leaves none. A filter for
-  system calls (seccomp) would close the first two, and is not done yet.
+- A decoder that someone takes over is still a process of the same user, but a filter for system calls (seccomp,
+  with the crate `seccompiler` of Firecracker's makers, Apache-2.0 or BSD-3-Clause) leaves it only memory without
+  code, threads, and what is open already. It can send no signal to the server and read no memory of another
+  process. It still has the files that whoever started the server left open for it; the server itself leaves
+  none. Where the system refuses the filter, images are made without it.
 - **An image that the app makes is for everybody, as in `next start`.** The app gets no cookie and no
   authorization, but it gets the address of the visitor who came first. `private` and `no-store` of the source do
   not count. An app must not make images for one visitor behind `next/image`.
@@ -110,5 +111,5 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   A WebP near that limit can take longer than the time limit, and then the original goes out: only
   libwebp can shrink while it decodes, and we do not give it files from outside.
   `experimental.imgOptMaxInputPixels` lowers the limit.
-- We follow the security fixes of the codec crates ourselves. `scripts/audit.mjs` fails a pull request, and a
-  daily run, when a crate has a known vulnerability (SEC-10).
+- We follow the security fixes of the codec crates ourselves. `scripts/audit.mjs` fails a check of each
+  pull request, and a daily run, when a crate or npm package has a known vulnerability (SEC-10).

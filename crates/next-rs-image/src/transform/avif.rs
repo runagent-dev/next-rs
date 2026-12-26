@@ -7,7 +7,7 @@ use super::pixels::{Image, average};
 use super::{Error, Job, encode_error};
 
 /// An image with more pixels for each thread gets the fast preset of the encoder: a third of the time, and
-/// files of photos that are about 11% larger. For a million pixels the other preset took up to 6.5 s of
+/// files of photos that are about 11% larger. For a million pixels the other preset took up to 5 s of
 /// processor time for photos (`bench/avif.mjs`), of the 42 s that `Job::processor_seconds` gives each thread.
 const FAST_ABOVE: usize = 1_000_000;
 

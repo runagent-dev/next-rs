@@ -1,9 +1,13 @@
 # The fast part of the official suite, run on pull requests (.github/workflows/suite.yml).
 # Apps that next-rs can build: no middleware, Edge runtime or i18n (Phase 4).
 test/e2e/app-dir/emotion-js/index.test.ts
+test/e2e/app-dir/metadata-image-files/metadata-image-files.test.ts
 test/e2e/app-dir/metadata-options/metadata-options.test.ts
 test/e2e/app-dir/prerender-methods/prerender-methods.test.ts
 test/e2e/dynamic-optional-routing/dynamic-optional-routing.test.ts
 test/e2e/getserversideprops/test/index.test.ts
+test/e2e/image-optimizer-internal-redirect/image-optimizer-internal-redirect.test.ts
+test/e2e/next-image-legacy/unicode/unicode.test.ts
+test/e2e/next-image-new/app-dir-image-from-node-modules/app-dir-image-from-node-modules.test.ts
 test/e2e/prerendered-http-status-codes/index.test.ts
 test/e2e/routing-server/router/conditional-routes/conditional-routes.test.ts

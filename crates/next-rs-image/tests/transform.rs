@@ -17,6 +17,7 @@ fn job(from: Format, to: Format, width: u32) -> Job {
         max_input_pixels: 1_000_000,
         mozjpeg: true,
         seconds: 0,
+        threads: 1,
     }
 }
 
@@ -131,5 +132,35 @@ fn sec_7_a_limit_of_zero_pixels_is_no_limit() {
         };
         let made = transform(&png, &job).expect("an image");
         transform(&made, &Job { from: to, ..job }).expect("an image");
+    }
+}
+
+fn png(width: u32, height: u32, pixel: impl Fn(u32) -> [u8; 3]) -> Vec<u8> {
+    let mut file = vec![];
+    let mut encoder = png::Encoder::new(&mut file, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header().expect("a header");
+    let pixels: Vec<u8> = (0..width * height).flat_map(pixel).collect();
+    writer.write_image_data(&pixels).expect("pixels");
+    writer.finish().expect("a file");
+    file
+}
+
+/// A sample that takes every n-th pixel sees only some of the columns.
+#[test]
+fn cac_7_a_regular_pattern_keeps_its_colors() {
+    let colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    let file = png(1200, 900, |i| colors[i as usize % 3]);
+    let job = Job {
+        max_input_pixels: 0,
+        ..job(Format::Png, Format::Png, 1200)
+    };
+    let made = transform(&file, &job).expect("an image");
+    let reader = png::Decoder::new(std::io::Cursor::new(made)).read_info();
+    let palette = reader.expect("a PNG").info().palette.clone();
+    let palette = palette.expect("a palette").into_owned();
+    for color in colors {
+        let has_color = palette.as_chunks().0.contains(&color);
+        assert!(has_color, "{color:?}: {palette:?}");
     }
 }

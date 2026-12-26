@@ -15,7 +15,7 @@ in the memory of that process, and a file that is made to break a decoder breaks
 - The server checks the request, gets the source, and keeps the result, in Rust. No worker runs, except
   when the app itself makes the image.
 - **Each image is made in a process of its own**: the same binary with a hidden command. It gets the
-  source on standard input, no environment, no files, no network and at most 4 GiB of address space.
+  source on standard input, no environment and at most 4 GiB of address space, and it cannot open files or connections.
   It ends when it has used too much processor time (`imgOptTimeoutInSeconds`, twice, for each thread).
   Time on the clock would punish images for a busy machine. Its memory goes back to the system.
 - As many images at a time as there are processors, but never more than 4 (`imgOptConcurrency` changes
@@ -66,6 +66,12 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
 - An image of the app that is larger than `maximumResponseBody` gets the answer 413. `next start` never
   answers.
 - A rewrite that leads an image back to the optimizer is refused.
+- An SVG that is kept stops coming when `dangerouslyAllowSVG` is turned off. `next start` still sends it.
+- An address with a wrong `%` gets the answer 400, and a method that the source refuses gets 405. `next start`
+  says 500 to both.
+- When the app sends no headers for an image within 5 minutes, everybody who waits gets an error, and the next
+  request tries again. In `next start` that image is blocked until a restart.
+- The log leaves out the query and the password of an address of another server: they can be secrets.
 - `images.customCacheHandler` has no effect; the build says so.
 - `experimental.imgOptSafeMode` only leaves out AVIF, as it does in Next.js. Its other encoder does not
   exist here.
@@ -77,11 +83,17 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
 ## Consequences
 
 - A process costs a few milliseconds for each image that is made. A kept image costs none.
-- A decoder that someone takes over could still send signals to processes of the same user. A filter for
-  system calls (seccomp) would close that, and is not done yet.
+- A decoder that someone takes over is still a process of the same user. It could send signals to the server and
+  the workers and, where the system allows it (`kernel.yama.ptrace_scope` is 0), read their memory. It also
+  has the files that whoever started the server left open for it; the server itself leaves none. A filter for
+  system calls (seccomp) would close the first two, and is not done yet.
+- **An image that the app makes is for everybody, as in `next start`.** The app gets no cookie and no
+  authorization, but it gets the address of the visitor who came first. `private` and `no-store` of the source do
+  not count. An app must not make images for one visitor behind `next/image`.
+- A kept image is read into memory for each request, as in `next start`.
 - WebP, AVIF, interlaced PNG and progressive JPEG are decoded whole. A file of 38 bytes that says it has
   268 million pixels, the limit of Next.js, needs 1.8 GB for some seconds, and sharp 0.2 GB.
   A WebP near that limit can take longer than the time limit, and then the original goes out: only
   libwebp can shrink while it decodes, and we do not give it files from outside.
   `experimental.imgOptMaxInputPixels` lowers the limit.
-- We follow the security fixes of the codec crates ourselves (SEC-10).
+- We follow the security fixes of the codec crates ourselves. The automatic check of SEC-10 does not exist yet.

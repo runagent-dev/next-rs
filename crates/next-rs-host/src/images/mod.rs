@@ -21,7 +21,7 @@ use next_rs_image::{Format, Params, Plan, Rules, content_disposition, max_age, p
 use next_rs_protocol::ImageSettings;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -29,7 +29,7 @@ use self::cache::{Cache, Entry, Head, now};
 pub use self::fetch::fetch;
 use self::optimize::Optimizer;
 use crate::body::{self, Body};
-use crate::{files, headers::text};
+use crate::files;
 
 /// Increase it when the images that we make change.
 const VERSION: &str = "next-rs 1";
@@ -72,6 +72,23 @@ fn complain(line: fmt::Arguments<'_>) {
     next_rs_supervisor::log::error(format_args!("{line}"));
 }
 
+/// An address for the log. The query and the password can be a secret that opens the image (SEC-1).
+fn shown(url: &Url) -> String {
+    let mut url = url.clone();
+    // Both fail only where there is none.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    let query = url.query().map_or("", |_| "?...");
+    url.set_query(None);
+    url.set_fragment(None);
+    format!("{url}{query}")
+}
+
+/// The same for what a client asks for. A path of the app stays as it is.
+fn shown_href(href: &str) -> String {
+    Url::parse(href).map_or_else(|_| href.to_owned(), |url| shown(&url))
+}
+
 /// `isRedirectStatus`
 pub fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
@@ -107,10 +124,24 @@ const OWN_ANSWER: &str = "\"url\" parameter is valid but internal response is in
 /// The time that the app gets to send an image, after its headers. The memory for sources is limited, so
 /// nobody may hold it for ever.
 const OWN_TIMEOUT: Duration = Duration::from_mins(1);
+/// The time that the app gets for the headers. Everybody who wants the image waits for the same answer, so
+/// one that never comes would block the image until the server stops, as in `next start`.
+const OWN_HEADERS: Duration = Duration::from_mins(5);
+
+/// Waits for an answer of the app.
+pub async fn answered<E: From<std::io::Error>>(
+    answer: impl Future<Output = Result<Response<Body>, E>>,
+) -> Result<Response<Body>, E> {
+    let late = |_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    timeout(OWN_HEADERS, answer).await.unwrap_or_else(late)
+}
 
 /// Where an answer of the app sends us.
 pub fn moved(answer: &Response<Body>) -> Option<String> {
     let location = answer.headers().get(header::LOCATION)?;
+    if location.is_empty() {
+        return None;
+    }
     let location = String::from_utf8_lossy(location.as_bytes()).into_owned();
     let base = Url::parse("http://n").ok()?;
     (is_redirect(answer.status()) && base.join(&location).is_ok()).then_some(location)
@@ -277,8 +308,10 @@ impl Images {
                 *response.body_mut() = body::full(text);
             }
         };
-        let accept = text(request, "accept").unwrap_or_default();
-        let params = match self.rules.check(query, accept) {
+        // Node makes one line of several.
+        let accept = request.get_all(header::ACCEPT).iter();
+        let accept: Vec<_> = accept.filter_map(|value| value.to_str().ok()).collect();
+        let params = match self.rules.check(query, &accept.join(", ")) {
             Ok(params) => params,
             Err(why) => {
                 say(StatusCode::BAD_REQUEST, why);
@@ -293,7 +326,10 @@ impl Images {
                 response
             }
             Err(Failure::Broken(why)) => {
-                complain(format_args!("the image {}: {why}", params.source.href));
+                complain(format_args!(
+                    "the image {}: {why}",
+                    shown_href(&params.source.href)
+                ));
                 say(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal Server Error".into(),
@@ -374,7 +410,10 @@ impl Images {
     }
 
     async fn kept(&self, key: &str) -> Option<Entry> {
-        self.cache.as_ref()?.get(key).await
+        let entry = self.cache.as_ref()?.get(key).await?;
+        // The images stay after a build, and the permission may not (`next start` does not look).
+        let is_allowed = entry.format != Format::Svg || self.rules.settings().allow_svg;
+        is_allowed.then_some(entry)
     }
 
     fn running(&self) -> MutexGuard<'_, HashMap<String, watch::Receiver<Option<Outcome>>>> {
@@ -427,7 +466,7 @@ impl Images {
                 if let Some(mut old) = old {
                     complain(format_args!(
                         "cannot make the image {} again: {failure:?}",
-                        params.source.href
+                        shown_href(&params.source.href)
                     ));
                     // `retainPreviousCacheEntry`: soon again.
                     old.head.max_age = old.head.max_age.clamp(3, 30);
@@ -460,6 +499,7 @@ impl Images {
         const MOST: usize = 1000;
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         if said.len() < MOST && said.insert(href.to_owned()) {
+            let href = shown_href(href);
             complain(format_args!(
                 "The requested resource \"{href}\" is an animated image so it will not be optimized. Consider adding the \"unoptimized\" property to the <Image>."
             ));
@@ -512,7 +552,10 @@ impl Images {
         }
         let job = match plan {
             Err(why) => {
-                complain(format_args!("the image {}: {why}", params.source.href));
+                complain(format_args!(
+                    "the image {}: {why}",
+                    shown_href(&params.source.href)
+                ));
                 return Err(Failure::Told(StatusCode::BAD_REQUEST, why));
             }
             Ok(Plan::AsIs(format)) => {
@@ -529,6 +572,7 @@ impl Images {
                 max_input_pixels: most,
                 mozjpeg: settings.mozjpeg,
                 seconds: settings.timeout_in_seconds,
+                threads: self.optimizer.threads,
             },
         };
         let made = self.optimizer.run(body.clone(), &job).await;
@@ -539,7 +583,7 @@ impl Images {
                 // The original is better than nothing.
                 complain(format_args!(
                     "cannot optimize the image {}, so it goes out as it is: {e}",
-                    params.source.href
+                    shown_href(&params.source.href)
                 ));
                 let age = settings.minimum_cache_ttl;
                 let mut head = head(age, upstream.clone(), upstream, job.from);
@@ -611,6 +655,27 @@ fn base64(bytes: &[u8], is_standard: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cac_7_an_answer_that_never_comes_does_not_block_the_image() {
+        let never = std::future::pending::<std::io::Result<Response<Body>>>();
+        let e = answered(never).await.expect_err("late");
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn sec_1_the_log_has_no_secret_of_an_address() {
+        for (href, expected) in [
+            (
+                "https://me:pw@a.test/x.png?sign=1#y",
+                "https://a.test/x.png?...",
+            ),
+            ("https://a.test/x.png", "https://a.test/x.png"),
+            ("/photo.jpg?v=1", "/photo.jpg?v=1"),
+        ] {
+            assert_eq!(shown_href(href), expected);
+        }
+    }
 
     #[test]
     fn cac_7_base64_is_that_of_node() {

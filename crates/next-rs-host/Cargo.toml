@@ -21,7 +21,7 @@ next-rs-protocol = { path = "../next-rs-protocol" }
 next-rs-router = { path = "../next-rs-router" }
 next-rs-supervisor = { path = "../next-rs-supervisor" }
 percent-encoding = "2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "param", "process"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,6 +36,7 @@ webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lints]
 workspace = true

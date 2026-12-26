@@ -4,7 +4,7 @@ use heifer_av1_enc::encoder::{ChromaFormat, EncoderConfig, Planes, SpeedPreset, 
 
 use super::color::to_byte;
 use super::pixels::{Image, average};
-use super::{Error, Job, encode_error, threads};
+use super::{Error, Job, encode_error};
 
 /// An image with more pixels for each thread gets the fast preset of the encoder: a third of the time, and
 /// files that are 10 to 30% larger. The other preset would pass the time limit (`imgOptTimeoutInSeconds`).
@@ -41,18 +41,22 @@ fn detail(luma: &[u16], width: usize) -> f32 {
     mean * (255.0 / 1023.0)
 }
 
+/// The thorough way only when the threads have the time for it.
+fn speed(width: u32, height: u32, threads: usize) -> SpeedPreset {
+    if width as usize * height as usize > FAST_ABOVE * threads {
+        SpeedPreset::Fast
+    } else {
+        SpeedPreset::Thorough
+    }
+}
+
 pub(super) fn encode_avif(image: &Image, job: &Job) -> Result<Vec<u8>, Error> {
     // The quality Next.js gives sharp.
     let quality = (f32::from(job.quality) * 50.0 / 80.0).round().max(1.0);
-    let is_large = image.width as usize * image.height as usize > FAST_ABOVE * threads();
     let config = EncoderConfig::default()
         .with_full_range(true)
-        .with_speed(if is_large {
-            SpeedPreset::Fast
-        } else {
-            SpeedPreset::Thorough
-        })
-        .with_threads(threads());
+        .with_speed(speed(image.width, image.height, job.threads))
+        .with_threads(job.threads);
 
     let mut cleaned;
     let (pixels, channels) = if image.layout.has_alpha() {
@@ -167,5 +171,21 @@ pub(super) fn smooth_invisible(rgba: &mut [u8], width: usize) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The threads are those of the job. In a container with a CPU limit, a process that may not open files
+    /// counts all processors of the machine, and an image that takes the slow way there is never done.
+    #[test]
+    fn cac_7_a_large_avif_is_made_the_fast_way() {
+        let is_fast = |threads| matches!(speed(1920, 1280, threads), SpeedPreset::Fast);
+        assert_eq!(
+            [1, 2, 4, 5, 8].map(is_fast),
+            [true, true, true, false, false]
+        );
     }
 }

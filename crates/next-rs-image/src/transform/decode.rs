@@ -9,7 +9,7 @@ use zune_core::options::{DecoderOptions, JpegScale};
 
 use super::pixels::{Layout, Reduced, Reducer, reduce};
 use super::size::{MAX_SIDE, Target, check_size};
-use super::{Error, Job, decode_error, exif, threads};
+use super::{Error, Job, decode_error, exif};
 use crate::Format;
 
 /// Cap of the metadata one image may make a decoder keep.
@@ -290,7 +290,7 @@ pub(super) fn decode_avif(input: &[u8], job: &Job) -> Result<Decoded, Error> {
     let (width, height) = check_size(info.width.into(), info.height.into(), job)?;
     let decode_options = heifer::Options::new()
         .with_max_pixels(job.max_input_pixels)
-        .with_max_threads(threads())
+        .with_max_threads(job.threads)
         .with_fallback_to_coded_color(true);
     // Applies `irot` and `imir`. sharp looks at a color profile, but not at the primaries and the transfer
     // function that an AVIF can name instead.

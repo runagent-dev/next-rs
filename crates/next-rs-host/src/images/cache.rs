@@ -57,11 +57,7 @@ struct Usage {
 }
 
 impl Usage {
-    fn touch(&mut self, name: &str, size: Option<u64>) {
-        let old = self.files.get(name).copied();
-        let Some(size) = size.or(old.map(|(size, _)| size)) else {
-            return;
-        };
+    fn touch(&mut self, name: &str, size: u64) {
         self.forget(name);
         self.clock += 1;
         self.total += size;
@@ -117,8 +113,10 @@ impl Cache {
         let (cache, name) = (Arc::clone(self), name.to_owned());
         let read = move || {
             let data = fs::read(cache.folder.join(&name)).ok()?;
+            let size = data.len() as u64;
             let entry = parse(data)?;
-            cache.with_usage(|usage| usage.touch(&name, None));
+            // Another server with the same folder can have made it.
+            cache.with_usage(|usage| usage.touch(&name, size));
             Some(entry)
         };
         tokio::task::spawn_blocking(read).await.ok()?
@@ -155,7 +153,7 @@ impl Cache {
         }
         written?;
         let old = self.with_usage(|usage| {
-            usage.touch(name, Some(size));
+            usage.touch(name, size);
             usage.too_many()
         });
         for name in old {
@@ -182,24 +180,35 @@ impl Cache {
             };
             if name.ends_with(PART) {
                 let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
-                if age.is_some_and(|age| age > ABANDONED) {
+                if is_ours(&name) && age.is_some_and(|age| age > ABANDONED) {
                     let _ = fs::remove_file(file.path());
                 }
             } else if let Some(head) = read_head(&file.path()) {
                 found.push((head.expire_at, name, meta.len()));
-            } else {
+            } else if is_ours(&name) {
                 let _ = fs::remove_file(file.path());
             }
         }
         found.sort_unstable();
         for (_, name, size) in found {
-            usage.touch(&name, Some(size));
+            usage.touch(&name, size);
         }
         for name in usage.too_many() {
             let _ = fs::remove_file(self.folder.join(name));
         }
         usage
     }
+}
+
+/// Whether a file has a name that we give: a SHA-256 in Base64 for URLs, and for a part more after it. Anything
+/// else in the folder belongs to somebody else, and stays.
+fn is_ours(name: &str) -> bool {
+    const LENGTH: usize = 43;
+    let is_letter = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let (hash, rest) = name.as_bytes().split_at(name.len().min(LENGTH));
+    hash.len() == LENGTH
+        && hash.iter().all(is_letter)
+        && (rest.is_empty() || (rest[0] == b'-' && name.ends_with(PART)))
 }
 
 fn half_of_free(folder: &Path) -> u64 {
@@ -282,11 +291,39 @@ mod tests {
         cache.set("d", entry(1000, 9)).await.expect("saved");
         assert_eq!(names(folder.path()), ["a", "c", "d"]);
         // A server that starts knows only which expires first.
-        fs::write(folder.path().join("broken"), "x").expect("file");
+        fs::write(folder.path().join("B".repeat(43)), "x").expect("file");
         let cache = open();
         cache.set("e", entry(1000, 9)).await.expect("saved");
         assert_eq!(names(folder.path()), ["c", "d", "e"]);
         assert!(cache.set("f", entry(30_000, 9)).await.is_err());
         assert_eq!(names(folder.path()), ["c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn cac_6_the_images_of_another_server_count() {
+        let folder = tempfile::tempdir().expect("folder");
+        let open = || Arc::new(Cache::new(folder.path().to_owned(), Some(21_000)));
+        let (ours, theirs) = (open(), open());
+        ours.set("a", entry(1000, 9)).await.expect("saved");
+        for name in ["b", "c"] {
+            theirs.set(name, entry(1000, 9)).await.expect("saved");
+            assert!(ours.get(name).await.is_some());
+        }
+        ours.set("d", entry(1000, 9)).await.expect("saved");
+        assert_eq!(names(folder.path()), ["b", "c", "d"]);
+    }
+
+    #[tokio::test]
+    async fn sec_4_files_of_somebody_else_stay() {
+        let folder = tempfile::tempdir().expect("folder");
+        let part = format!("{}-1-0{PART}", "b".repeat(43));
+        let long_ago = SystemTime::now() - 2 * ABANDONED;
+        for name in ["notes.txt", "movie.part", &part, &"a".repeat(43)] {
+            let file = fs::File::create(folder.path().join(name)).expect("file");
+            file.set_modified(long_ago).expect("a time");
+        }
+        let cache = Arc::new(Cache::new(folder.path().to_owned(), None));
+        cache.set("x", entry(3, 9)).await.expect("saved");
+        assert_eq!(names(folder.path()), ["movie.part", "notes.txt", "x"]);
     }
 }

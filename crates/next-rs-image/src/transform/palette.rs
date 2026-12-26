@@ -83,9 +83,17 @@ pub(super) fn colors(result: &quantizr::QuantizeResult) -> Vec<[u8; 4]> {
 /// At most `count` pixels from all over the image.
 fn every(rgba: &[u8], count: usize) -> Vec<[u8; 4]> {
     let pixels = rgba.as_chunks().0;
-    // Odd, so as not to stay in the same columns.
-    let step = pixels.len().div_ceil(count) | 1;
-    pixels.iter().step_by(step).copied().collect()
+    let step = pixels.len().div_ceil(count).max(1);
+    // One of each group, and not always the same one: a pattern with the same period would lose colors.
+    let mut random = 1_u32;
+    let one = |group: &[[u8; 4]]| {
+        // xorshift32, so that the same image always gives the same result.
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        group[random as usize % group.len()]
+    };
+    pixels.chunks(step).map(one).collect()
 }
 
 pub(super) fn premultiplied([r, g, b, a]: [u8; 4]) -> [f32; 4] {

@@ -93,12 +93,23 @@ impl Job {
             self.max_input_pixels.to_string(),
             self.mozjpeg.to_string(),
             self.seconds.to_string(),
+            self.threads.to_string(),
         ]
     }
 
     #[must_use]
     pub fn from_args(args: &[&str]) -> Option<Self> {
-        let [from, to, width, quality, max_input_pixels, mozjpeg, seconds] = args else {
+        let [
+            from,
+            to,
+            width,
+            quality,
+            max_input_pixels,
+            mozjpeg,
+            seconds,
+            threads,
+        ] = args
+        else {
             return None;
         };
         Some(Self {
@@ -109,6 +120,7 @@ impl Job {
             max_input_pixels: max_input_pixels.parse().ok()?,
             mozjpeg: mozjpeg.parse().ok()?,
             seconds: seconds.parse().ok()?,
+            threads: threads.parse().ok().filter(|count| *count > 0)?,
         })
     }
 }
@@ -127,6 +139,7 @@ mod tests {
             max_input_pixels: 268_402_689,
             mozjpeg: true,
             seconds: 7,
+            threads: 2,
         };
         let args = job.to_args();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();

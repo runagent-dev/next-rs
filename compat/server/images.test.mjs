@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliCompressSync, constants, crc32, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 import { after, before, test } from 'node:test';
-import { build, cleanup, fetchRaw, nextRs, nextStart, root, skip, workers } from './harness.mjs';
+import { binary, build, cleanup, fetchRaw, nextRs, nextStart, root, skip, workers } from './harness.mjs';
 
 const require = createRequire(join(root, 'compat/oracle/package.json'));
 const sharp = skip ? undefined : require('sharp');
@@ -54,6 +54,8 @@ async function prepare(dir) {
     'arithmetic.jpg': readFileSync(join(root, 'fixtures/images/arithmetic.jpg')),
     'huge.jpg': await plain.clone().resize(4000).jpeg().toBuffer(),
     'small.png': await (await photo(20, 10)).png().toBuffer(),
+    // More than a million pixels, and only three colors, one in each third column.
+    'stripes.png': await sharp(Buffer.from(Array.from({ length: 1200 * 900 }, (_, i) => [[255, 0, 0], [0, 255, 0], [0, 0, 255]][i % 3]).flat()), { raw: { width: 1200, height: 900, channels: 3 } }).png().toBuffer(),
     'animated.webp': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).webp().toBuffer(),
     'animated.gif': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).gif().toBuffer(),
     'picture.svg': Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>'),
@@ -108,7 +110,7 @@ async function prepare(dir) {
 }
 
 /** Another server, and what it saw. */
-const remote = { seen: [], tag: '"one"', fail: false };
+const remote = { seen: [], tag: '"one"', picture: 'photo.jpg', fail: false };
 const answers = {
   '/ok/photo.jpg': (res) => res.writeHead(200, { 'content-type': 'image/jpeg' }).end(files['photo.jpg']),
   '/ok/aged.jpg': (res) => res.writeHead(200, { 'cache-control': 'max-age=4321', etag: '"t"' }).end(files['photo.jpg']),
@@ -140,8 +142,9 @@ const answers = {
   '/ok/loop.jpg': (res) => res.writeHead(302, { location: '/ok/loop.jpg' }).end(),
   '/ok/scheme.jpg': (res) => res.writeHead(302, { location: 'file:///etc/passwd' }).end(),
   '/ok/nowhere.jpg': (res) => res.writeHead(302).end(),
+  '/ok/blank.jpg': (res) => res.writeHead(302, { location: '' }).end(),
   '/ok/cut.jpg': (res) => { res.writeHead(200, { 'content-length': '99999' }); res.write('x'); setTimeout(() => res.destroy(), 50); },
-  '/ok/changes.jpg': (res) => (remote.fail ? res.writeHead(500).end() : res.writeHead(200, { etag: remote.tag }).end(files['photo.jpg'])),
+  '/ok/changes.jpg': (res) => (remote.fail ? res.writeHead(500).end() : res.writeHead(200, { etag: remote.tag }).end(files[remote.picture])),
 };
 for (let n = 1; n <= 4; n++) answers[`/ok/hop${n}.jpg`] = (res) => res.writeHead(302, { location: n === 1 ? '/ok/photo.jpg' : `/ok/hop${n - 1}.jpg` }).end();
 
@@ -255,6 +258,7 @@ test('CAC-7 sizes and qualities', { skip }, async () => {
   for (const [w, q] of [[640, 1], [640, 50], [1080, 75], [3840, 75], [32, 75]]) await sameImage('open', image('/photo.jpg', { w, q }), { headers: accepts.webp });
   // Without a format, it is a JPEG.
   await sameImage('open', image('/photo.jpg', { q: 1 }));
+  await sameImage('open', image('/stripes.png', { w: 1200 }));
   // Reviewed difference: the AVIF encoder of sharp has tools for text, and ours has none: more
   // bytes for a picture that is a little worse. Both are easy to read.
   await sameImage('open', image('/text.png', { q: 50 }), { headers: accepts.avif }, { source: files['text.png'], behind: 3.5, size: 1.45 });
@@ -272,8 +276,8 @@ test('CAC-7 what is not optimized comes as it is', { skip }, async (t) => {
 test('CAC-7 what is refused', { skip }, async (t) => {
   const paths = [
     image('/text.txt'), image('/none.png'), image('/_next/image'), image('/photo.jpg', { w: 7 }), image('/photo.jpg', { q: 7 }), '/_next/image', '/_next/image?url=/photo.jpg', image('ftp://a.test/a'),
-    ...['text', 'empty', 'missing', 'broken', 'throws', 'relative', 'protocol', 'self', 'loop'].map((kind) => image(`/img/${kind}`)),
-    ...['large', 'empty', 'gone', 'teapot', 'page', 'loop', 'scheme', 'nowhere', 'hop4', 'many', 'bomb', 'cut', 'junk', 'window'].map((name) => image(`${base}/ok/${name}.jpg`)),
+    ...['text', 'empty', 'missing', 'broken', 'throws', 'relative', 'protocol', 'self', 'loop', 'blank'].map((kind) => image(`/img/${kind}`)),
+    ...['large', 'empty', 'gone', 'teapot', 'page', 'loop', 'scheme', 'nowhere', 'blank', 'hop4', 'many', 'bomb', 'cut', 'junk', 'window'].map((name) => image(`${base}/ok/${name}.jpg`)),
     image(`${base}/other/photo.jpg`), image('http://no-such-host.invalid/a.png'), image('http://localhost:1/a.png'),
   ];
   for (const path of paths) await t.test(path, () => same('open', path, { headers: accepts.webp }));
@@ -290,8 +294,16 @@ test('CAC-7 methods, and conditional requests', { skip }, async (t) => {
   const path = image('/photo.jpg');
   await sameImage('open', path, {});
   await t.test('HEAD', () => same('open', path, { method: 'HEAD' }, { optimized: true }));
-  // The file refuses these methods, and so does its image.
-  for (const method of ['POST', 'PUT', 'OPTIONS', 'DELETE']) await t.test(method, () => same('open', path, { method }, { optimized: true }));
+  // A kept image comes for every method. The file itself refuses them.
+  for (const method of ['POST', 'PUT', 'OPTIONS', 'DELETE']) {
+    await t.test(method, async () => {
+      const { ours } = await same('open', path, { method }, { optimized: true });
+      assert.deepEqual([ours.status, ours.headers['x-nextjs-cache']], [200, ['HIT']]);
+      const refused = await Promise.all(apps.open.servers.map((s) => fetchRaw(s, image(`/photo.jpg?${method}`), { method })));
+      // Reviewed difference: the file says 405, also in `next start`. For the image `next start` makes that 500.
+      assert.deepEqual(refused.map((r) => [r.status, r.body]), [500, 405].map((status) => [status, '"url" parameter is valid but internal response is invalid']));
+    });
+  }
   for (const server of apps.open.servers) {
     const first = await fetchRaw(server, path);
     const etag = first.headers.etag[0];
@@ -311,6 +323,7 @@ test('CAC-7 unusual requests', { skip }, async (t) => {
     ['a quality of zero', image('/photo.jpg'), accept('image/webp;q=0')],
     ['capitals', image('/photo.jpg'), accept('IMAGE/WEBP')],
     ['any image', image('/photo.jpg'), accept('image/*')],
+    ['a wish in two lines', image('/photo.jpg'), accept(['image/webp;q=0.4', 'image/avif'])],
     ['a wish that is no number', image('/photo.jpg'), accept('image/webp;q=abc')],
     ['zeros', image('/photo.jpg', { w: '0640', q: '075' }), {}],
     ['a hash', image('/photo.jpg#x'), {}],
@@ -343,6 +356,16 @@ test('CAC-7 the address of the optimizer goes through the rules of next.config',
 test('CAC-7 images that the app makes', { skip }, async () => {
   for (const kind of ['png', 'liar', 'aged', 'tagged', 'local', 'headers', `remote?to=${base}/ok/photo.jpg`, `remote?to=${base}/other/photo.jpg`]) {
     await sameImage('open', image(`/img/${kind}`), { headers: { ...accepts.webp, cookie: 'secret=1', authorization: 'Basic eA==' } });
+  }
+});
+
+test('CAC-7 an image of the app is for everybody, as in next start', { skip }, async () => {
+  for (const server of apps.open.servers) {
+    const ask = (localAddress) => fetchRaw(server, image('/img/visitor'), { localAddress });
+    const [first, second] = [await ask('127.0.0.1'), await ask('127.0.0.2')];
+    assert.deepEqual([first, second].map((r) => r.headers['x-nextjs-cache'][0]), ['MISS', 'HIT']);
+    assert.ok(second.raw.equals(first.raw));
+    assert.match(second.headers['cache-control'][0], /^public/);
   }
 });
 
@@ -388,10 +411,11 @@ test('SEC-7 a source that is made to do harm does not stop the others', { skip }
 
 /** The process that makes an image for a server. */
 async function maker(server) {
-  for (;;) {
+  for (const end = Date.now() + 10_000; Date.now() < end; ) {
     const pid = await new Promise((resolve) => execFile('pgrep', ['-P', String(server.child.pid), '-f', 'optimize-image'], (_, out) => resolve(out.trim().split('\n')[0])));
     if (pid) return Number(pid);
   }
+  throw new Error(`no process makes an image:\n${server.log}`);
 }
 
 test('CAC-7 an image is made also when the machine is too busy for it', { skip, timeout: 40_000 }, async () => {
@@ -407,7 +431,7 @@ test('CAC-7 an image is made also when the machine is too busy for it', { skip, 
 
 test('SEC-7 an image that takes too much processor time is given up', { skip, timeout: 60_000 }, async () => {
   const noise = await sharp({ create: { width: 3840, height: 2880, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).jpeg().toBuffer();
-  const program = execFile('taskset', ['-c', '0', join(root, 'target/debug/next-rs'), 'optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  const program = execFile(binary, ['optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '1', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
   program.stdin.on('error', () => {}).end(noise);
   assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU']);
 });
@@ -465,7 +489,7 @@ function age(dir, ms) {
   }
 }
 
-test('CAC-7 an old image comes at once, and a new one is made', { skip }, async () => {
+test('CAC-7 an old image comes at once, and a new one is made', { skip, timeout: 30_000 }, async () => {
   const { dir, servers: [, server] } = apps.open;
   const path = image(`${base}/ok/changes.jpg`);
   const asked = () => remote.seen.filter(([url]) => url === '/ok/changes.jpg').length;
@@ -480,14 +504,37 @@ test('CAC-7 an old image comes at once, and a new one is made', { skip }, async 
   assert.deepEqual([old['x-nextjs-cache'][0], old.etag], ['STALE', first.etag]);
   await until(start + 1);
   assert.deepEqual((await fresh()).etag, first.etag);
+  // Now it is another picture.
+  Object.assign(remote, { tag: '"two"', picture: 'turned-3.jpg' });
+  age(dir, 61_000);
+  assert.deepEqual((await get()).etag, first.etag);
+  await until(start + 2);
+  const second = await fresh();
+  assert.notDeepEqual(second.etag, first.etag);
   // The other server fails: the old image stays.
   remote.fail = true;
   age(dir, 61_000);
   assert.equal((await get())['x-nextjs-cache'][0], 'STALE');
-  await until(start + 2);
+  await until(start + 3);
   const kept = await fresh();
-  assert.deepEqual([kept.etag, kept['cache-control'][0]], [first.etag, 'public, max-age=30, must-revalidate']);
+  assert.deepEqual([kept.etag, kept['cache-control'][0]], [second.etag, 'public, max-age=30, must-revalidate']);
   remote.fail = false;
+});
+
+test('SEC-7 an SVG that is kept does not come any more without permission', { skip }, async () => {
+  const { dir } = apps.open;
+  const path = image('/picture.svg?kept');
+  assert.equal((await fetchRaw(apps.open.servers[1], path)).status, 200);
+  const file = join(dir, '.next-rs/next-rs-manifest.json');
+  const manifest = readFileSync(file, 'utf8');
+  assert.match(manifest, /"allowSvg": ?true/);
+  writeFileSync(file, manifest.replace(/"allowSvg": ?true/, '"allowSvg":false'));
+  try {
+    const server = await nextRs(dir);
+    assert.equal((await fetchRaw(server, path)).status, 400);
+  } finally {
+    writeFileSync(file, manifest);
+  }
 });
 
 test('CAC-7 an image needs no worker, and stays after a restart', { skip }, async () => {

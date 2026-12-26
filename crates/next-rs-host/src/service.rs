@@ -335,7 +335,8 @@ impl Service {
                         return images::fetch(href, settings, left, memory).await;
                     }
                     let request = service.ask_self(&method, &source.href)?;
-                    let answer = service.answer(request, peer, Asker::Optimizer).await;
+                    let answer = service.answer(request, peer, Asker::Optimizer);
+                    let answer = images::answered(answer).await;
                     let answer = answer.map_err(|e| images::own_error(&source.href, &*e))?;
                     let Some(to) = images::moved(&answer) else {
                         let most = settings.maximum_response_body;
@@ -352,7 +353,8 @@ impl Service {
         })
     }
 
-    /// A request for an image of the app, with nothing of the client: the result is for everybody.
+    /// A request for an image of the app, with no header of the client: the result is for everybody. As in
+    /// `next start`, the app still learns the address of the one who asked first.
     fn ask_self(&self, method: &Method, href: &str) -> Result<Request<RequestBody>, Failure> {
         let url = Url::parse("http://n")?.join(href)?;
         let mut request = Request::builder()

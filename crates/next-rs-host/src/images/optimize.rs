@@ -14,7 +14,7 @@ use bytes::Bytes;
 use next_rs_image::Job;
 use rustix::process::Signal;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -49,6 +49,8 @@ pub struct Optimizer {
     program: PathBuf,
     /// How many images at a time.
     slots: Semaphore,
+    /// How many threads make one image. `getSharp` takes half of the processors too.
+    pub threads: usize,
 }
 
 impl Optimizer {
@@ -59,47 +61,40 @@ impl Optimizer {
         Self {
             program,
             slots: Semaphore::new(slots.min(Semaphore::MAX_PERMITS)),
+            threads: (cores / 2).clamp(1, 8),
         }
     }
 
     pub async fn run(&self, source: Bytes, job: &Job) -> Result<Bytes, Failed> {
         let slot = self.slots.acquire().await;
         let _slot = slot.map_err(|e| Failed::now(&io::Error::other(e)))?;
-        let work = self.work(source, job);
+        let mut child = self.start(job).map_err(|e| Failed::now(&e))?;
+        let id = child.id();
+        let work = work(&mut child, source);
         if job.seconds == 0 {
             return work.await;
         }
-        // The process limits its own processor time (`next-rs optimize-image`). When it takes this long and
-        // is not at that limit, the machine is busy, and not the image at fault.
+        // The process limits its own processor time (`next-rs optimize-image`), but one thread alone does not
+        // reach the limit of all.
         let limit = Duration::from_secs(job.seconds.saturating_mul(4));
-        // The end of the future ends the process.
-        timeout(limit, work).await.unwrap_or_else(|_| {
-            Err(Failed {
-                why: format!("the machine was too busy for it for {} s", limit.as_secs()),
-                is_short: true,
-            })
-        })
-    }
-
-    async fn work(&self, source: Bytes, job: &Job) -> Result<Bytes, Failed> {
-        let done = self.child(source, job).await;
-        let (status, image, why) = done.map_err(|e| Failed::now(&e))?;
-        if status.success() && !image.is_empty() && image.len() as u64 <= MOST {
-            return Ok(image.into());
+        if let Ok(done) = timeout(limit, work).await {
+            return done;
         }
-        let why = String::from_utf8_lossy(&why);
-        // Someone stops the server with all of its processes, or the system ran out of memory. Other
-        // signals come from the image: the process crashed.
-        let from_outside = [Signal::TERM, Signal::INT, Signal::HUP, Signal::KILL];
-        let signal = status.signal();
+        // The process ends with `child`. Without much processor time the machine was busy, and the image is
+        // not at fault.
+        let used = id.and_then(processor_time).unwrap_or_default();
         Err(Failed {
-            why: format!("{} ({status})", why.trim()),
-            is_short: from_outside.iter().any(|s| signal == Some(s.as_raw())),
+            why: format!(
+                "not done after {} s, with {} s of processor time",
+                limit.as_secs(),
+                used.as_secs()
+            ),
+            is_short: used < limit / 2,
         })
     }
 
-    async fn child(&self, source: Bytes, job: &Job) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-        let mut child = Command::new(&self.program)
+    fn start(&self, job: &Job) -> io::Result<Child> {
+        Command::new(&self.program)
             .arg(next_rs_image::COMMAND)
             .args(job.to_args())
             // It needs nothing of the app, whose secrets are here (SEC-1).
@@ -111,27 +106,97 @@ impl Optimizer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
-        let missing = || io::Error::other("the process has no pipe");
-        let mut stdin = child.stdin.take().ok_or_else(missing)?;
-        let mut stdout = child.stdout.take().ok_or_else(missing)?.take(MOST + 1);
-        let mut stderr = child.stderr.take().ok_or_else(missing)?.take(4096);
-        let (mut image, mut why) = (vec![], vec![]);
-        let send = async {
-            // When it stops early, its status says why.
-            let _ = stdin.write_all(&source).await;
-            drop(stdin);
-        };
-        let read = async {
-            let read = stdout.read_to_end(&mut image).await;
-            // A process that has more to say gets an error, and ends.
-            drop(stdout);
-            read
-        };
-        let ((), image_read, why_read) = tokio::join!(send, read, stderr.read_to_end(&mut why));
-        let status = child.wait().await?;
-        image_read?;
-        why_read?;
-        Ok((status, image, why))
+            .spawn()
+    }
+}
+
+/// How much processor time a process has used, where `/proc` says it.
+fn processor_time(id: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+    // The name of the program can have spaces. After it, `utime` and `stime` are fields 12 and 13.
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let mut times = rest.split(' ').skip(11).map(str::parse::<u64>);
+    let ticks = times.next()?.ok()? + times.next()?.ok()?;
+    let second = rustix::param::clock_ticks_per_second();
+    Some(Duration::from_millis(ticks * 1000 / second.max(1)))
+}
+
+async fn work(child: &mut Child, source: Bytes) -> Result<Bytes, Failed> {
+    let done = talk(child, source).await;
+    let (status, image, why) = done.map_err(|e| Failed::now(&e))?;
+    if status.success() && !image.is_empty() && image.len() as u64 <= MOST {
+        return Ok(image.into());
+    }
+    let why = String::from_utf8_lossy(&why);
+    // Someone stops the server with all of its processes, or the system ran out of memory. Other
+    // signals come from the image: the process crashed.
+    let from_outside = [Signal::TERM, Signal::INT, Signal::HUP, Signal::KILL];
+    let signal = status.signal();
+    Err(Failed {
+        why: format!("{} ({status})", why.trim()),
+        is_short: from_outside.iter().any(|s| signal == Some(s.as_raw())),
+    })
+}
+
+async fn talk(child: &mut Child, source: Bytes) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let missing = || io::Error::other("the process has no pipe");
+    let mut stdin = child.stdin.take().ok_or_else(missing)?;
+    let mut stdout = child.stdout.take().ok_or_else(missing)?.take(MOST + 1);
+    let mut stderr = child.stderr.take().ok_or_else(missing)?.take(4096);
+    let (mut image, mut why) = (vec![], vec![]);
+    let send = async {
+        // When it stops early, its status says why.
+        let _ = stdin.write_all(&source).await;
+        drop(stdin);
+    };
+    let read = async {
+        let read = stdout.read_to_end(&mut image).await;
+        // A process that has more to say gets an error, and ends.
+        drop(stdout);
+        read
+    };
+    let ((), image_read, why_read) = tokio::join!(send, read, stderr.read_to_end(&mut why));
+    let status = child.wait().await?;
+    image_read?;
+    why_read?;
+    Ok((status, image, why))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use next_rs_image::Format;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cac_7_a_slow_image_is_not_the_fault_of_the_machine() {
+        let folder = tempfile::tempdir().expect("folder");
+        // `exec`, so that the end of the process ends all of it.
+        for (script, is_short) in [("while :; do :; done", false), ("exec sleep 60", true)] {
+            let program = folder.path().join("program");
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\nPATH=/bin:/usr/bin\n{script}\n"),
+            )
+            .expect("a file");
+            let rights = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(&program, rights).expect("a program");
+            let job = Job {
+                from: Format::Png,
+                to: Format::Webp,
+                width: 64,
+                quality: 75,
+                max_input_pixels: 0,
+                mozjpeg: true,
+                seconds: 1,
+                threads: 8,
+            };
+            let optimizer = Optimizer::new(program, None);
+            let failed = optimizer.run(Bytes::from_static(b"x"), &job).await;
+            let failed = failed.expect_err("too slow");
+            assert_eq!(failed.is_short, is_short, "{script}: {failed}");
+        }
     }
 }

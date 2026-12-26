@@ -27,7 +27,7 @@ use url::{Host, Url};
 
 use super::address::is_private;
 use super::decode::{BadBody, codings, decode};
-use super::{Failure, Source, Unread, collect, complain, is_redirect};
+use super::{Failure, Source, Unread, collect, complain, is_redirect, shown};
 
 /// `agentOptions.timeout`: for one answer, from the first packet to the last.
 const TIMEOUT: Duration = Duration::from_secs(7);
@@ -45,7 +45,7 @@ pub async fn fetch(
     let mut left = redirects;
     loop {
         let late = || {
-            complain(format_args!("the image {url} took too long"));
+            complain(format_args!("the image {} took too long", shown(&url)));
             Failure::told(
                 StatusCode::GATEWAY_TIMEOUT,
                 "\"url\" parameter is valid but upstream response timed out",
@@ -57,7 +57,7 @@ pub async fn fetch(
         let status = response.status();
         let Some(to) = location(&url, &response) else {
             let refused = |status, why: &str| {
-                complain(format_args!("the image {url} {why}"));
+                complain(format_args!("the image {} {why}", shown(&url)));
                 Err(Failure::told(status, BAD_ANSWER))
             };
             if !status.is_success() {
@@ -76,6 +76,13 @@ pub async fn fetch(
                 Err(Unread::Late) => return Err(late()),
                 Err(Unread::Broken(e)) => return Err(e.into()),
             };
+            // A few bytes can become a large image.
+            let start = Instant::now();
+            let permit = match permit {
+                None if !codings.is_empty() => Arc::clone(memory).acquire_owned().await.ok(),
+                permit => permit,
+            };
+            let deadline = deadline + start.elapsed();
             let until = deadline.into_std();
             let decoding = spawn_blocking(move || decode(body, &codings, most, until));
             let body = match timeout_at(deadline, decoding).await.map_err(|_| late())?? {
@@ -94,11 +101,15 @@ pub async fn fetch(
             return Ok(Source::new(&parts.headers, body, permit));
         };
         if !matches!(to.scheme(), "http" | "https") {
-            let why = format!("the image {url} leads to {to}, which is not on the web");
+            let (from, to) = (shown(&url), shown(&to));
+            let why = format!("the image {from} leads to {to}, which is not on the web");
             return Err(Failure::Broken(why));
         }
         if left == 0 {
-            complain(format_args!("the image {url} has too many redirects"));
+            complain(format_args!(
+                "the image {} has too many redirects",
+                shown(&url)
+            ));
             return Err(Failure::told(StatusCode::LOOP_DETECTED, BAD_ANSWER));
         }
         left -= 1;
@@ -109,6 +120,9 @@ pub async fn fetch(
 /// Where an answer sends us.
 fn location(url: &Url, response: &Response<Incoming>) -> Option<Url> {
     let location = response.headers().get(header::LOCATION)?;
+    if location.is_empty() {
+        return None;
+    }
     let to = url.join(&String::from_utf8_lossy(location.as_bytes())).ok();
     to.filter(|_| is_redirect(response.status()))
 }
@@ -146,7 +160,8 @@ async fn addresses(url: &Url, allow_local_ip: bool) -> Result<Vec<SocketAddr>, F
         .collect();
     if !allow_local_ip && !private.is_empty() {
         complain(format_args!(
-            "the image {url} is at the private address {private:?}. If you expect this and know the risk, set images.dangerouslyAllowLocalIP"
+            "the image {} is at the private address {private:?}. If you expect this and know the risk, set images.dangerouslyAllowLocalIP",
+            shown(url)
         ));
         return Err(Failure::told(
             StatusCode::BAD_REQUEST,
@@ -264,3 +279,55 @@ static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 });
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn settings() -> ImageSettings {
+        serde_json::from_value(serde_json::json!({
+            "widths": [], "formats": [], "minimumCacheTtl": 0, "domains": [], "remotePatterns": [],
+            "maximumRedirects": 0, "maximumResponseBody": 1_000_000, "allowLocalIp": true,
+            "allowSvg": false, "contentSecurityPolicy": "", "contentDisposition": "",
+            "maxInputPixels": 0, "timeoutInSeconds": 0, "mozjpeg": true, "keep": false,
+        }))
+        .expect("settings")
+    }
+
+    /// Gets a small body, while nobody may keep another large image in memory.
+    async fn is_waiting(encoding: &str, body: Vec<u8>) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n{encoding}\r\n",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("a client");
+            let _ = stream.read(&mut [0; 4096]).await;
+            let _ = stream.write_all(&[head.as_bytes(), &body].concat()).await;
+        });
+        let (memory, settings) = (Arc::new(Semaphore::new(0)), settings());
+        let href = format!("http://127.0.0.1:{port}/");
+        let got = fetch(&href, &settings, 0, &memory);
+        let got = tokio::time::timeout(Duration::from_secs(1), got).await;
+        got.map(|got| got.map(|_| ()).expect("an image")).is_err()
+    }
+
+    #[tokio::test]
+    async fn sec_7_a_small_body_that_grows_needs_the_right_to_use_memory() {
+        assert!(!is_waiting("", vec![1; 1000]).await);
+        let mut gzip = GzEncoder::new(vec![], Compression::best());
+        gzip.write_all(&vec![0; 900_000]).expect("bytes");
+        let body = gzip.finish().expect("bytes");
+        assert!(body.len() < 2000);
+        assert!(is_waiting("content-encoding: gzip\r\n", body).await);
+    }
+}

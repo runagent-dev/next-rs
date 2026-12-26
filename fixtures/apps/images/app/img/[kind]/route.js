@@ -25,11 +25,14 @@ const kinds = {
   protocol: () => redirect('//evil.test/a.png'),
   self: () => redirect('/_next/image?url=/photo.jpg&w=640&q=75'),
   loop: () => redirect('/img/loop'),
+  blank: () => redirect(''),
   remote: (request) => redirect(request.nextUrl.searchParams.get('to')),
   never: () => new Promise(() => {}),
   endless: () => new Response(new ReadableStream({ pull: (stream) => new Promise((resolve) => setTimeout(resolve, 100)).then(() => stream.enqueue(new Uint8Array(1))) })),
   // What reaches the app.
   headers: (request) => (request.headers.get('cookie') || request.headers.get('authorization') ? new Response('private', { status: 418 }) : new Response(photo())),
+  // Another image for each address.
+  visitor: (request) => new Response(new Uint8Array([...photo(), ...Buffer.from(String(request.headers.get('x-forwarded-for')))]), { headers: { 'cache-control': 'private, no-store' } }),
   // Each answer is another image.
   count: () => new Response(new Uint8Array([...photo(), ++count])),
   counted: () => Response.json(count),

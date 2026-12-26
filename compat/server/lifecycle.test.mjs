@@ -1,6 +1,7 @@
 // How the server starts, restarts and stops its worker. Each test has a server of its own, so they
 // run at the same time.
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -381,6 +382,33 @@ describe('lifecycle', { concurrency: 4 }, () => {
     rmSync(join(temporary, sockets[0]), { recursive: true });
     assert.ok((await burst()).every((r) => r.status === 200), server.log);
     assert.match(server.log, /lost its socket/);
+  });
+
+  test('RUN-1 a replaced worker answers what is on its way to it', { skip }, async (t) => {
+    const temporary = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const server = await nextRs(dir, { env: { TMPDIR: temporary } });
+    await fetchRaw(server, '/dash');
+    const folder = join(temporary, readdirSync(temporary)[0]);
+    // An open connection that had a request before, like those of the server.
+    const name = readdirSync(folder).find((file) => file.includes('http'));
+    const connection = connect(join(folder, name));
+    t.after(() => connection.destroy());
+    const closed = once(connection, 'close').then(() => 'closed');
+    const ask = () => {
+      const answer = Promise.race([once(connection, 'data'), closed]);
+      connection.write('GET /dash HTTP/1.1\r\nhost: worker\r\n\r\n');
+      return answer.then(String);
+    };
+    assert.match(await ask(), /^HTTP\/1\.1 /);
+    await pause(100);
+    rmSync(folder, { recursive: true });
+    const all = Promise.all(Array.from({ length: 5 }, () => fetchRaw(server, '/dash')));
+    for (const end = Date.now() + 10_000; !server.log.includes('lost its socket'); await pause(5)) assert.ok(Date.now() < end, server.log);
+    // A request that the server sent before it knew, on a busy machine.
+    await pause(200);
+    assert.match(await ask(), /^HTTP\/1\.1 /);
+    assert.ok((await all).every((r) => r.status === 200), server.log);
   });
 
   /** A server whose worker lost its socket, with a request that keeps the old worker busy. */

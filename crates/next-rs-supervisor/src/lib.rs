@@ -41,6 +41,9 @@ const HEALTHY: Duration = Duration::from_secs(10);
 /// The size of the tags in one message, far below [`MAX_MESSAGE`].
 const TAGS_PER_MESSAGE: usize = 512 * 1024;
 
+/// How long a request can be on its way to a worker after the server knows that it is lost.
+const LAST_REQUESTS: Duration = Duration::from_secs(1);
+
 /// What V8 prints before it aborts on a full heap.
 const HEAP_FULL: &str = "JavaScript heap out of memory";
 
@@ -452,9 +455,13 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     End::Lost => {
                         log::error(format_args!("the worker lost its socket; starting another"));
                         set(&shared, State::Down);
-                        // It finishes the requests that it has.
-                        let shared = Arc::clone(&shared);
-                        replaced.spawn(async move { drain(running, &shared).await });
+                        // It finishes the requests that it has. Some can still be on their way to it,
+                        // and a worker that drains closes the connections where it sees none.
+                        let (shared, stop) = (Arc::clone(&shared), stop.clone());
+                        replaced.spawn(async move {
+                            let _ = timeout(LAST_REQUESTS, stop.cancelled()).await;
+                            drain(running, &shared).await;
+                        });
                         continue;
                     }
                     End::Stop => {

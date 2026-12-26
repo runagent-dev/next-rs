@@ -221,6 +221,11 @@ mod tests {
         assert!(Socket::new(&path).is_err());
         drop(socket);
         assert!(!path.exists());
-        Socket::new(&path).expect("free again");
+        // A program that another test starts just now has our lock until it runs.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while let Err(error) = Socket::new(&path) {
+            assert!(std::time::Instant::now() < end, "{error}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

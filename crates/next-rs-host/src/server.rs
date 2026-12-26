@@ -356,8 +356,15 @@ mod tests {
             };
             same_port(&first).await.expect_err("taken");
             drop(other);
-            same_port(&first).await.expect("free").expect("IPv6");
-            return;
+            // A program that another test starts just now has the port until it runs.
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                match same_port(&first).await {
+                    Ok(second) => return assert!(second.is_some(), "IPv6"),
+                    Err(error) => assert!(Instant::now() < end, "{error}"),
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
         }
         panic!("no free port");
     }

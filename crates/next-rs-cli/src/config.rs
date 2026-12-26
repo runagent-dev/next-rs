@@ -190,7 +190,10 @@ fn parse(text: &str, folder: &Path) -> Result<Config, String> {
             return Err(format!("two apps have the name `{name}`"));
         }
         for host in &app.hosts {
-            if let Some(other) = by_host.insert(host.clone(), name.clone()) {
+            // An app can say a name twice, such as with a capital letter.
+            if let Some(other) = by_host.insert(host.clone(), name.clone())
+                && other != name
+            {
                 return Err(format!(
                     "the host `{host}` leads to `{other}` and to `{name}`. It can lead to one app only"
                 ));
@@ -327,6 +330,14 @@ mod tests {
         assert_eq!(config.apps[0].idle_timeout, Duration::from_mins(10));
         assert_eq!(config.apps[0].memory_profile, Profile::Balanced);
         assert_eq!(config.server.listen, "0.0.0.0:3000");
+    }
+
+    #[test]
+    fn app_1_an_app_can_say_a_host_twice() {
+        let one = "\"jobs.example.com\"";
+        let text = TWO.replace(one, &format!("{one}, \"Jobs.example.com.\""));
+        assert_ne!(text, TWO);
+        parse(&text, Path::new("/")).expect("the same app");
     }
 
     #[test]

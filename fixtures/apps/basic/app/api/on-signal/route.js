@@ -1,6 +1,6 @@
 // Apps close their database connections and send their last telemetry in such a handler. ?clean= waits
 // so many milliseconds and then exits with 3; ?clean=now exits at once with 0. ?lines= writes
-// so many lines.
+// so many lines. ?ask= asks the app itself for a path before the exit.
 export function POST(request) {
   const { searchParams } = new URL(request.url);
   const clean = searchParams.get('clean');
@@ -11,6 +11,8 @@ export function POST(request) {
       if (clean === null) return;
       if (clean === 'now') process.exit(0);
       await new Promise((resolve) => setTimeout(resolve, Number(clean)));
+      const ask = searchParams.get('ask');
+      if (ask) console.log(`the app got ${(await fetch(`http://localhost:${process.env.PORT}${ask}`)).status}`);
       console.log('the app is clean');
       process.exit(3);
     });

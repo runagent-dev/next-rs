@@ -38,7 +38,7 @@ relative path starts at the folder of the file:
   drain_timeout = \"30s\"         # what open requests get when the server or a worker stops
   runtime = \"node\"              # or \"bun\", or a path
   memory_profile = \"balanced\"   # or \"compact\" or \"performance\"
-  max_heap = \"2GiB\"             # for compact and balanced
+  max_heap = \"2GiB\"             # for compact and balanced; Bun has no limit
   queue_limit = 256             # the requests that can wait for a worker; others get 503
 
   [[apps]]

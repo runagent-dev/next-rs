@@ -224,6 +224,29 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.match(server.log, /\[app1\] the app is clean/);
   });
 
+  test('APP-2 a stop does not wait for an app that asks itself while it falls asleep', { skip }, async (t) => {
+    const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
+    const server = await nextRsServe(copies(t, 1, () => ({ env, idle_timeout: '300ms' })), { defaults: { drain_timeout: '15s' } });
+    await get(server, 'app0', '/api/on-signal?clean=1500&ask=/dash', { method: 'POST' });
+    await until(server, 'app0', (app) => app.state === 'draining');
+    const began = Date.now();
+    await server.stop();
+    assert.ok(Date.now() - began < 10_000, server.log);
+    assert.match(server.log, /the app got 503\n.*the app is clean/);
+  });
+
+  test('APP-4 a program that keeps the output of a crashed app open does not hold up the next start', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1));
+    await get(server, 'app0', '/api/child?inherit', { method: 'POST' });
+    const began = Date.now();
+    await get(server, 'app0', '/api/crash?text=no%20end', { method: 'POST' });
+    while (!server.log.includes('the worker stopped')) await pause(5);
+    const time = Date.now() - began;
+    assert.ok(time < 900, `${time} ms`);
+    // The next line in the log is that of another app, or ours.
+    assert.match(server.log, /^\[app0\] no end$/m);
+  });
+
   test('APP-2 a replaced worker that hangs ends after the drain timeout', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1), { defaults: { drain_timeout: '500ms' } });
     await get(server, 'app0', '/dash');

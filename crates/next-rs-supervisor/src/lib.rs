@@ -919,10 +919,9 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     clean_up(running, &shared).await;
                     break;
                 }
-                let (shared, group) = (Arc::clone(&shared), running.group);
-                let crash = crashed(&shared, running, exit).await;
-                replaced.spawn(async move { end_group(shared.config.sleep, group).await });
-                crash
+                // At the same time, because what the worker started can keep its output open.
+                replaced.spawn(end_group(shared.config.sleep, running.group));
+                crashed(&shared, running, exit).await
             }
             Err(failure) if failure.stopped && !was_stopped => {
                 // The next one gets no such signal, unless somebody sends another.
@@ -955,6 +954,8 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
             break;
         }
     }
+    // Such a worker can ask its own app for something. It must not wait for one that never starts.
+    set(&shared, State::Closed);
     while replaced.join_next().await.is_some() {}
 }
 
@@ -1180,6 +1181,7 @@ async fn forward(
 ) {
     let mut lines = BufReader::new(pipe);
     let mut line = label.clone().into_bytes();
+    let mut is_whole = true;
     while let Ok(1..) = (&mut lines)
         .take(MAX_LINE)
         .read_until(b'\n', &mut line)
@@ -1193,11 +1195,16 @@ async fn forward(
         // Only this waits for the reader.
         let _ = out.flush().await;
         writing.fetch_sub(1, Ordering::Relaxed);
-        let is_whole = line.ends_with(b"\n");
+        is_whole = line.ends_with(b"\n");
         line.clear();
         if is_whole {
             line.extend_from_slice(label.as_bytes());
         }
+    }
+    // The next line in the log can be that of another app.
+    if !is_whole && !label.is_empty() {
+        let _ = out.write_all(b"\n").await;
+        let _ = out.flush().await;
     }
 }
 

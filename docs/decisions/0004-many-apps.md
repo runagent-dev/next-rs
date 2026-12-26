@@ -20,7 +20,8 @@ does not name an app. So each app gets a second listener, at `127.0.0.1` (and `:
 Only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`, then its `env_file`. `start` still passes everything on,
 because there the environment is that of the app. An `env_file` reads as a `.env` file of Next.js, but a `$` stays
 a `$` and a line that is no variable is an error. These variables win over the `.env` files of the app, exactly as
-they are. A relative path in one, such as in `NODE_OPTIONS`, starts at the build folder of the app.
+they are. All workers run as the user of the server, so an app that wants to can read the variables of another one in
+`/proc`: the apps of one server have to trust each other until SEC-6. A relative path in one, such as in `NODE_OPTIONS`, starts at the build folder of the app.
 
 ## When an app sleeps
 

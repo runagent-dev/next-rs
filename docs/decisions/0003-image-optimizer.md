@@ -110,4 +110,5 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   A WebP near that limit can take longer than the time limit, and then the original goes out: only
   libwebp can shrink while it decodes, and we do not give it files from outside.
   `experimental.imgOptMaxInputPixels` lowers the limit.
-- We follow the security fixes of the codec crates ourselves. The automatic check of SEC-10 does not exist yet.
+- We follow the security fixes of the codec crates ourselves. `scripts/audit.mjs` fails a pull request, and a
+  daily run, when a crate has a known vulnerability (SEC-10).

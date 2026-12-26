@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { cargoPackages, judge } from './audit.mjs';
+
+const danger = { id: 'RUSTSEC-1', aliases: ['CVE-1', 'GHSA-1'], summary: 'reads too far', affected: [{}] };
+
+test('SEC-10 the crates of a lock file, without ours', () => {
+  const lock = 'version = 4\n\n[[package]]\nname = "next-rs-image"\nversion = "0.0.0"\ndependencies = [\n "gif",\n]\n\n[[package]]\nname = "gif"\nversion = "0.14.2"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "ab"\n';
+  assert.deepEqual(cargoPackages(lock), [{ ecosystem: 'crates.io', name: 'gif', version: '0.14.2' }]);
+});
+
+test('SEC-10 a known vulnerability is a problem, once', () => {
+  const twin = { id: 'GHSA-1', aliases: ['CVE-1'], summary: 'the same' };
+  const { problems, notes } = judge([{ name: 'gif', version: '1.0.0', advisories: [danger, twin] }], []);
+  assert.deepEqual([problems, notes], [['gif 1.0.0: RUSTSEC-1 reads too far'], []]);
+});
+
+test('SEC-10 what is withdrawn or only unmaintained is a note', () => {
+  const old = { id: 'RUSTSEC-2', summary: 'unmaintained', affected: [{ database_specific: { informational: 'unmaintained' } }] };
+  const wrong = { ...danger, withdrawn: '2026-01-01T00:00:00Z' };
+  const { problems, notes } = judge([{ name: 'a', version: '1.0.0', advisories: [old, wrong] }], []);
+  assert.deepEqual([problems.length, notes.length], [0, 2]);
+});
+
+test('SEC-10 an exception needs a reason and a vulnerability', () => {
+  const packages = [{ name: 'gif', version: '1.0.0', advisories: [danger] }];
+  assert.deepEqual(judge(packages, [{ id: 'CVE-1', reason: 'we never call it' }]).problems, []);
+  assert.deepEqual(judge(packages, [{ id: 'CVE-1', reason: '' }]).problems, ['the exception for CVE-1 has no reason']);
+  assert.deepEqual(judge([], [{ id: 'CVE-1', reason: 'old' }]).problems, ['the exception for CVE-1 is not needed any more']);
+});

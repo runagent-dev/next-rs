@@ -13,6 +13,16 @@ const FIXTURE = 'fixtures/apps/i18n';
 const hostname = 'localhost';
 /** `next start` reads next.config again. */
 const serve = (app, env) => Promise.all([nextStart(app, { hostname, env }), nextRs(app, { hostname })]);
+/**
+ * Compares the first visit of each page that the build did not make. Several addresses lead to one page, so
+ * with all of them at once it would be luck which one is the first.
+ */
+const firstVisits = async (t, dir, servers, base = '', slash = '') => {
+  const names = ['en', 'fr', 'nl-NL', 'nl', 'de'];
+  const visit = (page, data) => names.map((name) => (data ? `${base}/_next/data/BUILD/${name}${page}.json` : `${base}/${name}${page}${slash}`));
+  await compare(t, dir, servers, get(visit('/fb/x', false)));
+  await compare(t, dir, servers, get(['/fb/x', '/post/new', '/post/none', '/post/deux%20%C3%A9'].flatMap((page) => visit(page, true))));
+};
 const get = (paths, headers) => paths.map((path) => ['GET', path, headers]);
 const write = (files) => (dir) => {
   for (const [file, text] of Object.entries(files)) {
@@ -80,6 +90,7 @@ describe('i18n', { concurrency: 3 }, () => {
   test('RTE-6 locales in the address, and on their domains', { skip, concurrency: 8 }, async (t) => {
     const dir = await build(FIXTURE);
     const servers = await serve(dir);
+    await firstVisits(t, dir, servers);
     const chunk = readdirSync(join(dir, '.next/static/chunks')).find((name) => name.endsWith('.js'));
     const chunks = ['', '/en', '/fr', '/de'].map((locale) => `${locale}/_next/static/chunks/${chunk}`);
     await compare(t, dir, servers, [
@@ -102,6 +113,7 @@ describe('i18n', { concurrency: 3 }, () => {
     const env = { BASE: '/base', SLASH: '1' };
     const dir = await build(FIXTURE, { env });
     const servers = await serve(dir, env);
+    await firstVisits(t, dir, servers, '/base', '/');
     const buildId = readFileSync(join(dir, '.next/BUILD_ID'), 'utf8');
     assert.equal((await fetchRaw(servers[1], `/base/_next/data/${buildId}/fr/only/c.json`)).status, 404);
     const all = [...pages, ...rules, '/x.txt', '/api/hello', '/fr/y.txt'];
@@ -120,6 +132,7 @@ describe('i18n', { concurrency: 3 }, () => {
     const env = { DETECT: '0' };
     const dir = await build(FIXTURE, { env, prepare: write(app) });
     const servers = await serve(dir, env);
+    await firstVisits(t, dir, servers);
     const own = ['/still', '/modern/7', '/deep', '/api/new', '/xx/deep'];
     await compare(t, dir, servers, [
       ...detected,
@@ -134,6 +147,7 @@ describe('i18n', { concurrency: 3 }, () => {
     const env = { BASE: '/base', SLASH: '1' };
     const dir = await build(FIXTURE, { env, prepare: write({ 'proxy.js': proxy }) });
     const servers = await serve(dir, env);
+    await firstVisits(t, dir, servers, '/base', '/');
     const paths = ['/', '/about/', '/live/?a=1', '/post/one/', '/mw/json/', '/mw/about/', '/mw/go/', '/mw/clone/?a=1', '/mw/clone/?go', '/nope/', '/about'];
     await compare(t, dir, servers, get([
       ...['', '/en', '/fr', '/nl-NL', '/FR'].flatMap((locale) => paths.map((path) => `/base${locale}${path}`)),
@@ -165,6 +179,7 @@ describe('i18n', { concurrency: 3 }, () => {
       const file = kind === 'Node' ? 'proxy.js' : 'middleware.js';
       const dir = await build(FIXTURE, { prepare: write({ ...app, [file]: proxy }) });
       const servers = await serve(dir);
+      await firstVisits(t, dir, servers);
       const paths = ['', '/about', '/live?a=1', '/timed', '/post/one', '/mw/json', '/mw/about', '/mw/fr', '/mw/still', '/mw/go', '/mw/clone?a=1', '/mw/clone?go', '/mw/nope', '/nope', '/still', '/first', '/only/c'];
       const all = ['', '/en', '/fr', '/nl-NL', '/FR'].flatMap((locale) => paths.map((path) => locale + path || '/'));
       await compare(t, dir, servers, [

@@ -74,7 +74,11 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   waits gets an error, and the next request tries again. `next start` waits without a limit, so an answer that
   never comes blocks the image until a restart.
 - The log leaves out the query and the password of an address: they can be secrets.
-- At most 1024 images can be in the making. More get the answer 503. `next start` has no limit.
+- At most 1024 images can be in the making. More get the answer 503. `next start` has no limit. Images of other
+  servers count too, so many slow ones can keep new images of the app away for some seconds. Kept images still
+  come.
+- A PNG with much noise and a small detail in another color can be 2 to 3 times as large as without the detail: the
+  search for fewer colors stops before it loses that color.
 - When `.next-rs/cache/images` is a link that leaves the build, no image is kept (SEC-4), and the log says so.
 - `images.customCacheHandler` has no effect; the build says so.
 - `experimental.imgOptSafeMode` only leaves out AVIF, as it does in Next.js. Its other encoder does not

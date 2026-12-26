@@ -61,7 +61,7 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
 - The size of an AVIF differs from that of sharp. For 8 photos ([measured](../../bench/results/images.md)) ours
   had 8 to 11% fewer bytes. At the same PSNR they would have 4 to 6% fewer, at the same SSIM 8 to 11% more. It
   takes about 2.5 times the processor time of sharp, once for each kept image. An image with more than a million pixels for each
-  thread gets the fast preset of our encoder: about the size of sharp's file and 0.8 times its processor
+  thread (half as many with transparency) gets the fast preset of our encoder: about the size of sharp's file and 0.8 times its processor
   time. A picture with much noise can be up to about 45% larger. The preset `Slow` took a minute or more for
   one image. In a page of
   text, ours is a little worse as well. Its quality setting is a fit to measurements, so single images

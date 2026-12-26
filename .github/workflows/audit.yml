@@ -1,4 +1,4 @@
-# Known vulnerabilities in the crates we ship (SEC-10), for every pull request, and each day because new ones
+# Known vulnerabilities in our crates and npm packages (SEC-10), for every pull request, and each day because new ones
 # become known without a change here.
 name: audit
 

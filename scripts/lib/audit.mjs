@@ -10,8 +10,21 @@ export function cargoPackages(lock) {
   });
 }
 
-/** Whether an advisory is about a danger. RustSec also says there which crates nobody maintains. */
-const isDanger = (advisory) => !advisory.withdrawn && !(advisory.affected ?? []).some((a) => a.database_specific?.informational);
+/** The packages of a package-lock.json, each version once. */
+export function npmPackages(lock) {
+  const { lockfileVersion, packages } = JSON.parse(lock);
+  if (!packages) throw new Error(`a package-lock.json with lockfileVersion ${lockfileVersion} is not supported`);
+  const all = new Map();
+  for (const [path, { name = path.split('node_modules/').at(-1), version, link }] of Object.entries(packages)) {
+    // Without a folder in node_modules it is ours, and a link leads to such a one.
+    if (path.includes('node_modules/') && !link) all.set(`${name}@${version}`, { ecosystem: 'npm', name, version });
+  }
+  return [...all.values()];
+}
+
+/** What RustSec says about a crate without a danger in it. `unsound` is one. */
+const HARMLESS = ['unmaintained', 'notice'];
+const isDanger = (advisory) => !advisory.withdrawn && !(advisory.affected ?? []).some((a) => HARMLESS.includes(a.database_specific?.informational));
 
 /**
  * @param {{ name: string, version: string, advisories: object[] }[]} packages with what OSV knows of each.

@@ -46,7 +46,7 @@ Next.js makes an image in the process of the app and keeps the memory. We make i
 ## AVIF of photos
 
 8 photos at quality 75, as a share of what sharp makes with the settings of Next.js. Up to a million pixels for each
-thread get the better preset. Raw numbers: [avif-a5c4ed7-dirty.json](avif-a5c4ed7-dirty.json), from
+thread get the better preset, half as many with transparency. Raw numbers: [avif-a5c4ed7-dirty.json](avif-a5c4ed7-dirty.json), from
 `node bench/avif.mjs run`, with the Rust code of `8fce175`.
 
 | Width, threads | Preset | Size | at the same PSNR | at the same SSIM | CPU time | Most CPU, of the limit |

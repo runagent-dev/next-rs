@@ -58,12 +58,12 @@ tried.
 The picture is the same to the eye, but not its bytes: our encoders are not those of sharp. The ETag
 therefore differs too. `compat/server/images.test.mjs` compares the pictures and everything else.
 
-- The size of an AVIF differs from that of sharp. For 8 photos at 1080 pixels (2026-12-26) ours had 7% fewer
-  bytes. At the same PSNR they would have 3% fewer, at the same SSIM 9% more. It took 2.5 times the processor
-  time of sharp. An image with more than a million pixels for each thread gets the fast preset of our encoder:
-  6% more bytes than sharp and 0.8 times its processor time. A picture with much noise can be up to about 45%
-  larger, and nearer to the source by PSNR but not by SSIM. The thorough preset with loop restoration
-  (`Slow`) would save 7% more, but takes a minute or more for one image. In a page of
+- The size of an AVIF differs from that of sharp. For 8 photos ([measured](../../bench/results/images.md)) ours
+  had 8 to 11% fewer bytes. At the same PSNR they would have 4 to 6% fewer, at the same SSIM 8 to 11% more. It
+  takes about 2.5 times the processor time of sharp, once for each kept image. An image with more than a million pixels for each
+  thread gets the fast preset of our encoder: about the size of sharp's file and 0.8 times its processor
+  time. A picture with much noise can be up to about 45% larger. The preset `Slow` took a minute or more for
+  one image. In a page of
   text, ours is a little worse as well. Its quality setting is a fit to measurements, so single images
   can be much smaller or larger than those of sharp.
 - A JPEG whose horizontal sampling has a factor of 3 is not optimized. Such files are rare.

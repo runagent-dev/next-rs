@@ -4,8 +4,9 @@
 measured just before it was committed. Sending kept images: commit `b637b12`.
 
 **Read these first**
-- The servers had 2 CPUs of a machine that also did other work: the load average was about 10 to 34 on 24
-  CPUs. Compare the two servers with each other, and do not quote the absolute numbers.
+- The servers had 2 CPUs of a machine that also did other work: the load average was 31 to 47 on 24
+  CPUs while images were made, and 16 to 36 while kept ones were sent. Compare the two servers with each
+  other, and do not quote the absolute numbers.
 - The pictures are made by a program: large shapes with a fine texture. Photos can give other sizes.
 
 ## Making an image
@@ -32,13 +33,25 @@ empty cache. 3 runs in turns; the median and the range. Raw numbers:
 
 **Where next-rs loses**
 - An AVIF takes twice the CPU time, once for each image that is kept. The fast preset of our encoder took 1353 ms
-  ([images-b637b12.json](images-b637b12.json)), but its files of photos are 10 to 12% larger.
-- An AVIF of these noisy pictures has 36% more bytes. Of 8 photos it had 7% fewer
-  ([decision 0003](../../docs/decisions/0003-image-optimizer.md)).
+  ([images-b637b12.json](images-b637b12.json)), but its files of photos are about 11% larger.
+- An AVIF of these noisy pictures has 36% more bytes. Photos have fewer than those of
+  `next start` (below).
 - Here an image that is made takes longer to arrive in the other formats too: 41% for WebP, 34% for JPEG.
 - A JPEG takes 22% more CPU time. Only browsers without WebP get one.
 
 Next.js makes an image in the process of the app and keeps the memory. We make it in a process that ends.
+
+## AVIF of photos
+
+8 photos at quality 75, as a share of what sharp makes with the settings of Next.js. Up to a million pixels for each
+thread get the better preset. Raw numbers: [avif-a5c4ed7-dirty.json](avif-a5c4ed7-dirty.json), from
+`node bench/avif.mjs run`, with the Rust code of `8fce175`.
+
+| Width, threads | Preset | Size | at the same PSNR | at the same SSIM | CPU time | Most CPU, of the limit |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1200, 1 | thorough | 92% | 96% | 108% | 246% | 6.1 s of 42 s |
+| 1920, 3 | thorough | 89% | 94% | 111% | 277% | 14.9 s of 126 s |
+| 1920, 1 | fast | 99% | 99% | 112% | 83% | 5.1 s of 42 s |
 
 ## Sending an image that is kept
 

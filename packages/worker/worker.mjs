@@ -8,10 +8,10 @@
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
-// lists, params, keepCookies }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
+// lists, params, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
 // of the query that are lists; with `keepCookies`, those in `headers` stay when the handler sets others.
 // Or { middleware: <path and query>, authority } runs the middleware. Its answer is in x-next-rs too:
-// { status, headers }, with the body as it is. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
+// { status, headers, inferred }, with the body as it is; `inferred` says that Next.js added the locale to a rewrite. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -21,7 +21,7 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, prepare, properError, runMiddleware, watchRevalidation } from './next-internals.mjs';
+import { addTags, earlierMeta, prepare, properError, runMiddleware, watchRevalidation } from './next-internals.mjs';
 
 const PROTOCOL = 5;
 /** `DRAINED` in the same file: says that the server, not the app, ended this process. */
@@ -136,14 +136,18 @@ function sendPage(res, { run, page }) {
   res.end(readFileSync(join(files, page.file)));
 }
 
+/** The pages for errors in the language of the request. */
+const ofLocale = (req) => manifest.byLocale?.[metas.get(req).locale];
+
 /** The page for "not found", for handlers that ask for it (`notFound: true`). */
 async function render404(req, res) {
-  const { run, page } = manifest.notFound;
+  const notFound = ofLocale(req)?.notFound ?? manifest.notFound;
+  const { run, page } = notFound;
   res.statusCode = 404;
   // The handler knows whether the version of the build is still the current one.
   if (run) return invoke(run, req, res, {});
   if (!page) return sendText(res, 'This page could not be found');
-  sendPage(res, manifest.notFound);
+  sendPage(res, notFound);
 }
 
 const NO_STORE = 'private, no-cache, no-store, max-age=0, must-revalidate';
@@ -160,7 +164,8 @@ function isReadable(url) {
 /** The page for an error that a handler threw (`renderToResponseImpl` in server/base-server.ts). */
 async function renderError(thrown, req, res) {
   const error = properError(require, thrown);
-  const { run, own } = manifest.error;
+  const { run } = manifest.error;
+  const own = ofLocale(req)?.ownError ?? manifest.error.own;
   // A path that is not UTF-8 is an error of the client (`DecodeError`), whatever page it names.
   const isOurs = isReadable(req.url);
   res.statusCode = isOurs ? 500 : 400;
@@ -243,13 +248,13 @@ function keepCookies(res, headers) {
 
 /** Runs the middleware and sends its answer to the server, which knows what it means for the request. */
 async function answerMiddleware(path, req, res, { initProtocol, initURL }, authority) {
-  const { status, headers, body } = await runMiddleware(require, projectDir, manifest, {
+  const { status, headers, body, inferred } = await runMiddleware(require, projectDir, manifest, {
     req,
     res,
     url: manifest.middleware.skipUrlNormalize ? initURL : `${initProtocol}://${authority}${path}`,
     waitUntil,
   });
-  res.setHeader(INVOKE_HEADER, encodeURIComponent(JSON.stringify({ status, headers })));
+  res.setHeader(INVOKE_HEADER, encodeURIComponent(JSON.stringify({ status, headers, inferred })));
   if (!body) return res.end();
   // The body can come later, or never.
   res.flushHeaders();
@@ -264,7 +269,7 @@ const metas = new WeakMap();
 
 async function invoke(file, req, res, meta) {
   const handler = await load(file);
-  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...metas.get(req), ...meta } });
+  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
 }
 
 /** Takes our message out of the request, so that the app never sees it. */
@@ -281,7 +286,7 @@ function takeMessage(req) {
 // The server limits the headers of clients. Its own message comes on top, and has no such limit.
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   try {
-    const { middleware, run, authority, status, headers = [], query, lists, params, keepCookies: keeps } = takeMessage(req);
+    const { middleware, run, authority, status, headers = [], query, lists, params, keepCookies: keeps, locale, defaultLocale } = takeMessage(req);
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
     if (status) res.statusCode = status;
@@ -289,7 +294,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     if (keeps) keepCookies(res, headers);
     // What the server of Next.js passes to a handler (`handleRequest` in server/base-server.ts).
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
-    const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}` };
+    const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}`, ...(locale && { locale, defaultLocale }) };
     metas.set(req, meta);
     if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
     // The server says that it cannot decode a parameter.

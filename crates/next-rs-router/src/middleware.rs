@@ -4,9 +4,9 @@ use http::HeaderMap;
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use crate::Router;
 use crate::conditions::{check_has, check_missing};
 use crate::resolve::{About, REWRITTEN_QUERY, State};
+use crate::{Locale, Router};
 
 /// A request that waits for middleware.
 #[derive(Debug)]
@@ -20,6 +20,12 @@ impl Paused {
     #[must_use]
     pub fn url(&self) -> &Url {
         &self.state.url
+    }
+
+    /// The locale of the request, for the page for an error.
+    #[must_use]
+    pub fn locale(&self) -> Option<&Locale> {
+        self.state.locale.as_ref().map(|asked| &asked.locale)
     }
 
     /// The headers for the response. Middleware adds to those of next.config.
@@ -36,7 +42,8 @@ impl Router {
     }
 
     /// Middleware rewrote the address to the path and the query of `to`.
-    pub fn middleware_rewrite(&self, paused: &mut Paused, to: &Url) {
+    /// `inferred`: Next.js added the locale to it.
+    pub fn middleware_rewrite(&self, paused: &mut Paused, to: &Url, inferred: bool) {
         let url = &mut paused.state.url;
         url.set_path(to.path());
         url.set_query(to.query());
@@ -44,6 +51,7 @@ impl Router {
             self.normalize_data(url);
             paused.about.is_data = true;
         }
+        self.enter_middleware_rewrite(&mut paused.state, inferred);
         if let Some(search) = &mut paused.about.rsc {
             to.query().unwrap_or_default().clone_into(search);
             paused.about.keeps_query = paused.state.headers.contains_key(REWRITTEN_QUERY);
@@ -153,7 +161,11 @@ mod tests {
             panic!("it must stop");
         };
         assert_eq!(paused.headers_mut().len(), 1);
-        router.middleware_rewrite(&mut paused, &Url::parse("http://other/b?z=2").expect("url"));
+        router.middleware_rewrite(
+            &mut paused,
+            &Url::parse("http://other/b?z=2").expect("url"),
+            false,
+        );
         headers.insert("x-user", HeaderValue::from_static("me"));
         let target = router.resume(paused, &headers).target.expect("target");
         assert_eq!(target.pathname, "/new");

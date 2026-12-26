@@ -70,8 +70,6 @@ const IGNORED_FOR = {
   // `next start` finds a page under such a spelling and then has no route for it. We send the answer for
   // any missing page, which no cache may keep.
   ...Object.fromEntries(['/priv%61te', '/d%61sh', '/pl%61in', '/ap%69/echo', '/favicon%2Eico', '/robots%2Etxt', '/_next/data/BUILD/leg%61cy.json', '/base/%61bout/', '/_not-found'].map((path) => [`GET ${path}`, ['cache-control']])),
-  // The client router loads the page again after a 404, whatever it says.
-  'GET /_next/data/BUILD/isr/none.json': ['x-nextjs-matched-path'],
 };
 
 /** What the client router sends with `next-url: /`. */

@@ -53,6 +53,9 @@ pub struct KeepsCookies;
 struct Answer {
     status: u16,
     headers: Vec<(String, String)>,
+    /// `rewriteLocaleWasInferred`
+    #[serde(default)]
+    inferred: bool,
 }
 
 /// Whether the address is one of data for the Pages Router, of whatever build.
@@ -78,9 +81,14 @@ impl Service {
             return Err("the build has rules for middleware, and no middleware".into());
         };
         let url = paused.url();
+        // `runMiddleware` puts the locale before a path that has it already, and `NextURL` takes one off.
+        let locale = paused.locale().map(|l| format!("/{}", l.name));
+        let seen = &url[Position::BeforePath..Position::AfterQuery];
         let message = serde_json::json!({
-            "middleware": &url[Position::BeforePath..Position::AfterQuery],
+            "middleware": locale.unwrap_or_default() + seen,
             "authority": self.settings.authority,
+            "locale": paused.locale().map(|l| &l.name),
+            "defaultLocale": paused.locale().map(|l| &l.default),
         });
         // `initURL`
         let proto = text(request.headers(), "x-forwarded-proto");
@@ -115,7 +123,12 @@ impl Service {
             return Ok(Turn::Answer(response));
         };
         let answer = percent_decode_str(answer.to_str()?).decode_utf8()?;
-        let Answer { status, headers } = serde_json::from_str(&answer)?;
+        let answer = serde_json::from_str(&answer)?;
+        let Answer {
+            status,
+            headers,
+            inferred,
+        } = answer;
         let status = StatusCode::from_u16(status)?;
         let mut told = Told::new(headers);
         if told.headers.contains_key("set-cookie") {
@@ -137,7 +150,7 @@ impl Service {
                 let answer = self.external.send(request, &to, headers).await?;
                 return Ok(Turn::Answer(answer));
             }
-            self.router.middleware_rewrite(&mut paused, &to);
+            self.router.middleware_rewrite(&mut paused, &to, inferred);
         }
         if let Some(to) = told.first("location") {
             // `allowedStatusCodes`

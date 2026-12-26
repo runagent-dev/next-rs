@@ -51,8 +51,9 @@ prerendered pages needs its worker for those too.
 
 Rewrites to other servers go straight from Rust, without the worker.
 
-Not supported yet: pages and routes with the Edge runtime, i18n routing and
-`useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
+The languages of `i18n` in next.config work: in the address, on their domains, and by the language of the browser.
+
+Not supported yet: pages and routes with the Edge runtime and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
 
 The output has `.env` and `.env.production`, but not `.env.local` and `.env.production.local`, as with
 `output: 'standalone'`. `next start` reads those too, so set their variables where the server runs.

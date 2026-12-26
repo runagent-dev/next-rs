@@ -13,7 +13,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Status
 use hyper::body::Incoming;
 use next_rs_image::{Checked, Params};
 use next_rs_protocol::{Kind, Manifest, Output, Prerender};
-use next_rs_router::{Bypass, Condition, Resolution, Router, Step, Target};
+use next_rs_router::{Bypass, Condition, Locale, Resolution, Router, Step, Target};
 use next_rs_supervisor::log;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tokio::sync::Semaphore;
@@ -188,9 +188,11 @@ impl Service {
             let images = Images::new(images, &manifest.base_path, build, program);
             Arc::new(images.sharing(settings.image_slots.clone()))
         });
-        let error_pages = ["/_error", "/_not-found"]
-            .iter()
-            .map(|page| manifest.base_path.clone() + page)
+        let base = &manifest.base_path;
+        let locales = manifest.i18n.iter().flat_map(|i18n| &i18n.locales);
+        let error_pages = locales
+            .map(|locale| format!("{base}/{locale}/_error"))
+            .chain(["/_error", "/_not-found"].map(|page| format!("{base}{page}")))
             .collect();
         let silence = manifest.proxy_timeout.map(Duration::from_millis);
         Self {
@@ -287,10 +289,7 @@ impl Service {
         let step = if self.is_revalidation(request.headers()) {
             // `res.revalidate()` names a page. In `next start` no rule applies to its request, and only
             // the server and the app know the ID.
-            Step::Done(Resolution {
-                target: self.router.page(&url, request.headers()),
-                ..Resolution::default()
-            })
+            Step::Done(self.router.page(&url, request.headers()))
         } else {
             self.router.start(&url, request.headers())
         };
@@ -298,13 +297,16 @@ impl Service {
         if !matches!(&step, Step::Done(done) if done.external_rewrite.is_some()) {
             forwarded::set(request.headers_mut(), peer, self.settings.port);
         }
-        let (request, resolution) = match step {
+        let (mut request, resolution) = match step {
             Step::Done(resolution) => (request, resolution),
             Step::Middleware(paused) => match self.middleware(request, paused).await? {
                 Turn::Answer(response) => return Ok(response),
                 Turn::Next(request, resolution) => (request, *resolution),
             },
         };
+        if let Some(locale) = resolution.locale.clone() {
+            request.extensions_mut().insert(locale);
+        }
         if let Some((location, status)) = &resolution.redirect {
             let status = StatusCode::from_u16(*status)?;
             return redirect(&relative(location, &url), status);
@@ -343,7 +345,18 @@ impl Service {
         {
             return no_data(path, &resolution.headers);
         }
-        self.not_found(request, &resolution.headers).await
+        let mut headers = resolution.headers;
+        if let Some(route) = &resolution.no_fallback
+            && middleware::is_data(&url, &self.manifest.base_path)
+        {
+            self.name_route(route, &mut headers);
+            if self.manifest.i18n.is_some() {
+                // The page took the locale out of the address, which then is no longer one of data
+                // (`prepare` in `route-module.ts`).
+                *request.uri_mut() = self.page_name(url.path()).parse()?;
+            }
+        }
+        self.not_found(request, &headers).await
     }
 
     /// Whether the app folder has the page for "not found". `next start` looks for it without the base
@@ -482,8 +495,11 @@ impl Service {
                 kind,
             };
             if let Some(mut response) = self.page(page, &request).await? {
-                // Only `answer` sets it. A worker names the page itself.
-                if request.headers().contains_key(DATA) && response.status() == StatusCode::OK {
+                // Only `answer` sets it. A worker names the page itself. The pages for errors get their
+                // status after their name (`renderToResponseWithComponentsImpl`).
+                let is_ok = response.status() == StatusCode::OK
+                    || matches!(self.without_locale(self.page_of(route)), "/404" | "/500");
+                if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
                 return Ok(response);
@@ -527,13 +543,24 @@ impl Service {
             Output::Prerender { run: own, .. } => own.as_ref() == run,
             Output::Static { .. } | Output::Image => false,
         };
-        match self.page_of(name) {
+        match self.without_locale(self.page_of(name)) {
             _ if !matches!(kind, Kind::Pages | Kind::AppPage) => None,
             "/404" if !is_data => Some(StatusCode::NOT_FOUND),
             "/500" if kind == Kind::AppPage && is_not_found() => Some(StatusCode::NOT_FOUND),
             "/500" => Some(StatusCode::INTERNAL_SERVER_ERROR),
             _ => None,
         }
+    }
+
+    /// The page that all languages share. Only the build gives such names.
+    fn without_locale<'a>(&self, page: &'a str) -> &'a str {
+        let i18n = self.manifest.i18n.as_ref();
+        let locales = i18n.map_or(&[][..], |i18n| &i18n.locales);
+        let mut own = locales.iter().filter_map(|locale| {
+            let rest = page.strip_prefix('/')?.strip_prefix(locale.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+        });
+        own.next().unwrap_or(page)
     }
 
     /// The page for "not found" does not know which route it answers for.
@@ -732,8 +759,11 @@ impl Service {
         };
         let own = name.map_or_default(|name| self.pages_of(name));
         let base = &self.manifest.base_path;
-        let errors = ["/404", "/500"].map(|page| self.pages_of(&format!("{base}{page}")));
-        let not_found = match &self.manifest.not_found {
+        let locale = locale_of(&request);
+        let own_language = locale.map_or_default(|name| format!("/{name}"));
+        let errors = ["/404", "/500"].map(|page| format!("{base}{own_language}{page}"));
+        let errors = errors.map(|page| self.pages_of(&page));
+        let not_found = match self.manifest.not_found_in(locale) {
             Output::Prerender { page, .. } => page.as_ref(),
             _ => None,
         };
@@ -915,31 +945,34 @@ impl Service {
         mut request: Request<RequestBody>,
         config_headers: &HeaderMap,
     ) -> Result<Response<Body>, Error> {
-        if let Output::Function { kind, .. } | Output::Prerender { kind, .. } =
-            &self.manifest.not_found
-        {
+        let not_found = self.manifest.not_found_in(locale_of(&request));
+        if let Output::Function { kind, .. } | Output::Prerender { kind, .. } = not_found {
             rsc::mark(*kind, &mut request);
         }
-        let headers = request.headers();
         let path = request.uri().path();
+        let base = &self.manifest.base_path;
+        // Also in a language (`realRequestPathname`).
+        let own = self.without_locale(path.strip_prefix(&**base).unwrap_or(path));
         let within = |prefix: &str| path.strip_prefix(prefix).filter(|p| p.starts_with('/'));
         let is_asset = [&self.manifest.base_path, &self.manifest.asset_prefix]
             .into_iter()
             .filter_map(|prefix| within(prefix))
-            .chain([path])
+            .chain([path, own])
             .any(|path| path.starts_with("/_next/static/"));
         let mut config_headers = config_headers.clone();
         config_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
         if is_asset || is_part(&request) {
             return Ok(no_part(&config_headers));
         }
-        let (run, page, kind) = match &self.manifest.not_found {
+        let (run, page, kind) = match not_found {
             Output::Function { run, kind } => (Some(run), None, *kind),
             Output::Prerender {
                 run, page, kind, ..
             } => (run.as_ref(), page.as_ref(), *kind),
             Output::Static { .. } | Output::Image => (None, None, Kind::Pages),
         };
+        let page = self.data_of_not_found(&request).or(page);
+        let headers = request.headers();
         // The client router wants the RSC data of the page, which only the function makes.
         let is_rsc = rsc::is_rsc(headers);
         let vary = (kind.is_app() || is_rsc).then_some(HeaderValue::from_static(VARY_RSC));
@@ -985,6 +1018,25 @@ impl Service {
         self.invoke(request, invoke).await
     }
 
+    /// For the address of data, `next start` sends the data of the page for "not found".
+    fn data_of_not_found(&self, request: &Request<RequestBody>) -> Option<&Prerender> {
+        let base = &self.manifest.base_path;
+        let path = request.uri().path().strip_prefix(&**base)?;
+        path.strip_prefix("/_next/data/")?;
+        let locale = locale_of(request);
+        let own = match self.manifest.not_found_in(locale) {
+            Output::Prerender { kind, .. } => *kind,
+            _ => return None,
+        };
+        let locale = locale.map_or_default(|name| format!("/{name}"));
+        let build = &self.manifest.build_id;
+        let name = format!("{base}/_next/data/{build}{locale}/404.json");
+        match self.manifest.outputs.get(&name) {
+            Some(Output::Prerender { page, .. }) if own == Kind::Pages => page.as_ref(),
+            _ => None,
+        }
+    }
+
     async fn invoke(
         &self,
         mut request: Request<RequestBody>,
@@ -1008,7 +1060,10 @@ impl Service {
                 )
             })
             .collect();
+        let locale = request.extensions().get::<Locale>();
         let message = serde_json::json!({
+            "locale": locale.map(|l| &l.name),
+            "defaultLocale": locale.map(|l| &l.default),
             "keepCookies": request.extensions().get::<KeepsCookies>().is_some(),
             "run": invoke.run,
             "status": invoke.status.map(|s| s.as_u16()),
@@ -1028,6 +1083,12 @@ impl Service {
         response.headers_mut().remove(TAGS);
         Ok(response)
     }
+}
+
+/// The language that `answer` found.
+fn locale_of(request: &Request<RequestBody>) -> Option<&str> {
+    let locale = request.extensions().get::<Locale>();
+    locale.map(|locale| locale.name.as_str())
 }
 
 /// Our message to the worker, as the value of a header.

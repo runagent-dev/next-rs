@@ -3,15 +3,17 @@
 //! result with the original (`fixtures/router`).
 //!
 //! Middleware is not code that a router can run: [`Router::start`] stops where its turn is, and
-//! [`Router::resume`] goes on with its answer. Not supported yet: i18n (RTE-6).
+//! [`Router::resume`] goes on with its answer. Locales (`locale.rs`) are those of `next start`.
 
 mod conditions;
 mod destination;
+mod locale;
 mod middleware;
 mod next_data;
 mod resolve;
 
 pub use destination::without_repeated_slashes;
+pub use locale::{DomainLocale, I18n, Locale, Owner};
 pub use middleware::Paused;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +60,12 @@ pub struct Route {
     pub missing: Vec<Condition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// A rule of Next.js itself, such as the one for a slash at the end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority: bool,
+    /// Of a rewrite for all locales: its destination starts with the locale, which is the first group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_locale: bool,
     /// Of a rewrite: how many parameters its author wrote in the destination. The build adds those of
     /// the source behind them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +123,15 @@ pub struct RouterConfig {
     /// The prerendered paths of dynamic routes, each with the pathname of its route.
     #[serde(default)]
     pub prerendered: BTreeMap<String, String>,
+    /// `i18n` of next.config. Only with `like_next_start`.
+    #[serde(default)]
+    pub i18n: Option<I18n>,
+    /// With `i18n`: the part of the app that each output belongs to. Files have none.
+    #[serde(default)]
+    pub owners: BTreeMap<String, Owner>,
+    /// The path of `assetPrefix`.
+    #[serde(default)]
+    pub asset_prefix: String,
 }
 
 /// Why a build's routing cannot be used.
@@ -168,6 +185,10 @@ pub struct Resolution {
     pub headers: HeaderMap,
     /// The path that no output has, after the rewrites.
     pub missing: Option<String>,
+    /// The dynamic route of that path, which has pages only for others (`fallback: false`).
+    pub no_fallback: Option<String>,
+    /// The locale of the page, or of the page for "not found".
+    pub locale: Option<Locale>,
 }
 
 /// Where [`Router::start`] stops.
@@ -221,6 +242,9 @@ pub struct Router {
     trailing_slash: bool,
     files: BTreeMap<String, String>,
     prerendered: BTreeMap<String, String>,
+    i18n: Option<I18n>,
+    owners: BTreeMap<String, Owner>,
+    asset_prefix: String,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
     middleware: Vec<Compiled>,
@@ -308,6 +332,9 @@ impl Router {
             trailing_slash: config.trailing_slash,
             files: config.files,
             prerendered: config.prerendered,
+            i18n: config.i18n.filter(|_| config.like_next_start),
+            owners: config.owners,
+            asset_prefix: config.asset_prefix,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware, flags)?,
             before_files: compile(routes.before_files, flags)?,

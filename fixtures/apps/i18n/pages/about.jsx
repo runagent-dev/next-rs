@@ -1,0 +1,8 @@
+import { useRouter } from "next/router";
+import Link from "next/link";
+const Show = (props) => {
+  const { locale, locales, defaultLocale, domainLocales, isLocaleDomain, asPath, pathname, query } = useRouter();
+  return <main><pre>{JSON.stringify({ locale, locales, defaultLocale, domainLocales, isLocaleDomain, asPath, pathname, query, props })}</pre><Link href="/about">about</Link><Link href="/about" locale="fr">fr</Link></main>;
+};
+export default Show;
+

@@ -33,7 +33,20 @@ refuses such a build when it starts: its router does not know middleware. So the
 Middleware and the page both read it, so the server keeps it in memory, up to `experimental.proxyClientMaxBodySize`
 (10 MB by default), as `next start` does. Of a longer body only the start reaches the app, and the log says so.
 
+## Languages
+
+The router follows `i18n` of next.config (`crates/next-rs-router/src/locale.rs`): it finds the language in the address,
+the domain, the cookie or `accept-language`, and tells it to the page. A page of the Pages Router has an address in
+each language, and the App Router has none: only the languages in its own folders.
+
+## Not done
+
+A WebSocket that a rewrite sends to another server does not open: we answer the request as an ordinary one.
+
 ## Reviewed differences from `next start`
+
+- With a base path and languages, `next start` redirects data of a `fallback: false` page for an unknown path to an
+  address outside of the app. We answer 404.
 
 - A client cannot send any `x-middleware-*` header except `x-middleware-prefetch`. `next start` removes only those
   that it uses.

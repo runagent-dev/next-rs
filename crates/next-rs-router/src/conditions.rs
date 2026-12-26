@@ -187,7 +187,7 @@ impl Compiled {
 
 /// `req.headers[name]` of Node: of some headers it keeps the first, and it joins the lines of others
 /// (`matchKnownFields` in `lib/_http_incoming.js`).
-fn node_header(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn node_header(headers: &HeaderMap, name: &str) -> Option<String> {
     const FIRST: [header::HeaderName; 17] = [
         header::AGE,
         header::AUTHORIZATION,
@@ -219,7 +219,7 @@ fn node_header(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// `parse` of the `cookie` package, as `getCookieParser` uses it: the first cookie of a name wins.
-fn first_cookie(headers: &HeaderMap, key: &str) -> Option<String> {
+pub fn first_cookie(headers: &HeaderMap, key: &str) -> Option<String> {
     let cookies = node_header(headers, "cookie")?;
     let mut pairs = cookies.split(';').filter_map(|c| c.split_once('='));
     let (_, value) = pairs.find(|(name, _)| name.trim() == key)?;

@@ -1,4 +1,4 @@
-//! `resolveRoutes` (`resolve-routes.ts`), without i18n.
+//! `resolveRoutes` (`resolve-routes.ts`). What it does with locales is in `locale.rs`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::conditions::{check_has, check_missing};
 use crate::destination::{self, Groups, Place, is_external};
+use crate::locale::Asked;
 use crate::{Compiled, Paused, Resolution, Router, Step, Target};
 
 /// What a rule does to a URL that it matches (`matchRoute`).
@@ -20,6 +21,8 @@ struct Matched {
     own_query: String,
     /// The parameters it adds that are lists. One that takes no part leaves the request's own.
     lists: Vec<String>,
+    /// The locale that a rewrite for all locales passes on.
+    kept_locale: Option<String>,
 }
 
 /// How a list of rules ends (`processRoutes`).
@@ -29,9 +32,9 @@ enum Flow {
     Done(Box<Resolution>),
 }
 
-struct Request<'a> {
-    headers: &'a HeaderMap,
-    about: About,
+pub(crate) struct Request<'a> {
+    pub headers: &'a HeaderMap,
+    pub about: About,
 }
 
 /// What stays the same while middleware changes the headers.
@@ -55,6 +58,7 @@ pub(crate) struct State {
     pub headers: HeaderMap,
     status: Option<u16>,
     lists: BTreeSet<String>,
+    pub locale: Option<Asked>,
 }
 
 impl State {
@@ -62,6 +66,7 @@ impl State {
         let mut out = Resolution {
             status: self.status,
             headers: self.headers,
+            locale: self.locale.map(|asked| asked.locale),
             ..Resolution::default()
         };
         change(&mut out);
@@ -75,6 +80,7 @@ impl State {
             headers: std::mem::take(&mut self.headers),
             status: self.status,
             lists: std::mem::take(&mut self.lists),
+            locale: self.locale.clone(),
         };
         Flow::Done(Box::new(state.done(change)))
     }
@@ -151,7 +157,9 @@ fn match_route(
         })
     };
     let lists: Vec<String> = rule.route.lists.iter().filter(is_added).cloned().collect();
+    let kept_locale = groups.numbered.first().cloned().flatten();
     Some(Matched {
+        kept_locale: kept_locale.filter(|_| rule.route.keeps_locale),
         own_query: fill(&own_query.join("&")),
         destination: to.map(|to| {
             if like_next_start && is_external(to) {
@@ -221,9 +229,17 @@ impl Router {
             headers: HeaderMap::new(),
             status: None,
             lists: BTreeSet::new(),
+            locale: None,
         };
+        if let Some(location) = self.locale_redirect(url, headers) {
+            set_header(&mut state.headers, "location", &location);
+            state.status = Some(307);
+            return Step::Done(state.done(|_| {}));
+        }
+        state.locale = self.enter(&mut state.url, headers);
         if request.about.is_data {
             self.normalize_data(&mut state.url);
+            self.enter_data(&mut state);
         }
         if let Flow::Done(done) = self.apply_rules(&self.before_middleware, &mut state, &request) {
             return Step::Done(*done);
@@ -248,7 +264,11 @@ impl Router {
         if let Flow::Done(done) = self.apply_rules(&self.before_files, &mut state, request) {
             return *done;
         }
-        let exact = |url: &Url| self.exact(url, request);
+        let exact = |url: &Url| match (&self.i18n, &state.locale) {
+            (Some(_), Some(asked)) if asked.skips_api(url) => None,
+            (Some(i18n), Some(asked)) => self.exact_of(i18n, asked, url, request),
+            _ => self.exact(url, request),
+        };
         if let Some(target) = self.data_first(&state.url, request, exact) {
             let lists = std::mem::take(&mut state.lists);
             return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
@@ -256,7 +276,10 @@ impl Router {
         if let Flow::Done(done) = self.apply_rewrites(&self.after_files, &mut state, request) {
             return *done;
         }
-        let dynamic = |url: &Url| self.dynamic(url, request, None);
+        let dynamic = |url: &Url| match (&self.i18n, &state.locale) {
+            (Some(i18n), Some(asked)) => self.dynamic_of(i18n, asked, url, request),
+            _ => self.dynamic(url, request, None),
+        };
         let target = if self.like_next_start {
             self.data_first(&state.url, request, dynamic)
         } else {
@@ -270,7 +293,14 @@ impl Router {
             return *done;
         }
         let missing = state.url.path().to_owned();
-        state.done(|r| r.missing = Some(missing))
+        let no_fallback = self.without_fallback(&state, request);
+        let locale = state.locale.as_ref();
+        let locale = locale.map(|asked| asked.at_first(no_fallback.is_some()));
+        state.done(|r| {
+            r.missing = Some(missing);
+            r.locale = locale;
+            r.no_fallback = no_fallback;
+        })
     }
 
     /// Looks for the data of a page, when the request is for data. `next start` finds the page itself,
@@ -296,7 +326,20 @@ impl Router {
     /// does with a request that did not go through the router (`handleCatchallRenderRequest`), such as
     /// that of `res.revalidate()`. The base path and a trailing slash may be there or not.
     #[must_use]
-    pub fn page(&self, url: &Url, headers: &HeaderMap) -> Option<Target> {
+    pub fn page(&self, url: &Url, headers: &HeaderMap) -> Resolution {
+        let mut page = url.clone();
+        let locale = self.locale_of_page(&mut page, headers);
+        Resolution {
+            // The app folder has no locales.
+            target: self
+                .page_at(&page, headers)
+                .or_else(|| self.page_at(url, headers)),
+            locale,
+            ..Resolution::default()
+        }
+    }
+
+    fn page_at(&self, url: &Url, headers: &HeaderMap) -> Option<Target> {
         let path = url.path();
         let own = path.strip_prefix(&self.base_path);
         let own = own.filter(|rest| rest.is_empty() || rest.starts_with('/'));
@@ -332,8 +375,8 @@ impl Router {
     /// `processRoutes`
     fn apply_rules(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
-            let Some(matched) =
-                match_route(rule, &state.url, request.headers, self.like_next_start)
+            let seen = self.seen_by(rule, state);
+            let Some(matched) = match_route(rule, &seen, request.headers, self.like_next_start)
             else {
                 continue;
             };
@@ -393,6 +436,7 @@ impl Router {
         let after = destination::apply(&state.url, to, self.like_next_start);
         let before = std::mem::replace(&mut state.url, after);
         state.lists.extend(matched.lists.iter().cloned());
+        self.enter_rewrite(state, matched.kept_locale.as_deref());
         // The client router shows the parameters of the page, not those of the address.
         if let Some(search) = &request.about.rsc {
             if before.path() != state.url.path() {
@@ -428,7 +472,7 @@ impl Router {
             if let Some(done) = self.rewrite(state, to, &matched, request) {
                 return done;
             }
-            if let Some(target) = self.rewritten(&state.url, request) {
+            if let Some(target) = self.rewritten(state, request) {
                 let lists = std::mem::take(&mut state.lists);
                 return state.finish(|r| self.set_target(r, Target { lists, ..target }, request));
             }
@@ -437,8 +481,15 @@ impl Router {
     }
 
     /// `resolveRewrittenPathname`
-    fn rewritten(&self, url: &Url, request: &Request<'_>) -> Option<Target> {
-        self.data_first(url, request, |url| self.rewritten_to(url, request))
+    fn rewritten(&self, state: &State, request: &Request<'_>) -> Option<Target> {
+        self.data_first(&state.url, request, |url| {
+            let (Some(i18n), Some(asked)) = (&self.i18n, &state.locale) else {
+                return self.rewritten_to(url, request);
+            };
+            // `checkTrue`
+            let exact = self.exact_of(i18n, asked, url, request);
+            exact.or_else(|| self.dynamic_of(i18n, asked, url, request))
+        })
     }
 
     fn rewritten_to(&self, checked: &Url, request: &Request<'_>) -> Option<Target> {
@@ -469,7 +520,7 @@ impl Router {
     /// `checkDynamicRoutes`, and the last look at dynamic routes in `resolveRoutes`.
     fn dynamic(&self, url: &Url, request: &Request<'_>, required: Option<&str>) -> Option<Target> {
         if self.like_next_start {
-            return self.dynamic_or_prerendered(url, request, required);
+            return self.dynamic_or_prerendered(request, required, |_| url);
         }
         self.dynamic_matches(url, request).find_map(|matched| {
             let pathname = destination_path(&matched, url).to_owned();
@@ -479,19 +530,26 @@ impl Router {
     }
 
     /// The same, with the prerender for this path when the first route that matches has one.
-    fn dynamic_or_prerendered(
+    /// `at` gives the address for a route.
+    pub(crate) fn dynamic_or_prerendered<'a>(
         &self,
-        url: &Url,
         request: &Request<'_>,
         required: Option<&str>,
+        at: impl Fn(&str) -> &'a Url,
     ) -> Option<Target> {
-        let path = url.path();
-        let known = as_the_build_names(path.strip_suffix('/').unwrap_or(path))
-            .and_then(|name| self.prerendered.get_key_value(&name));
         self.dynamic_routes.iter().find_map(|rule| {
-            rule.regex.find(path)?;
-            let to = rule.route.destination.as_deref().unwrap_or(path);
-            let route = to.split('?').next().unwrap_or_default();
+            let to = rule.route.destination.as_deref();
+            let url = at(to.unwrap_or_default().split('?').next().unwrap_or_default());
+            let path = url.path();
+            let found = rule.regex.find(path)?;
+            let to = to.unwrap_or(path).split('?').next().unwrap_or_default();
+            // The names of routes have no `$`, but that of a locale is a group.
+            let route = match found.named_group("nextLocale") {
+                Some(locale) => &*to.replacen("$nextLocale", &path[locale], 1),
+                None => to,
+            };
+            let known = as_the_build_names(path.strip_suffix('/').unwrap_or(path))
+                .and_then(|name| self.prerendered.get_key_value(&name));
             if !self.pathnames.contains(route) || required.is_some_and(|r| r != route) {
                 return None;
             }
@@ -511,7 +569,7 @@ impl Router {
     }
 
     /// The output that the path of a request names.
-    fn output_named(&self, url: &Url) -> Option<&String> {
+    pub(crate) fn output_named(&self, url: &Url) -> Option<&String> {
         let path = url.path();
         let exact = self.pathnames.get(path);
         if !self.like_next_start {
@@ -542,7 +600,7 @@ impl Router {
     }
 
     /// The URL names an output. A dynamic route that leads to the same output adds its matches.
-    fn exact(&self, url: &Url, request: &Request<'_>) -> Option<Target> {
+    pub(crate) fn exact(&self, url: &Url, request: &Request<'_>) -> Option<Target> {
         let exact = self.output_named(url)?;
         let from_dynamic = self.dynamic_matches(url, request).find_map(|matched| {
             let pathname = destination_path(&matched, url).to_owned();

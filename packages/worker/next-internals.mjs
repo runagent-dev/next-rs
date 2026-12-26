@@ -6,6 +6,15 @@ import { parse } from 'node:querystring';
 export const properError = (require, thrown) => require('next/dist/lib/is-error').getProperError(thrown);
 
 /**
+ * What an earlier handler of the request found, for the one of the error page. That one sees an address
+ * without the locale, and `prepare` in server/route-modules/route-module.ts reads the domain from it.
+ */
+export function earlierMeta(req) {
+  const { isLocaleDomain } = req[Symbol.for('NextInternalRequestMeta')] ?? {};
+  return isLocaleDomain ? { isLocaleDomain } : {};
+}
+
+/**
  * Sets the globals that every handler expects (`AsyncLocalStorage`, the crypto and date extensions).
  * The build traces this file into the output for adapters (build/adapter/build-complete.ts, 16.5.3),
  * and handlers load it too, but some load a module that needs the globals first.
@@ -63,7 +72,7 @@ function getEdgeInfo(require, distDir) {
 
 /**
  * Runs the middleware as `runMiddleware` in server/next-server.ts does. `url` has the address that it sees.
- * Gives its answer without a look at it: `{ status, headers, body }`.
+ * Gives its answer without a look at it: `{ status, headers, body, inferred }`.
  */
 export async function runMiddleware(require, projectDir, manifest, { req, res, url, waitUntil }) {
   const { runtime, skipUrlNormalize, nextConfig, assetToken } = manifest.middleware;
@@ -107,5 +116,5 @@ export async function runMiddleware(require, projectDir, manifest, { req, res, u
   const { splitCookiesString } = require('next/dist/server/web/utils.js');
   const cookies = headers.getSetCookie().flatMap((cookie) => splitCookiesString(cookie));
   const others = [...headers].filter(([name]) => name !== 'set-cookie');
-  return { status, headers: [...others, ...cookies.map((cookie) => ['set-cookie', cookie])], body };
+  return { status, headers: [...others, ...cookies.map((cookie) => ['set-cookie', cookie])], body, inferred: result.rewriteLocaleWasInferred === true };
 }

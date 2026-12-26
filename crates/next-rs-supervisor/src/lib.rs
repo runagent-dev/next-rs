@@ -240,7 +240,7 @@ pub struct Report {
     pub pid: Option<u32>,
     /// Bytes, of all its workers.
     pub memory: u64,
-    /// Of all its workers so far. What a worker used in the last `LOOK` before a crash is not in it.
+    /// Of all its workers so far. What a worker used in the last `LOOK` before its end may not be in it.
     pub processor_time: Duration,
     /// The requests for the worker now, and all so far.
     pub active: u64,

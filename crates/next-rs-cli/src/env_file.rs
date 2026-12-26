@@ -1,8 +1,9 @@
 //! Reads an `env_file`: the variables of one app.
 //!
-//! The format is that of the `.env` files of Next.js (`parse` of dotenv, in `@next/env`), with two
-//! differences. A `$` is only a `$`, because a password can have one. And a line that is not a
-//! variable is an error, where dotenv leaves it out.
+//! The format is that of the `.env` files of Next.js (`parse` of dotenv, in `@next/env`), with three
+//! differences. A `$` is only a `$`, because a password can have one. A line that is not a variable is
+//! an error, where dotenv leaves it out. And so is a value that begins with a quote and has no end of it
+//! or more text after it, where dotenv makes the quote a part of the value.
 
 /// The variables in the order of the file. An error names the line and never its text, which can be
 /// a secret (SEC-1).

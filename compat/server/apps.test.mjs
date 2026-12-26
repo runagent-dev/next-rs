@@ -1,7 +1,7 @@
 // Many apps on one server: `next-rs serve`. Each test has a server of its own.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -197,9 +197,9 @@ describe('many apps', { concurrency: 4 }, () => {
 
   test('APP-2 the last lines of an app are in the log when the server stops', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 4));
-    for (let i = 0; i < 4; i++) await get(server, `app${i}`, '/api/on-signal?lines=700', { method: 'POST' });
+    for (let i = 0; i < 4; i++) await get(server, `app${i}`, '/api/on-signal?lines=5000', { method: 'POST' });
     await server.stop();
-    for (let i = 0; i < 4; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, 700, `app${i}`);
+    for (let i = 0; i < 4; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, 5000, `app${i}`);
   });
 
   test('RUN-1 with NEXT_MANUAL_SIG_HANDLE an app of many has the drain timeout to end itself', { skip }, async (t) => {
@@ -233,6 +233,31 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.deepEqual([file, secret], ['pa$HOME', 'pa$HOME']);
   });
 
+  test('SEC-1 a $ in an env_file stays also in what a .env file of the app makes of it', { skip }, async (t) => {
+    const values = ['pa$HOME', '$FROM_FILE', 'pa\\$HOME'];
+    const apps = copies(t, values.length, (i) => ({ env: { FROM_FILE: values[i] } }));
+    for (const { build } of apps) {
+      const { projectDir } = JSON.parse(readFileSync(join(build, 'next-rs-manifest.json'), 'utf8'));
+      writeFileSync(join(build, 'files', projectDir, '.env.production'), 'FROM_FILE=other\nSECRET=of-$FROM_FILE\n');
+    }
+    const server = await nextRsServe(apps);
+    for (const [i, value] of values.entries()) {
+      const { file, secret } = JSON.parse((await get(server, `app${i}`, '/api/env')).body);
+      assert.deepEqual([file, secret], [value, `of-${value}`]);
+    }
+  });
+
+  test('APP-6 no app starts when another one cannot be served', { skip }, async (t) => {
+    const apps = copies(t, 6);
+    const runtime = join(apps[0].build, 'runtime.sh');
+    writeFileSync(runtime, `#!/bin/sh\ntouch ${apps[0].build}/started\nsleep 5\n`, { mode: 0o755 });
+    Object.assign(apps[0], { runtime, always_on: true });
+    writeFileSync(join(apps[5].build, 'next-rs-manifest.json'), '{}');
+    await assert.rejects(nextRsServe(apps), /the app app5: .*manifest/);
+    await pause(300);
+    assert.ok(!existsSync(join(apps[0].build, 'started')));
+  });
+
   test('APP-1 a build without its worker stops the server at its start', { skip }, async (t) => {
     const [a, b] = copies(t, 2);
     rmSync(join(b.build, 'worker.mjs'));
@@ -264,6 +289,19 @@ describe('many apps', { concurrency: 4 }, () => {
     rmSync(b.build, { recursive: true });
     await promisify(execFile)('cp', ['-al', a.build, b.build]);
     await assert.rejects(nextRsServe([a, b]), /app0 and app1 share the file/);
+    // Nor through a link inside, also when the folder is still empty.
+    rmSync(b.build, { recursive: true });
+    cpSync(a.build, b.build, { recursive: true, verbatimSymlinks: true });
+    const { projectDir, distDir } = JSON.parse(readFileSync(join(a.build, 'next-rs-manifest.json'), 'utf8'));
+    const empty = join(a.build, '../empty');
+    mkdirSync(empty);
+    for (const { build } of [a, b]) {
+      const cache = join(build, 'files', projectDir, distDir, 'cache');
+      rmSync(cache, { recursive: true, force: true });
+      mkdirSync(cache);
+      symlinkSync(empty, join(cache, 'fetch-cache'));
+    }
+    await assert.rejects(nextRsServe([a, b]), /app0 and app1 share the folder/);
   });
 
   test('APP-1 an app that writes a line without an end does not fill the memory of the server', { skip }, async (t) => {

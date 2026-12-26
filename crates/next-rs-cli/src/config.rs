@@ -159,12 +159,21 @@ pub fn load(file: &Path) -> Result<Config, String> {
     parse(&text, folder).map_err(|e| format!("{shown}: {}", e.trim_end()))
 }
 
+/// Without the text of the line, which can be a secret (SEC-1).
+fn describe(text: &str, error: &toml::de::Error) -> String {
+    let before = error.span().and_then(|span| text.get(..span.start));
+    match before.map(|before| before.matches('\n').count() + 1) {
+        Some(line) => format!("line {line}: {}", error.message()),
+        None => error.message().to_owned(),
+    }
+}
+
 fn parse(text: &str, folder: &Path) -> Result<Config, String> {
     let File {
         mut server,
         defaults,
         apps,
-    } = toml::from_str(text).map_err(|e| e.to_string())?;
+    } = toml::from_str(text).map_err(|e| describe(text, &e))?;
     if apps.is_empty() {
         return Err("there is no app. Add one with [[apps]]".to_owned());
     }
@@ -318,6 +327,16 @@ mod tests {
         assert_eq!(config.apps[0].idle_timeout, Duration::from_mins(10));
         assert_eq!(config.apps[0].memory_profile, Profile::Balanced);
         assert_eq!(config.server.listen, "0.0.0.0:3000");
+    }
+
+    #[test]
+    fn sec_1_an_error_in_the_config_does_not_show_its_text() {
+        let text = TWO.replace("[[apps]]", "[[apps]]\nenv = { DB = \"hunter2\" }");
+        let error = parse(&text, Path::new("/")).expect_err("no such setting");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("`env`"), "{error}");
+        let line = text.lines().position(|l| l.starts_with("env =")).unwrap() + 1;
+        assert!(error.starts_with(&format!("line {line}: ")), "{error}");
     }
 
     #[test]

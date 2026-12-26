@@ -50,13 +50,15 @@ called but not waited for when it is asynchronous. That is so under `start` too.
 
 In a container the server can be the first process. It then also notes the end of the programs that a worker left
 behind, but not of those in a process group of their own: for these, run the container with an init
-(`docker run --init`).
+(`docker run --init`). The same holds for programs that end while the worker still runs. `next start` as the first
+process has this too: Node does not note the end of processes that it did not start.
 
 While the server stops, the private addresses stay open until all workers have ended, so that open answers and
 background work can still get files and pages of their own app that need no worker.
 
 A build has its own copy of the worker. One of protocol 4 still works, but does not say when it has `waitUntil`
-work: such an app can fall asleep during that work, and then has `drain_timeout` for it. Build it again.
+work: such an app can fall asleep during that work, and then has `drain_timeout` for it. It also
+still expands a `$` in the `env_file`, and does not wait for an app with `NEXT_MANUAL_SIG_HANDLE`. Build it again.
 
 ## When an app fails
 
@@ -66,5 +68,5 @@ At most `queue_limit` requests of an app wait for its worker; others get 503.
 
 An error in the config, in an `env_file` or in one build keeps the whole server from starting, with the name of the
 app. Two apps cannot have the same build folder, also not through a link, and
-no cached page or `fetch` value of a build can be a hard link to that of another (`cp -al`), because a worker writes
+no cached page or `fetch` value of a build can be a link to that of another, also not a hard one (`cp -al`), because a worker writes
 there. A build without its `worker.mjs` is an error too.

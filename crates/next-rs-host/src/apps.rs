@@ -125,6 +125,13 @@ impl Apps {
         Self { all, by_host }
     }
 
+    /// Starts the apps that are always on.
+    pub fn wake(&self) {
+        for site in &self.all {
+            site.supervisor.wake();
+        }
+    }
+
     pub fn all(&self) -> &[Arc<Site>] {
         &self.all
     }

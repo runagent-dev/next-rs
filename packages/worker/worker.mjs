@@ -65,6 +65,8 @@ process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
 const isOneOfMany = process.argv[5] === 'one-of-many';
 const given = isOneOfMany ? { ...process.env } : {};
+// `\$` is how `@next/env` writes a `$` that is none of a name, also where a .env file uses this variable.
+for (const [name, value] of Object.entries(given)) if (value.includes('$')) process.env[name] = value.replaceAll('$', '\\$');
 createRequire(import.meta.url)('./env/index.cjs').loadEnvConfig(projectDir, false, { info() {}, error: console.error });
 Object.assign(process.env, given);
 
@@ -283,6 +285,9 @@ async function drain() {
   while (background.size > 0) await Promise.all(background);
   // Without a handler of the app for the signal, there is nothing to wait for.
   if (isOneOfMany && handled && process.env.NEXT_MANUAL_SIG_HANDLE) return;
+  // Node writes to a full pipe later, and the exit does not wait for that.
+  const written = [process.stdout, process.stderr].map((out) => out.writableLength > 0 && new Promise((resolve) => out.write('', resolve)));
+  await Promise.all(written);
   process.exit(DRAINED);
 }
 

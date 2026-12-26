@@ -313,6 +313,7 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
     };
     public.spawn(connections.clone().accept(listener, to));
     let admin = admin.map(|socket| socket.serve(Arc::clone(&apps)));
+    apps.wake();
     log::info(format_args!("ready on http://{address}"));
 
     let code = next_signal(&mut signals, &apps).await;

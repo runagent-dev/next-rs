@@ -1,6 +1,6 @@
 //! `next-rs serve`: serves many builds, each at its own host names.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     let config = config::load(file.as_ref())?;
     let drain = config.drain_timeout;
-    let (mut builds, mut written) = (HashMap::new(), HashMap::new());
+    let (mut builds, mut seen) = (HashMap::new(), HashMap::new());
     let mut apps = vec![];
     for app in config.apps {
         let name = app.name.clone();
@@ -96,15 +96,18 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
                 );
             }
         }
-        for file in written_files(&app.build) {
+        for path in written(&app.build) {
             // Also a hard link, as `cp -al` makes it, is the same file.
-            let Ok(meta) = file.metadata() else { continue };
-            if let Some(other) = written.insert((meta.dev(), meta.ino()), name.clone())
+            let Ok(meta) = path.metadata() else { continue };
+            if let Some(other) = seen.insert((meta.dev(), meta.ino()), name.clone())
                 && other != name
             {
-                let file = file.display();
+                let (kind, path) = (
+                    if meta.is_dir() { "folder" } else { "file" },
+                    path.display(),
+                );
                 let why = "A worker writes to it. Give each app its own copy";
-                return Err(format!("{other} and {name} share the file {file}. {why}").into());
+                return Err(format!("{other} and {name} share the {kind} {path}. {why}").into());
             }
         }
         apps.push(app);
@@ -126,9 +129,9 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     run_server(apps, options)
 }
 
-/// The files of a build that Next.js writes again in place: its pages and the values of `fetch`
-/// (`file-system-cache.ts`).
-fn written_files(build: &Path) -> Vec<PathBuf> {
+/// Where Next.js writes in a build: its pages and the values of `fetch` (`file-system-cache.ts`), with the
+/// folders that they are in. Each of them can be a link.
+fn written(build: &Path) -> Vec<PathBuf> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Folders {
@@ -145,18 +148,24 @@ fn written_files(build: &Path) -> Vec<PathBuf> {
         dist.join("server/route-cache"),
         dist.join("cache/fetch-cache"),
     ];
-    let mut files = vec![];
+    let mut all = vec![dist.join("server"), dist.join("cache"), dist];
+    // A link can lead back to a folder above it.
+    let mut known = HashSet::new();
     while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if !folder.canonicalize().is_ok_and(|real| known.insert(real)) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if path.is_dir() {
                 folders.push(path);
             } else {
-                files.push(path);
+                all.push(path);
             }
         }
+        all.push(folder);
     }
-    files
+    all
 }
 
 fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {

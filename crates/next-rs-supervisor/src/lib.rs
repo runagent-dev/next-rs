@@ -366,6 +366,14 @@ impl Supervisor {
         })
     }
 
+    /// Starts the worker of an app that is always on. Not before all apps can be served: when one cannot, the
+    /// server ends at once, and what the worker started would go on.
+    pub fn wake(&self) {
+        if matches!(self.shared.config.sleep, Sleep::AlwaysOn { .. }) {
+            self.shared.demand.notify_one();
+        }
+    }
+
     /// Says that a request needs the worker, until the result is dropped.
     #[must_use]
     pub fn busy(&self) -> Busy {
@@ -844,7 +852,8 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         let started = tokio::select! {
             () = stop.cancelled() => break,
             started = async {
-                if !matches!(shared.config.sleep, Sleep::AlwaysOn { .. }) {
+                // The first one waits for `wake`.
+                if generation == 1 || !matches!(shared.config.sleep, Sleep::AlwaysOn { .. }) {
                     shared.demand.notified().await;
                 }
                 set(&shared, State::Starting);

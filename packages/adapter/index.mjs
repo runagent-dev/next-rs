@@ -10,7 +10,41 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 /** Increase it when an older server cannot read the manifest (BLD-4). */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
+
+/** As `handleNextImageRequest`: only with the default loader. */
+const usesOptimizer = ({ images }) => !images.unoptimized && images.loader === 'default';
+
+/**
+ * What the server needs to know for `next/image` (crates/next-rs-protocol reads it). `manifest` is
+ * `images` of `.next/images-manifest.json`: there the patterns are regular expressions already.
+ */
+export function imageSettings({ images, experimental = {} }, manifest) {
+  // `validateParams`: this mode has fewer formats. We do not have the mode itself.
+  const safe = experimental.imgOptSafeMode?.nextImage;
+  const formats = images.formats ?? ['image/webp'];
+  return {
+    widths: [...(images.deviceSizes ?? []), ...(images.imageSizes ?? [])],
+    qualities: images.qualities,
+    formats: safe ? formats.filter((type) => type !== 'image/avif') : formats,
+    minimumCacheTtl: images.minimumCacheTTL,
+    domains: images.domains ?? [],
+    remotePatterns: manifest.remotePatterns ?? [],
+    localPatterns: manifest.localPatterns,
+    maximumRedirects: images.maximumRedirects,
+    maximumResponseBody: images.maximumResponseBody,
+    maximumDiskCacheSize: images.maximumDiskCacheSize,
+    allowLocalIp: images.dangerouslyAllowLocalIP,
+    allowSvg: images.dangerouslyAllowSVG,
+    contentSecurityPolicy: images.contentSecurityPolicy,
+    contentDisposition: images.contentDispositionType,
+    maxInputPixels: experimental.imgOptMaxInputPixels,
+    timeoutInSeconds: experimental.imgOptTimeoutInSeconds ?? 7,
+    mozjpeg: experimental.imgOptMozjpeg !== false,
+    concurrency: experimental.imgOptConcurrency || undefined,
+    keep: experimental.isrFlushToDisk !== false,
+  };
+}
 
 /** What next-rs cannot run yet, as "<name>: <reason>". Refused by name, never skipped (BLD-3). */
 export function unsupported({ outputs, config, routing }) {
@@ -383,6 +417,7 @@ function write(ctx, out) {
   // Without a pages folder both addresses show it.
   if (result[appNotFound] && !hasPages) for (const at of [page404, errorPath]) if (!ownStatus.includes(at)) result[at] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');
+  if (usesOptimizer(config)) result[`${config.basePath}/_next/image`] = { type: 'image' };
   // The caches that the build filled. Without them the first request for a page with a timer renders
   // it again, and values that the build cached are lost (`file-system-cache.ts`).
   for (const cache of ['server/route-cache', 'cache/fetch-cache']) {
@@ -417,7 +452,7 @@ function write(ctx, out) {
     // Its path only: a request never has the host of a CDN.
     assetPrefix: assetPath(config.assetPrefix),
     etags: config.generateEtags !== false,
-    images: !config.images.unoptimized && config.images.loader === 'default',
+    images: usesOptimizer(config) ? imageSettings(config, readJson(join(distDir, 'images-manifest.json')).images) : undefined,
     previewId,
     routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites, { basePath: config.basePath, caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes) }),
     outputs: result,
@@ -438,9 +473,8 @@ export default {
     }
     mkdirSync(out, { recursive: true });
     write(ctx, out);
-    const { images } = ctx.config;
-    if (!images.unoptimized && images.loader === 'default') {
-      console.warn('next-rs: next/image does not work yet: the server answers /_next/image with 501. If the app uses it, set images.unoptimized in next.config.');
+    if (usesOptimizer(ctx.config) && ctx.config.images.customCacheHandler && ctx.config.cacheHandler) {
+      console.warn('next-rs: images.customCacheHandler has no effect: the server keeps optimized images on its own disk.');
     }
   },
 };

@@ -14,6 +14,9 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# In ms, for each test file. A test that hangs must fail, and not hold the push.
+limit=600000
+
 step=""
 trap 'rc=$?; [[ $rc == 0 ]] || echo "verify: FAIL ${step:-setup} (rc=$rc)"' EXIT
 run() {
@@ -36,7 +39,7 @@ start() {
   "${@:2}" > "$logs/$1" 2>&1 &
   pids+=($!)
 }
-start script-tests node --test 'scripts/**/*.test.mjs' 'compat/targets/*.test.mjs' 'packages/**/*.test.mjs' 'compat/server/*.test.mjs' 'bench/**/*.test.mjs'
+start script-tests node --test --test-timeout="$limit" 'scripts/**/*.test.mjs' 'compat/targets/*.test.mjs' 'packages/**/*.test.mjs' 'compat/server/*.test.mjs' 'bench/**/*.test.mjs'
 start reqs node scripts/reqs.mjs check
 if [[ -d compat/oracle/node_modules/next ]]; then
   start oracle scripts/oracle.sh check
@@ -63,7 +66,7 @@ fi
 # After the others, because the tests of the server measure times.
 bun=compat/bun/node_modules/.bin/bun
 if [[ -x "$bun" ]]; then
-  NEXT_RS_RUNTIME="$root/$bun" run bun-tests node --test 'compat/server/*.test.mjs'
+  NEXT_RS_RUNTIME="$root/$bun" run bun-tests node --test --test-timeout="$limit" 'compat/server/*.test.mjs'
 elif [[ "${CI:-}" == true ]]; then
   step=bun-tests
   echo "verify: Bun is not installed (CI requires it). Run scripts/oracle.sh install." >&2

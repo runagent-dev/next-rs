@@ -11,6 +11,7 @@ use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
+use next_rs_image::{Checked, Params};
 use next_rs_protocol::{Kind, Manifest, Output, Prerender};
 use next_rs_router::{Bypass, Condition, Resolution, Router, Target};
 use next_rs_supervisor::log;
@@ -18,9 +19,10 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tokio::time::Instant;
 use url::Url;
 
-use crate::body::{self, BadBody, Body, Error};
+use crate::body::{self, BadBody, Body, Error, RequestBody};
 use crate::forwarded::{self, Network};
 use crate::headers::{INVOKE, NO_STORE, cookie, remove_hop_by_hop, remove_internal, text};
+use crate::images::{self, Failure, Images, Load};
 use crate::proxy::Proxy;
 use crate::{compress, etag, files, params, rsc};
 
@@ -54,6 +56,8 @@ pub struct Service {
     bypass: HashMap<String, Arc<Bypass>>,
     /// What we know about the page files, by path. See `is_from_build`.
     files: Mutex<HashMap<PathBuf, Version>>,
+    /// `None` when the app does without our optimizer.
+    images: Option<Arc<Images>>,
     settings: Settings,
 }
 
@@ -64,6 +68,10 @@ pub struct Settings {
     /// Of `request.url`.
     pub authority: String,
     pub port: u16,
+    /// The folder of the build.
+    pub build: PathBuf,
+    /// This program, which also makes the images.
+    pub program: PathBuf,
 }
 
 /// What a header cannot hold; anything outside ASCII comes on top. Routes can have any name.
@@ -105,6 +113,14 @@ impl Drop for Held<'_> {
     }
 }
 
+/// Who sends a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    Client,
+    /// We ourselves, for the source of an image.
+    Optimizer,
+}
+
 /// How the worker should answer.
 struct Invoke<'a> {
     run: &'a Path,
@@ -134,7 +150,7 @@ struct Page<'a> {
 
 impl Service {
     pub fn new(
-        manifest: Manifest,
+        mut manifest: Manifest,
         router: Router,
         proxy: Proxy,
         revalidated: Revalidated,
@@ -157,6 +173,10 @@ impl Service {
             };
             bypass.insert(name.clone(), compiled);
         }
+        let images = manifest.images.take().map(|images| {
+            let (build, program) = (&settings.build, settings.program.clone());
+            Arc::new(Images::new(images, &manifest.base_path, build, program))
+        });
         let error_pages = ["/_error", "/_not-found"]
             .iter()
             .map(|page| manifest.base_path.clone() + page)
@@ -169,16 +189,30 @@ impl Service {
             revalidated,
             bypass,
             files: Mutex::default(),
+            images,
             settings,
         }
     }
 
+    /// Ends the work that no client waits for.
+    pub fn stop(&self) {
+        if let Some(images) = &self.images {
+            images.stop();
+        }
+    }
+
     /// Answers a request. Never fails: an error is a response, and its details go to the log.
-    pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+    pub async fn handle(
+        self: &Arc<Self>,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Response<Body> {
+        let deadline = Instant::now() + self.settings.request_timeout;
+        let request = request.map(|body| RequestBody::new(body, deadline));
         let path = request.uri().path().to_owned();
         let method = request.method().clone();
         let coding = compress::Coding::accepted(request.headers());
-        match self.answer(request, peer).await {
+        match self.answer(request, peer, Asker::Client).await {
             Ok(response) if self.manifest.compress => compress::apply(&method, coding, response),
             Ok(response) => response,
             Err(e) => {
@@ -203,9 +237,10 @@ impl Service {
     }
 
     async fn answer(
-        &self,
-        mut request: Request<Incoming>,
+        self: &Arc<Self>,
+        mut request: Request<RequestBody>,
         peer: SocketAddr,
+        asker: Asker,
     ) -> Result<Response<Body>, Error> {
         if header_size(&request) >= MAX_HEADER_SIZE {
             return Ok(closing(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
@@ -255,6 +290,17 @@ impl Service {
             && let Some((name, output)) = self.manifest.output(&target.pathname)
             && !self.error_pages.contains(name)
         {
+            if let (Output::Image, Some(images)) = (output, &self.images) {
+                if asker == Asker::Optimizer {
+                    // Through a rewrite: `Rules::source` sees only the address before it.
+                    return Ok(plain(StatusCode::LOOP_DETECTED, "Loop Detected"));
+                }
+                let query: Vec<_> = target.url.query_pairs().into_owned().collect();
+                let (method, headers) = (request.method(), request.headers());
+                let load = |params: &Params| self.load(method, params.source.clone(), peer);
+                let rules = &resolution.headers;
+                return Ok(images.answer(method, headers, &query, rules, load).await);
+            }
             return self
                 .output(request, &url, &resolution, target, (name, output))
                 .await;
@@ -267,9 +313,60 @@ impl Service {
         self.not_found(request, &resolution.headers).await
     }
 
+    /// Gets the source of an image: `fetchExternalImage`, or `fetchInternalImage` with the redirects that
+    /// the app answers with.
+    fn load(self: &Arc<Self>, method: &Method, source: Checked, peer: SocketAddr) -> Load {
+        let service = Arc::clone(self);
+        let method = match *method {
+            Method::HEAD => Method::GET,
+            ref other => other.clone(),
+        };
+        Box::new(move || {
+            Box::pin(async move {
+                let Some(images) = &service.images else {
+                    return Err(Failure::Broken("the app has no optimizer".into()));
+                };
+                let rules = images.rules();
+                let settings = rules.settings();
+                let (mut source, mut left) = (source, settings.maximum_redirects);
+                loop {
+                    if source.is_absolute {
+                        let (href, memory) = (&source.href, &images.remote);
+                        return images::fetch(href, settings, left, memory).await;
+                    }
+                    let request = service.ask_self(&method, &source.href)?;
+                    let answer = service.answer(request, peer, Asker::Optimizer);
+                    let answer = images::answered(answer).await;
+                    let answer = answer.map_err(|e| images::own_error(&source.href, &*e))?;
+                    let Some(to) = images::moved(&answer) else {
+                        let most = settings.maximum_response_body;
+                        return images::read(&source.href, answer, most, &images.own).await;
+                    };
+                    if left == 0 {
+                        return Err(images::own_loop(&source.href));
+                    }
+                    left -= 1;
+                    let checked = rules.source(&to, true);
+                    source = checked.map_err(|why| Failure::told(StatusCode::BAD_REQUEST, &why))?;
+                }
+            })
+        })
+    }
+
+    /// A request for an image of the app, with no header of the client: the result is for everybody. As in
+    /// `next start`, the app still learns the address of the one who asked first.
+    fn ask_self(&self, method: &Method, href: &str) -> Result<Request<RequestBody>, Failure> {
+        let url = Url::parse("http://n")?.join(href)?;
+        let mut request = Request::builder()
+            .method(method)
+            .uri(&url[url::Position::BeforePath..url::Position::AfterQuery]);
+        request = request.header(header::HOST, &self.settings.authority);
+        Ok(request.body(RequestBody::default())?)
+    }
+
     async fn output(
         &self,
-        mut request: Request<Incoming>,
+        mut request: Request<RequestBody>,
         url: &Url,
         resolution: &Resolution,
         target: &Target,
@@ -289,6 +386,8 @@ impl Service {
                     .await;
             }
             Output::Function { kind, run } => (*kind, Some(run), None, None),
+            // `answer` has it already.
+            Output::Image => return self.not_found(request, &resolution.headers).await,
             Output::Prerender {
                 kind,
                 run,
@@ -385,7 +484,7 @@ impl Service {
         let is_not_found = || match &self.manifest.not_found {
             Output::Function { run: own, .. } => Some(own) == run,
             Output::Prerender { run: own, .. } => own.as_ref() == run,
-            Output::Static { .. } => false,
+            Output::Static { .. } | Output::Image => false,
         };
         match self.page_of(name) {
             _ if !matches!(kind, Kind::Pages | Kind::AppPage) => None,
@@ -406,7 +505,7 @@ impl Service {
     /// Sends a static file: its path, its type, whether its name has a hash, and its own headers.
     async fn file(
         &self,
-        request: &Request<Incoming>,
+        request: &Request<RequestBody>,
         config_headers: &HeaderMap,
         (file, content_type, immutable, extra): (&Path, &str, bool, &BTreeMap<String, Vec<String>>),
     ) -> Result<Response<Body>, Error> {
@@ -521,7 +620,7 @@ impl Service {
     async fn replace(
         &self,
         name: Option<&str>,
-        request: Request<Incoming>,
+        request: Request<RequestBody>,
         invoke: Invoke<'_>,
     ) -> Result<Response<Body>, Error> {
         let mut held = Held {
@@ -637,7 +736,7 @@ impl Service {
             vary,
             kind,
         }: Page<'_>,
-        request: &Request<Incoming>,
+        request: &Request<RequestBody>,
     ) -> Result<Option<Response<Body>>, Error> {
         let mut response = Response::new(body::empty());
         *response.status_mut() = match status {
@@ -711,7 +810,7 @@ impl Service {
     /// `router-server.ts`, at the end of `handleRequest`.
     async fn not_found(
         &self,
-        mut request: Request<Incoming>,
+        mut request: Request<RequestBody>,
         config_headers: &HeaderMap,
     ) -> Result<Response<Body>, Error> {
         if let Output::Function { kind, .. } | Output::Prerender { kind, .. } =
@@ -729,12 +828,6 @@ impl Service {
             .any(|path| path.starts_with("/_next/static/"));
         let mut config_headers = config_headers.clone();
         config_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
-        if self.manifest.images && path == format!("{}/_next/image", self.manifest.base_path) {
-            return Ok(plain(
-                StatusCode::NOT_IMPLEMENTED,
-                "next-rs does not optimize images yet. Set images.unoptimized in next.config.",
-            ));
-        }
         if is_asset || is_part(&request) {
             return Ok(no_part(&config_headers));
         }
@@ -743,7 +836,7 @@ impl Service {
             Output::Prerender {
                 run, page, kind, ..
             } => (run.as_ref(), page.as_ref(), *kind),
-            Output::Static { .. } => (None, None, Kind::Pages),
+            Output::Static { .. } | Output::Image => (None, None, Kind::Pages),
         };
         // The client router wants the RSC data of the page, which only the function makes.
         let is_rsc = rsc::is_rsc(headers);
@@ -792,7 +885,7 @@ impl Service {
 
     async fn invoke(
         &self,
-        mut request: Request<Incoming>,
+        mut request: Request<RequestBody>,
         invoke: Invoke<'_>,
     ) -> Result<Response<Body>, Error> {
         if invoke.names_route {
@@ -829,8 +922,7 @@ impl Service {
         // The URL as the client sent it: the handler applies the rewrites itself (`prepare` in
         // `route-module.ts`), and the page shows the address before them.
         let target = original_path(&request);
-        let deadline = Instant::now() + self.settings.request_timeout;
-        let mut response = self.proxy.send(request, target, deadline).await?;
+        let mut response = self.proxy.send(request, target).await?;
         // For us and other hosts, not for the client.
         response.headers_mut().remove(TAGS);
         Ok(response)
@@ -886,7 +978,7 @@ fn copy_headers(from: &BTreeMap<String, Vec<String>>, to: &mut HeaderMap) -> Res
 }
 
 /// The URL as the router needs it. `None` when the request has no usable host or path.
-fn url_of(request: &Request<Incoming>) -> Option<Url> {
+fn url_of(request: &Request<RequestBody>) -> Option<Url> {
     let host = text(request.headers(), "host")?;
     // A host is only a name and a port: nothing that could change the path.
     if host.is_empty() || host.contains(['/', '\\', '?', '#', '@', ' ']) {
@@ -895,7 +987,7 @@ fn url_of(request: &Request<Incoming>) -> Option<Url> {
     Url::parse(&format!("http://{host}{}", original_path(request))).ok()
 }
 
-fn original_path(request: &Request<Incoming>) -> PathAndQuery {
+fn original_path(request: &Request<RequestBody>) -> PathAndQuery {
     request
         .uri()
         .path_and_query()
@@ -904,7 +996,7 @@ fn original_path(request: &Request<Incoming>) -> PathAndQuery {
 }
 
 /// `normalizeRepeatedSlashes` (`shared/lib/utils.ts`), which `base-server.ts` applies first.
-fn without_repeated_slashes(request: &Request<Incoming>) -> Option<String> {
+fn without_repeated_slashes(request: &Request<RequestBody>) -> Option<String> {
     let path = request.uri().path();
     if !path.contains("//") && !path.contains('\\') {
         return None;
@@ -993,7 +1085,7 @@ fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
 }
 
 /// What Node counts against its `maxHeaderSize`: the URL, the names and the values.
-fn header_size(request: &Request<Incoming>) -> usize {
+fn header_size(request: &Request<RequestBody>) -> usize {
     let headers = request.headers().iter();
     let headers = headers.map(|(name, value)| name.as_str().len() + value.len());
     original_path(request).as_str().len() + headers.sum::<usize>()
@@ -1011,7 +1103,7 @@ fn closing(status: StatusCode) -> Response<Body> {
 /// `base-server.ts`: only a route handler can answer OPTIONS.
 /// Answers a request that a page does not want.
 fn refuse(
-    request: &Request<Incoming>,
+    request: &Request<RequestBody>,
     output: &Output,
     (kind, error): (Kind, Option<StatusCode>),
     headers: &HeaderMap,
@@ -1063,7 +1155,7 @@ const NOT_HTML: [&str; 17] = [
     "xslt",
 ];
 
-fn is_part(request: &Request<Incoming>) -> bool {
+fn is_part(request: &Request<RequestBody>) -> bool {
     matches!(*request.method(), Method::GET | Method::HEAD)
         && text(request.headers(), "sec-fetch-dest").is_some_and(|dest| NOT_HTML.contains(&dest))
 }

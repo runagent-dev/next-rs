@@ -48,12 +48,11 @@ test('BLD-2 RUN-1 a package has no other files for Bun than the build found for 
 
 test('BLD-1 an unmodified app gives a manifest with every kind of output', { skip }, () => {
   assert.equal(basic.code, 0, basic.log);
-  // Not an error, because most apps have the setting without using it.
-  assert.match(basic.log, /next\/image does not work yet/);
   const m = JSON.parse(readFileSync(join(basic.out, 'next-rs-manifest.json'), 'utf8'));
-  assert.equal(m.schemaVersion, 1);
+  assert.equal(m.schemaVersion, 2);
   assert.equal(m.nextVersion, '16.5.3');
   const { outputs } = m;
+  assert.deepEqual(outputs['/_next/image'], { type: 'image' });
   assert.equal(outputs['/dash'].type, 'function');
   assert.equal(outputs['/api/hello'].type, 'function');
   assert.equal(outputs['/'].type, 'prerender');

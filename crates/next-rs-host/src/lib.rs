@@ -11,6 +11,7 @@ mod etag;
 mod files;
 mod forwarded;
 mod headers;
+mod images;
 mod params;
 mod proxy;
 mod rsc;

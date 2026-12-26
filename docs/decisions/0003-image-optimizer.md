@@ -48,12 +48,15 @@ ran unusual and harmful files through both.
 - **heifer is the weakest choice.** It is a few months old and has few users. It has no unsafe code, so
   the risk is a wrong picture or a project that ends, not a break-in. ravif can replace its encoder.
 
+Chromium 149 shows our files as sharp does (24 images in 4 formats, 2026-12-26). Firefox and Safari were not
+tried.
+
 ## Differences from `next start`
 
 The picture is the same to the eye, but not its bytes: our encoders are not those of sharp. The ETag
 therefore differs too. `compat/server/images.test.mjs` compares the pictures and everything else.
 
-- An AVIF is larger than that of sharp for the same quality: by about 10%, and by up to 40% when the
+- An AVIF is larger than that of sharp for the same quality: by about 10%, and by up to about 45% when the
   image has so many pixels for each processor that our encoder has to use its fast preset. In a page of
   text, ours is a little worse as well. Its quality setting is a fit to measurements, so single images
   can be much smaller or larger than those of sharp.

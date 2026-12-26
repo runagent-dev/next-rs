@@ -19,6 +19,7 @@ use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::BodyExt as _;
 use next_rs_image::{Format, Params, Plan, Rules, content_disposition, max_age, plan};
 use next_rs_protocol::ImageSettings;
+use next_rs_supervisor::log;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -28,6 +29,7 @@ use url::Url;
 use self::cache::{Cache, Entry, Head, now};
 pub use self::fetch::fetch;
 use self::optimize::Optimizer;
+pub use self::optimize::shared_slots;
 use crate::body::{self, Body};
 use crate::files;
 
@@ -72,7 +74,7 @@ impl<E: std::error::Error> From<E> for Failure {
 /// Logs what went wrong. The client chooses the address of an image, so it must not make a line of its own.
 fn complain(line: fmt::Arguments<'_>) {
     let line = line.to_string().replace(char::is_control, " ");
-    next_rs_supervisor::log::error(format_args!("{line}"));
+    log::error(format_args!("{line}"));
 }
 
 /// An address for the log. The query and the password can be a secret that opens the image (SEC-1).
@@ -295,6 +297,12 @@ impl Images {
         }
     }
 
+    /// The same, as one of many apps that share these slots.
+    pub fn sharing(mut self, slots: Option<Arc<Semaphore>>) -> Self {
+        self.optimizer.shared = slots;
+        self
+    }
+
     /// Ends the work that nobody waits for any more, when the server stops. It could hold a request to the worker.
     pub fn stop(&self) {
         self.stop.cancel();
@@ -459,14 +467,14 @@ impl Images {
         running.insert(key.clone(), receive.clone());
         drop(running);
         let (images, params) = (Arc::clone(self), params.clone());
-        tokio::spawn(async move {
+        tokio::spawn(log::of(log::app(), async move {
             // Also after a panic nobody may wait for this one.
             let _done = Done(&images, &key);
             let making = images.make(&key, &params, old, load);
             if let Some(outcome) = images.stop.run_until_cancelled(making).await {
                 let _ = send.send(Some(outcome));
             }
-        });
+        }));
         receive
     }
 

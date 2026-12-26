@@ -3,17 +3,26 @@
 
 mod analyze;
 mod build;
+mod config;
+mod env_file;
 mod filter;
 mod optimize;
+mod serve;
 mod start;
+mod status;
 
 use std::process::ExitCode;
+use std::time::Duration;
+
+use next_rs_supervisor::log;
 
 const USAGE: &str = "\
 usage: next-rs <command> [options]
 
   build <dir>      run `next build` and write what `start` needs to <dir>/.next-rs
   start <build>    serve a build, as a replacement for `next start`
+  serve            serve many builds, each at its own host names, as next-rs.toml says
+  status           show the state and the resource use of each app of `serve`
   analyze <dir>    show which execution tier each route can use
 
 next-rs <command> --help prints the options of a command.";
@@ -30,6 +39,8 @@ fn main() -> ExitCode {
         Some(&"analyze") => (analyze::run, analyze::USAGE),
         Some(&"build") => (build::run, build::USAGE),
         Some(&"start") => (start::run, start::USAGE),
+        Some(&"serve") => (serve::run, serve::USAGE),
+        Some(&"status") => (status::run, status::USAGE),
         // Not in the usage: `start` runs it, once for each image.
         Some(&next_rs_image::COMMAND) => return optimize::run(&args[1..]),
         Some(other) => {
@@ -41,5 +52,8 @@ fn main() -> ExitCode {
         println!("{usage}");
         return ExitCode::SUCCESS;
     }
-    command(&args[1..])
+    let code = command(&args[1..]);
+    // Nobody may read the log any more.
+    log::flush(Duration::from_secs(1));
+    code
 }

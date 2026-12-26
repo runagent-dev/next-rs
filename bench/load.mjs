@@ -1,5 +1,5 @@
 // The load generator: one of several processes that bench/run.mjs starts. Reads its orders from argv
-// as JSON { port, paths, users, seconds, rate } and prints { latencies, inTime, errors, bytes }.
+// as JSON { port, paths, users, seconds, rate, host } and prints { latencies, inTime, errors, bytes }.
 // `inTime` leaves out the answers that came after the end, which would make a slow server look faster.
 // Without `rate` each user sends its next request as soon as the last answer is complete. With it,
 // requests start at that rate per second whatever the server does, so that a slow server cannot
@@ -8,13 +8,13 @@ import { connect } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { answerEnd } from './lib/http.mjs';
 
-const { port, paths, users, seconds, rate } = JSON.parse(process.argv[2]);
+const { port, paths, users, seconds, rate, host = 'bench.test' } = JSON.parse(process.argv[2]);
 const latencies = [];
 let errors = 0;
 let inTime = 0;
 let bytes = 0;
 let next = Math.floor(Math.random() * paths.length);
-const requests = paths.map((path) => `GET ${path} HTTP/1.1\r\nhost: bench.test\r\naccept: text/html\r\n\r\n`);
+const requests = paths.map((path) => `GET ${path} HTTP/1.1\r\nhost: ${host}\r\naccept: text/html\r\n\r\n`);
 
 /** One connection that stays open. `ask` resolves when the answer is complete. */
 function user() {

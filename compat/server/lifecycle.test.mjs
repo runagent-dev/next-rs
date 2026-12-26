@@ -141,6 +141,32 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal(await server.stop(), STOPPED);
   });
 
+  test('RUN-1 a log that nobody reads does not hold up the stop', { skip }, async () => {
+    const server = await nextRs(dir, { args: ['--drain-timeout', '20'] });
+    server.child.stderr.pause();
+    await fetchRaw(server, '/api/flood?errors', { method: 'POST' });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const began = Date.now();
+    await server.stop();
+    // Bun writes at once, so its worker is stuck and ends with the drain timeout, as before.
+    if (!isBun) assert.ok(Date.now() - began < 6000, `${Date.now() - began} ms`);
+  });
+
+  test('RUN-1 the worker starts in the folder of the server, as relative paths in NODE_OPTIONS need', { skip: skip || (isBun && 'Bun does not read NODE_OPTIONS') }, async () => {
+    // The harness starts the server in the root of the repository.
+    const server = await nextRs(dir, { env: { NODE_OPTIONS: '--require=./package.json' } });
+    assert.equal((await fetchRaw(server, '/dash')).status, 200, server.log);
+  });
+
+  test('RUN-1 requests wait for the worker also after many crashes', { skip }, async () => {
+    const server = await nextRs(dir);
+    for (let i = 0; i < 6; i++) {
+      await fetchRaw(server, '/api/crash', { method: 'POST' });
+      await crashed(server);
+      assert.equal((await fetchRaw(server, '/dash')).status, 200, `after ${i + 1} crashes`);
+    }
+  });
+
   test('RUN-1 a stop finishes the open requests and leaves no worker', { skip }, async () => {
     const server = await nextRs(dir);
     await fetchRaw(server, '/dash');
@@ -462,7 +488,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('RUN-1 a worker that hangs does not stop the server from stopping', { skip }, async (t) => {
     // The old worker has more to tell than fits into the socket of the new one, which reads nothing.
     const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/tags?n=600&size=1000&after=1500', { method: 'POST' }), dir, ['--drain-timeout', '1'], 'the tags wait');
-    await fetchRaw(server, '/dash');
+    // One request can find an idle connection to the old worker. If the next one did too, it would hang the
+    // worker that owes us the answer of `late`. Several at once need a new connection.
+    for (const end = Date.now() + 10_000; !server.log.includes('lost its socket'); await pause(20)) {
+      assert.ok(Date.now() < end, server.log);
+      await Promise.all(Array.from({ length: 4 }, () => fetchRaw(server, '/dash')));
+    }
     const hangs = fetchRaw(server, '/api/spin', { method: 'POST' }).catch(() => {});
     await late;
     await pause(300);

@@ -41,8 +41,13 @@ pub fn reader(reader: impl AsyncRead + Send + 'static) -> Body {
     StreamBody::new(stream.map_ok(Frame::data).map_err(Into::into)).boxed_unsync()
 }
 
-pub fn incoming(body: Incoming) -> Body {
-    body.map_err(Into::into).boxed_unsync()
+/// An answer of the worker. `kept` lives as long as the body.
+pub fn incoming(body: Incoming, kept: impl Send + 'static) -> Body {
+    body.map_err(move |e| {
+        let _ = &kept;
+        e.into()
+    })
+    .boxed_unsync()
 }
 
 /// Why the body of a request ended early. The client is at fault, not the app.

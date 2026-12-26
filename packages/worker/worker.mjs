@@ -1,12 +1,17 @@
 // Runs the built Next.js handlers of one app. The next-rs server starts it, on Node or Bun:
 //
-//   node worker.mjs <build-dir> <http-socket> <control-socket>
+//   node worker.mjs <build-dir> <http-socket> <control-socket> [one-of-many]
+//
+// With `one-of-many`, the server has other apps too. Then the variables of this process stay as they are,
+// where otherwise a `$NAME` in one that a .env file of the app has too becomes a value, as under `next start`.
+// And with NEXT_MANUAL_SIG_HANDLE the app ends its worker, and only that, within the drain timeout.
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
 // lists, params }. `headers` and `query` are lists of [name, value]; `lists` names the parameters of the
 // query that are lists. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -15,7 +20,7 @@ import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { addTags, prepare, properError, watchRevalidation } from './next-internals.mjs';
 
-const PROTOCOL = 4;
+const PROTOCOL = 5;
 /** `DRAINED` in the same file: says that the server, not the app, ended this process. */
 const DRAINED = 94;
 /** `MAX_MESSAGE` in crates/next-rs-protocol/src/control.rs. */
@@ -51,7 +56,7 @@ function onSignal(name) {
 /** Settles when the app has seen the last signal. */
 let handled;
 
-const [buildDir, httpSocket, controlSocket] = process.argv.slice(2).map((p) => resolve(p));
+const [buildDir, httpSocket, controlSocket] = process.argv.slice(2, 5).map((p) => resolve(p));
 const manifest = JSON.parse(readFileSync(join(buildDir, 'next-rs-manifest.json'), 'utf8'));
 const files = join(buildDir, 'files');
 const projectDir = join(files, manifest.projectDir);
@@ -59,7 +64,21 @@ const projectDir = join(files, manifest.projectDir);
 // Handlers find their manifests from the working directory, as under `next start`.
 process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
+const isOneOfMany = process.argv[5] === 'one-of-many';
+const given = isOneOfMany ? { ...process.env } : {};
+// `@next/env` also looks for names in the values that a .env file uses, so it does not get to see a `$`.
+const hidden = [];
+for (const [name, value] of Object.entries(given)) {
+  if (!value.includes('$')) continue;
+  process.env[name] = `next-rs-${randomUUID()}`;
+  hidden.push([process.env[name], value]);
+}
 createRequire(import.meta.url)('./env/index.cjs').loadEnvConfig(projectDir, false, { info() {}, error: console.error });
+for (const [name, value] of Object.entries(process.env)) {
+  const shown = hidden.reduce((text, [key, real]) => text.replaceAll(key, () => real), value);
+  if (shown !== value) process.env[name] = shown;
+}
+Object.assign(process.env, given);
 
 const require = createRequire(join(projectDir, 'package.json'));
 prepare(require);
@@ -96,7 +115,12 @@ const background = new Set();
 function waitUntil(promise) {
   const done = Promise.resolve(promise)
     .catch((error) => console.error(error))
-    .finally(() => background.delete(done));
+    .finally(() => {
+      background.delete(done);
+      if (background.size === 0) send({ type: 'waitUntil.end' });
+    });
+  // The server lets an idle app sleep. With this work it is not idle.
+  if (background.size === 0) send({ type: 'waitUntil.start' });
   background.add(done);
 }
 
@@ -269,6 +293,13 @@ async function drain() {
   // Before the background work, which a handler of the app may add to.
   await handled;
   while (background.size > 0) await Promise.all(background);
+  // Without a handler of the app for the signal, there is nothing to wait for.
+  if (isOneOfMany && handled && process.env.NEXT_MANUAL_SIG_HANDLE) return;
+  // Node writes to a full pipe later, and the exit does not wait for that.
+  const written = [process.stdout, process.stderr].map((out) => out.writableLength > 0 && new Promise((resolve) => out.write('', resolve)));
+  // A reader that is stuck holds up only an exit that has time: `next start` does not wait at all.
+  const most = new Promise((resolve) => setTimeout(resolve, isOneOfMany ? 5000 : 1000));
+  await Promise.race([Promise.all(written), most]);
   process.exit(DRAINED);
 }
 

@@ -16,6 +16,7 @@ use next_rs_protocol::{Kind, Manifest, Output, Prerender};
 use next_rs_router::{Bypass, Condition, Resolution, Router, Target};
 use next_rs_supervisor::log;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use url::Url;
 
@@ -72,6 +73,8 @@ pub struct Settings {
     pub build: PathBuf,
     /// This program, which also makes the images.
     pub program: PathBuf,
+    /// How many images all apps of the server make at a time.
+    pub image_slots: Option<Arc<Semaphore>>,
 }
 
 /// What a header cannot hold; anything outside ASCII comes on top. Routes can have any name.
@@ -175,7 +178,8 @@ impl Service {
         }
         let images = manifest.images.take().map(|images| {
             let (build, program) = (&settings.build, settings.program.clone());
-            Arc::new(Images::new(images, &manifest.base_path, build, program))
+            let images = Images::new(images, &manifest.base_path, build, program);
+            Arc::new(images.sharing(settings.image_slots.clone()))
         });
         let error_pages = ["/_error", "/_not-found"]
             .iter()
@@ -196,6 +200,7 @@ impl Service {
 
     /// Ends the work that no client waits for.
     pub fn stop(&self) {
+        self.proxy.disconnect();
         if let Some(images) = &self.images {
             images.stop();
         }
@@ -1072,7 +1077,7 @@ fn temporary(location: &str, config_headers: &HeaderMap) -> Result<Response<Body
     Ok(response)
 }
 
-fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
+pub fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
     let mut response = Response::new(body::full(text));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -1092,7 +1097,7 @@ fn header_size(request: &Request<RequestBody>) -> usize {
 }
 
 /// An answer to a request that we do not read to its end, so the connection cannot serve another.
-fn closing(status: StatusCode) -> Response<Body> {
+pub fn closing(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(body::empty());
     *response.status_mut() = status;
     let close = HeaderValue::from_static("close");

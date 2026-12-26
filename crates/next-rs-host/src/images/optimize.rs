@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -47,11 +47,23 @@ impl fmt::Display for Failed {
     }
 }
 
+/// The right to make an image, for all apps of `next-rs serve` together: each has slots of its own, and many
+/// apps at once would need the memory of many times as many images.
+pub fn shared_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(cores().max(4)))
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
 pub struct Optimizer {
     /// This program, for `next_rs_image::run`.
     program: PathBuf,
     /// How many images at a time.
     slots: Semaphore,
+    /// The slots of all apps together, when there are more.
+    pub shared: Option<Arc<Semaphore>>,
     /// How many threads make one image. `getSharp` takes half of the processors too.
     pub threads: usize,
     /// What a process said although it made its image: that the system gives it less protection. The log has it
@@ -62,11 +74,12 @@ pub struct Optimizer {
 impl Optimizer {
     pub fn new(program: PathBuf, concurrency: Option<usize>) -> Self {
         // More at a time only cost more memory. The processes are polite (`nice`), so requests go first.
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let cores = cores();
         let slots = concurrency.unwrap_or(cores.clamp(1, 4));
         Self {
             program,
             slots: Semaphore::new(slots.min(Semaphore::MAX_PERMITS)),
+            shared: None,
             threads: (cores / 2).clamp(1, 8),
             warning: OnceLock::new(),
         }
@@ -75,6 +88,11 @@ impl Optimizer {
     pub async fn run(&self, source: Bytes, job: &Job) -> Result<Bytes, Failed> {
         let slot = self.slots.acquire().await;
         let _slot = slot.map_err(|e| Failed::now(&io::Error::other(e)))?;
+        // After the own slot, so that an app with many images waits for itself first.
+        let _shared = match &self.shared {
+            Some(slots) => Some(slots.acquire().await),
+            None => None,
+        };
         let mut child = self.start(job).map_err(|e| Failed::now(&e))?;
         let id = child.id();
         let work = self.work(&mut child, source);

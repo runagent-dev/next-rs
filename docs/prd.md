@@ -307,7 +307,7 @@ hosts = ["jobs.example.com"]
 always_on = true
 ```
 
-Unknown keys are errors. The defaults above are starting values to tune during Phase 2. Settings for later phases stay unavailable until that phase ships.
+Unknown keys are errors. The defaults above are starting values to tune during Phase 2. `next-rs serve --help` lists what the current version has; `max_heap` (default `2GiB`) is the cap of RUN-4. Settings for later phases stay unavailable until that phase ships.
 
 ## Performance targets
 
@@ -417,10 +417,12 @@ Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 
 **Build:** the adapter, manifest, router, static serving, Node and Bun workers, and memory profiles.
 
-- [ ] All five apps serve their main flows on Node without source changes. Bun differences are listed.
-- [ ] Streaming, disconnects, RSC and Server Actions work.
-- [ ] BLD-1 to BLD-3, RTE-1 to RTE-5, CAC-1, RUN-1 to RUN-4 and SEC-1 to SEC-5 pass.
-- [ ] PERF-3, PERF-6 and PERF-9 meet their required values.
+- [x] All five apps serve their main flows on Node without source changes. Bun differences are listed.
+- [x] Streaming, disconnects, RSC and Server Actions work.
+- [x] BLD-1 to BLD-3, RTE-1 to RTE-5, CAC-1, RUN-1 to RUN-4 and SEC-1 to SEC-5 pass.
+- [x] PERF-3, PERF-6 and PERF-9 meet their required values.
+
+**Approved on 2026-12-26:** Phase 2 starts. The evidence is in [bench/results/phase1.md](../bench/results/phase1.md) (five small apps of our own, load from the same machine) and, for Bun, [bench/results/phase1-bun.md](../bench/results/phase1-bun.md).
 
 ### Phase 2: Many apps, then decide
 

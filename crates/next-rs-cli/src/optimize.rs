@@ -5,7 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 
 use next_rs_image::{Job, transform};
-use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 /// Much more than the largest image that Next.js allows needs: 268 million pixels.
 const MEMORY: u64 = 4 << 30;
@@ -51,9 +51,11 @@ fn confine(job: &Job) {
     if job.seconds > 0 {
         // Not the time on the clock: this process has to wait when the machine is busy.
         let most = job.processor_seconds();
+        // Whoever started the server can have set a limit, which nobody may raise.
+        let maximum = getrlimit(Resource::Cpu).maximum;
         let time = Rlimit {
-            current: Some(most),
-            maximum: None,
+            current: Some(maximum.map_or(most, |maximum| most.min(maximum))),
+            maximum,
         };
         let _ = setrlimit(Resource::Cpu, time);
     }

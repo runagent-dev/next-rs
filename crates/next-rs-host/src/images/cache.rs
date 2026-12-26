@@ -147,11 +147,11 @@ impl Cache {
         let count = self.count.fetch_add(1, Ordering::Relaxed);
         let part = format!("{name}-{}-{count}{PART}", std::process::id());
         let part = self.folder.join(part);
-        let written = fs::File::create_new(&part)
-            .and_then(|mut file| {
-                file.write_all(&head)?;
-                file.write_all(&entry.body)
-            })
+        // When there is such a file already, it is not ours to remove.
+        let mut file = fs::File::create_new(&part)?;
+        let written = file
+            .write_all(&head)
+            .and_then(|()| file.write_all(&entry.body))
             .and_then(|()| fs::rename(&part, self.folder.join(name)));
         if written.is_err() {
             let _ = fs::remove_file(&part);
@@ -213,10 +213,14 @@ impl Cache {
 fn is_ours(name: &str) -> bool {
     const LENGTH: usize = 43;
     let is_letter = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-    let (hash, rest) = name.as_bytes().split_at(name.len().min(LENGTH));
-    hash.len() == LENGTH
-        && hash.iter().all(is_letter)
-        && (rest.is_empty() || (rest[0] == b'-' && name.ends_with(PART)))
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some((hash, rest)) = name.split_at_checked(LENGTH) else {
+        return false;
+    };
+    let part = rest.strip_prefix('-').and_then(|r| r.strip_suffix(PART));
+    let numbers = part.and_then(|part| part.split_once('-'));
+    hash.as_bytes().iter().all(is_letter)
+        && (rest.is_empty() || numbers.is_some_and(|(id, count)| is_number(id) && is_number(count)))
 }
 
 fn half_of_free(folder: &Path) -> u64 {
@@ -239,7 +243,11 @@ fn open(path: &Path) -> io::Result<fs::File> {
 
 /// Whether `folder`, which may not exist yet, is in `build` also after all links (SEC-4).
 pub fn is_inside(build: &Path, folder: &Path) -> bool {
-    let real = folder.ancestors().find_map(|dir| dir.canonicalize().ok());
+    // A link to nothing is there too: it could lead somewhere later.
+    let known = folder
+        .ancestors()
+        .find(|path| path.symlink_metadata().is_ok());
+    let real = known.and_then(|path| path.canonicalize().ok());
     let build = build.canonicalize();
     real.is_some_and(|real| build.is_ok_and(|build| real.starts_with(build)))
 }
@@ -387,5 +395,38 @@ mod tests {
         fs::create_dir(build.path().join("cache")).expect("folder");
         std::os::unix::fs::symlink(other.path(), &folder).expect("a link");
         assert!(!is_inside(build.path(), &folder));
+        // A link to what is not there yet.
+        fs::remove_dir(other.path()).expect("removed");
+        assert!(!is_inside(build.path(), &folder));
+    }
+
+    #[tokio::test]
+    async fn sec_4_a_part_of_somebody_else_stays() {
+        let folder = tempfile::tempdir().expect("folder");
+        let part = format!("{}-{}-0{PART}", long("x"), std::process::id());
+        fs::write(folder.path().join(&part), "theirs").expect("file");
+        let cache = Arc::new(Cache::new(folder.path().to_owned(), None));
+        assert!(cache.set(&long("x"), entry(3, 9)).await.is_err());
+        let left = fs::read(folder.path().join(&part)).expect("still there");
+        assert_eq!(left, b"theirs");
+        // The next name is free.
+        cache.set(&long("x"), entry(3, 9)).await.expect("saved");
+    }
+
+    #[test]
+    fn sec_4_only_names_that_we_give_are_ours() {
+        let hash = "-".repeat(43);
+        for (rest, expected) in [
+            ("", true),
+            ("-12-0.part", true),
+            ("-notes.part", false),
+            ("-12-0-1.part", false),
+            ("-12-.part", false),
+            ("-12-0", false),
+            (".txt", false),
+        ] {
+            assert_eq!(is_ours(&format!("{hash}{rest}")), expected, "{rest}");
+        }
+        assert!(!is_ours("notes.txt"));
     }
 }

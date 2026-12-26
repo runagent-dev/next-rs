@@ -1,6 +1,6 @@
 // `i18n` of next.config against `next start`: locales in the address, domains, detection, rules and middleware.
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare, methods } from './compare.mjs';
@@ -27,7 +27,7 @@ const everywhere = locales.flatMap((locale) => pages.map((page) => `${locale}${p
 const rules = ['/first', '/seen/one', '/to-live?q=1', '/raw/one', '/xx/raw/one', '/plain', '/file', '/hello?a=1', '/late/a/b', '/old', '/old/7?a=1', '/vieux', '/out'];
 const ruled = ['', '/en', '/fr', '/nl-NL', '/nl', '/DE'].flatMap((locale) => rules.map((rule) => locale + rule));
 const others = [
-  '/x.txt', '/en/x.txt', '/EN/x.txt', '/fr/x.txt', '/de/x.txt', '/fr/y.txt', '/y.txt', '/en/fr/y.txt', '/nl/z.txt', '/api/hello', '/en/api/hello', '/fr/api/hello', '/api/7?a=1', '/fr/api/7', '/en/_next/static/nope.js', '/_next/static/nope.js', '/fr/_next/static/nope.js', '/_next/nope',
+  '/x.txt', '/en/x.txt', '/EN/x.txt', '/fr/x.txt', '/de/x.txt', '/fr/y.txt', '/y.txt', '/en/fr/y.txt', '/nl/z.txt', '/api/hello', '/en/api/hello', '/fr/api/hello', '/api/7?a=1', '/fr/api/7', '/en/_next/static/nope.js', '/_next/static/nope.js', '/fr/_next/static/nope.js', '/_next/nope', '/_next/image', '/en/_next/image', '/fr/_next/image', '/de/_next/image',
   '/about/', '/en/about/', '/fr/about/', '/fr/', '/en/', '/?a=1', '/fr?a=1', '/index', '/en/index', '/fr/index', '/en/fr', '/en/en/about', '/xx/about', '/%66r/about', '/f%72', '//about', '/fr//about', '/enx', '/en-US', '/fr/about?nextInternalLocale=de', '/live?nextInternalLocale=de&__nextLocale=nl',
 ];
 const data = ['', '/en', '/fr', '/nl-NL', '/FR', '/xx'].flatMap((locale) => ['/index', '', '/live', '/about', '/timed', '/post/one', '/post/new', '/post/none', '/only/a', '/only/b', '/only/c', '/fb/x', '/any/a/b', '/nope', '/404'].map((page) => `${locale}${page}`)).filter(Boolean).map((page) => `/_next/data/BUILD${page}.json`);
@@ -80,8 +80,10 @@ describe('i18n', { concurrency: 3 }, () => {
   test('RTE-6 locales in the address, and on their domains', { skip, concurrency: 8 }, async (t) => {
     const dir = await build(FIXTURE);
     const servers = await serve(dir);
+    const chunk = readdirSync(join(dir, '.next/static/chunks')).find((name) => name.endsWith('.js'));
+    const chunks = ['', '/en', '/fr', '/de'].map((locale) => `${locale}/_next/static/chunks/${chunk}`);
     await compare(t, dir, servers, [
-      ...get([...everywhere, ...ruled, ...others, ...data]), ...hosts, ...detected,
+      ...get([...everywhere, ...ruled, ...others, ...chunks, ...data]), ...hosts, ...detected,
       ...methods(['/about', '/fr/live', '/nope', '/fr/nope', '/fr/404', '/fr/x.txt', '/x.txt']),
     ]);
   });
@@ -138,6 +140,25 @@ describe('i18n', { concurrency: 3 }, () => {
       ...data.filter((path) => !/only/.test(path)).map((path) => `/base${path}`), '/base', '/about/',
     ]));
   });
+
+  // `useFileSystemPublicRoutes: false`: only a rewrite of next.config leads to a page.
+  for (const env of [{ HIDE: '1' }, { HIDE: '1', PLAIN: '1' }, { HIDE: '1', PLAIN: '1', BASE: '/base', SLASH: '1' }]) {
+    test(`RTE-6 pages without an address of their own, ${Object.keys(env)}`, { skip, concurrency: 8 }, async (t) => {
+      const more = { ...app, 'app/icon.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>', 'proxy.js': proxy };
+      // A language in the address needs `locale: false` rules, which only `i18n` has.
+      const config = env.PLAIN && { 'next.config.mjs': readFileSync(join(FIXTURE, 'next.config.mjs'), 'utf8').replaceAll(', locale: false', '') };
+      const dir = await build(FIXTURE, { env, prepare: write({ ...more, ...config }) });
+      const servers = await serve(dir, env);
+      const shown = (await fetchRaw(servers[1], env.SLASH ? '/base/seen/one/' : '/seen/one')).status;
+      assert.equal(shown, 200);
+      assert.equal((await fetchRaw(servers[1], env.SLASH ? '/base/post/one/' : '/post/one')).status, 404);
+      const own = ['/still', '/modern/7', '/xx/deep', '/api/new', '/icon.svg', '/favicon.ico', '/_next/static/nope.js', '/mw/about', '/mw/still', '/mw/json', '/mw/clone'];
+      const paths = [...pages, ...rules, ...own, ...others.filter((path) => !path.startsWith('//'))].map((path) => path || '/');
+      const all = [...paths, ...(env.PLAIN ? [] : paths.map((path) => `/fr${path}`)), ...data, '/_next/data/BUILD/seen/one.json', '/_next/data/BUILD/first.json', '/_next/data/BUILD/fr/first.json'];
+      const at = (path) => [...new Set([path, env.SLASH ? path.replace(/\/?(\?.*)?$/, '/$1') : path])].map((path) => `${env.BASE ?? ''}${path}`);
+      await compare(t, dir, servers, [...get([...new Set(all.flatMap(at))]), ...get(['/still', '/first', '/seen/one'].flatMap(at), { rsc: '1' })]);
+    });
+  }
 
   for (const kind of ['Node', 'Edge']) {
     test(`RTE-6 middleware on ${kind} sees locales and can change them`, { skip, concurrency: 8 }, async (t) => {

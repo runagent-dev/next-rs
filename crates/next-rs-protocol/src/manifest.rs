@@ -10,7 +10,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 /// The manifest version that this server reads (BLD-4).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +23,9 @@ pub struct Manifest {
     pub base_path: String,
     #[serde(default)]
     pub trailing_slash: bool,
+    /// Only rewrites lead to pages (`useFileSystemPublicRoutes: false`).
+    #[serde(default)]
+    pub hides_pages: bool,
     pub powered_by_header: bool,
     /// Compress responses (`compress` of next.config).
     pub compress: bool,
@@ -340,19 +343,32 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// The outputs that are a page or a route, with their kind.
+    fn pages(&self) -> impl Iterator<Item = (&String, Kind)> {
+        self.outputs
+            .iter()
+            .filter_map(|(name, output)| match output {
+                Output::Function { kind, .. } | Output::Prerender { kind, .. } => {
+                    Some((name, *kind))
+                }
+                Output::Static { .. } | Output::Image => None,
+            })
+    }
+
     fn owners(&self) -> BTreeMap<String, Owner> {
         if self.i18n.is_none() {
             return BTreeMap::new();
         }
-        let owner = |output: &Output| match output {
-            Output::Function { kind, .. } | Output::Prerender { kind, .. } => Some(*kind),
-            Output::Static { .. } | Output::Image => None,
+        let owner = |kind: Kind| {
+            if kind.is_app() {
+                Owner::App
+            } else {
+                Owner::Pages
+            }
         };
-        let pages = self.outputs.iter().filter_map(|(name, output)| {
-            let is_app = owner(output)?.is_app();
-            Some((name.clone(), if is_app { Owner::App } else { Owner::Pages }))
-        });
-        pages.collect()
+        self.pages()
+            .map(|(name, kind)| (name.clone(), owner(kind)))
+            .collect()
     }
 
     /// What the router needs. Pages are also there with a slash at the end: with `trailingSlash`
@@ -395,6 +411,13 @@ impl Manifest {
             build_id: self.build_id.clone(),
             base_path: self.base_path.clone(),
             trailing_slash: self.trailing_slash,
+            hidden: if self.hides_pages {
+                self.pages()
+                    .map(|(name, _)| name.trim_end_matches('/').to_owned())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            },
             pathnames,
             routes: self.routing.clone(),
             like_next_start: true,

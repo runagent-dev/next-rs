@@ -141,6 +141,8 @@ mod tests {
             // Its case counts, and `next start` knows only the data of its own build.
             ("/A", false),
             ("/_next/data/other/a.json", false),
+            ("/_next/data/b/a.json/", false),
+            ("/_next/data/b/a", false),
             ("/%ff", false),
         ] {
             assert_eq!(wants(&router, address, &none), wanted, "{address}");

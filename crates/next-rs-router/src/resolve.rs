@@ -59,6 +59,8 @@ pub(crate) struct State {
     status: Option<u16>,
     lists: BTreeSet<String>,
     pub locale: Option<Asked>,
+    /// A rewrite of next.config led here (`didRewrite`).
+    is_rewritten: bool,
 }
 
 impl State {
@@ -81,6 +83,7 @@ impl State {
             status: self.status,
             lists: std::mem::take(&mut self.lists),
             locale: self.locale.clone(),
+            is_rewritten: self.is_rewritten,
         };
         Flow::Done(Box::new(state.done(change)))
     }
@@ -230,6 +233,7 @@ impl Router {
             status: None,
             lists: BTreeSet::new(),
             locale: None,
+            is_rewritten: false,
         };
         if let Some(location) = self.locale_redirect(url, headers) {
             set_header(&mut state.headers, "location", &location);
@@ -269,7 +273,12 @@ impl Router {
             (Some(i18n), Some(asked)) => self.exact_of(i18n, asked, url, request),
             _ => self.exact(url, request),
         };
-        if let Some(target) = self.data_first(&state.url, request, exact) {
+        // Without `useFileSystemPublicRoutes`, only a rewrite leads to a page.
+        let shows = |state: &State, name: &str| {
+            state.is_rewritten || !self.hidden.contains(name.strip_suffix('/').unwrap_or(name))
+        };
+        let exact = self.data_first(&state.url, request, exact);
+        if let Some(target) = exact.filter(|target| shows(&state, &target.pathname)) {
             let lists = std::mem::take(&mut state.lists);
             return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
         }
@@ -285,7 +294,7 @@ impl Router {
         } else {
             dynamic(&state.url)
         };
-        if let Some(target) = target {
+        if let Some(target) = target.filter(|target| shows(&state, &target.pathname)) {
             let lists = std::mem::take(&mut state.lists);
             return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
         }
@@ -294,6 +303,7 @@ impl Router {
         }
         let missing = state.url.path().to_owned();
         let no_fallback = self.without_fallback(&state, request);
+        let no_fallback = no_fallback.filter(|route| shows(&state, route));
         let locale = state.locale.as_ref();
         let locale = locale.map(|asked| asked.at_first(no_fallback.is_some()));
         state.done(|r| {
@@ -436,6 +446,7 @@ impl Router {
         let after = destination::apply(&state.url, to, self.like_next_start);
         let before = std::mem::replace(&mut state.url, after);
         state.lists.extend(matched.lists.iter().cloned());
+        state.is_rewritten = true;
         self.enter_rewrite(state, matched.kept_locale.as_deref());
         // The client router shows the parameters of the page, not those of the address.
         if let Some(search) = &request.about.rsc {

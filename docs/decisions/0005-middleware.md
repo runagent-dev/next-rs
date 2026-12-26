@@ -26,7 +26,8 @@ A rewrite to another server, of next.config or of middleware, goes from Rust to 
 ## What happens when it cannot run
 
 The request fails with an error. It never goes on without middleware, which may be what checks a login. An older server
-refuses such a build when it starts: its router does not know middleware. So the manifest has the same version.
+refuses such a build when it starts. The manifest has version 3 since languages and hidden pages, because an older
+server would show pages that `useFileSystemPublicRoutes: false` hides.
 
 ## The body of a request
 
@@ -38,6 +39,11 @@ Middleware and the page both read it, so the server keeps it in memory, up to `e
 The router follows `i18n` of next.config (`crates/next-rs-router/src/locale.rs`): it finds the language in the address,
 the domain, the cookie or `accept-language`, and tells it to the page. A page of the Pages Router has an address in
 each language, and the App Router has none: only the languages in its own folders.
+
+## Pages without an address of their own
+
+With `useFileSystemPublicRoutes: false` only a rewrite of next.config leads to a page. A rewrite of middleware does not,
+as in `next start`. Files keep their address.
 
 ## Not done
 

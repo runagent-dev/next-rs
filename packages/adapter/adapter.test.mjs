@@ -49,7 +49,7 @@ test('BLD-2 RUN-1 a package has no other files for Bun than the build found for 
 test('BLD-1 an unmodified app gives a manifest with every kind of output', { skip }, () => {
   assert.equal(basic.code, 0, basic.log);
   const m = JSON.parse(readFileSync(join(basic.out, 'next-rs-manifest.json'), 'utf8'));
-  assert.equal(m.schemaVersion, 2);
+  assert.equal(m.schemaVersion, 3);
   assert.equal(m.nextVersion, '16.5.3');
   const { outputs } = m;
   assert.deepEqual(outputs['/_next/image'], { type: 'image' });
@@ -99,14 +99,11 @@ test('BLD-3 an unsupported output fails the build with its name and the reason',
   assert.deepEqual(existsSync(tiers.out) ? readdirSync(tiers.out) : [], []);
 });
 
-test('BLD-3 middleware in Go and hidden pages are refused by name', () => {
+test('BLD-3 middleware in Go is refused by name', () => {
   const none = { pages: [], pagesApi: [], appPages: [], appRoutes: [] };
-  const found = (runtime) => unsupported({ outputs: { ...none, middleware: { runtime } }, config: {} });
+  const found = (runtime) => unsupported({ outputs: { ...none, middleware: { runtime } } });
   assert.deepEqual(found('go'), ['proxy.go: is middleware in Go']);
   for (const runtime of ['nodejs', 'edge']) assert.deepEqual(found(runtime), []);
-  // Its pages have no address, so serving them could show what the app hides.
-  const hidden = unsupported({ outputs: none, config: { useFileSystemPublicRoutes: false } });
-  assert.deepEqual(hidden, ['next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet']);
 });
 
 test('RTE-1 a parameter from a condition has the name that next start gives it', () => {

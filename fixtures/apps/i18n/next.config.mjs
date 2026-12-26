@@ -3,7 +3,8 @@ export default {
   poweredByHeader: false,
   basePath: process.env.BASE ?? '',
   trailingSlash: slash,
-  i18n: {
+  useFileSystemPublicRoutes: process.env.HIDE !== '1',
+  i18n: process.env.PLAIN === '1' ? undefined : {
     locales: ['en', 'fr', 'nl-NL', 'nl', 'de'],
     defaultLocale: 'en',
     ...(process.env.DETECT === '0' && { localeDetection: false }),

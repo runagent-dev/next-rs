@@ -5,7 +5,7 @@ const Show = (props) => {
   return <main><pre>{JSON.stringify({ locale, locales, defaultLocale, domainLocales, isLocaleDomain, asPath, pathname, query, props })}</pre><Link href="/about">about</Link><Link href="/about" locale="fr">fr</Link></main>;
 };
 export default Show;
-const of = ({ locale, locales, defaultLocale, params = null }) => ({ locale, locales, defaultLocale, params });
+const of = ({ locale = null, locales = null, defaultLocale = null, params = null }) => ({ locale, locales, defaultLocale, params });
 export const getServerSideProps = (context) => {
   if (context.query.boom) throw new Error('boom');
   if (context.query.gone) return { notFound: true };

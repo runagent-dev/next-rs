@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 /** Increase it when an older server cannot read the manifest (BLD-4). */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /** As `handleNextImageRequest`: only with the default loader. */
 const usesOptimizer = ({ images }) => !images.unoptimized && images.loader === 'default';
@@ -47,7 +47,7 @@ export function imageSettings({ images, experimental = {} }, manifest) {
 }
 
 /** What next-rs cannot run yet, as "<name>: <reason>". Refused by name, never skipped (BLD-3). */
-export function unsupported({ outputs, config }) {
+export function unsupported({ outputs }) {
   const found = new Set();
   const functions = [...outputs.pages, ...outputs.pagesApi, ...outputs.appPages, ...outputs.appRoutes];
   for (const o of functions) {
@@ -57,8 +57,6 @@ export function unsupported({ outputs, config }) {
   }
   // Without it, a login check in middleware would be skipped.
   if (outputs.middleware?.runtime === 'go') found.add('proxy.go: is middleware in Go');
-  // Its pages have no address of their own, only rewrites lead to them.
-  if (config.useFileSystemPublicRoutes === false) found.add('next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet');
   return [...found].sort();
 }
 
@@ -528,6 +526,7 @@ async function write(ctx, out) {
     buildId: ctx.buildId,
     basePath: config.basePath,
     trailingSlash: Boolean(config.trailingSlash),
+    hidesPages: config.useFileSystemPublicRoutes === false,
     projectDir: posix(relative(repoRoot, projectDir)),
     distDir: posix(relative(projectDir, distDir)),
     i18n: config.i18n ? { locales, defaultLocale: config.i18n.defaultLocale, detection: config.i18n.localeDetection !== false, domains: config.i18n.domains ?? [] } : undefined,

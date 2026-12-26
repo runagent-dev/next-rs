@@ -10,7 +10,10 @@ impl Router {
     }
 
     pub(crate) fn is_data_url(&self, url: &Url) -> bool {
-        self.normalize_next_data && url.path().starts_with(&self.data_prefix())
+        let path = url.path();
+        // `NextDataPathnameNormalizer` looks at the end too, `@next/routing` does not.
+        let ends = !self.like_next_start || path.strip_suffix(".json").is_some();
+        self.normalize_next_data && ends && path.starts_with(&self.data_prefix())
     }
 
     /// `normalizeNextDataUrl`

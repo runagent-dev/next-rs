@@ -123,6 +123,9 @@ pub struct RouterConfig {
     /// The prerendered paths of dynamic routes, each with the pathname of its route.
     #[serde(default)]
     pub prerendered: BTreeMap<String, String>,
+    /// The pathnames that only rewrites lead to (`useFileSystemPublicRoutes: false`).
+    #[serde(default)]
+    pub hidden: BTreeSet<String>,
     /// `i18n` of next.config. Only with `like_next_start`.
     #[serde(default)]
     pub i18n: Option<I18n>,
@@ -241,6 +244,7 @@ pub struct Router {
     like_next_start: bool,
     trailing_slash: bool,
     files: BTreeMap<String, String>,
+    hidden: BTreeSet<String>,
     prerendered: BTreeMap<String, String>,
     i18n: Option<I18n>,
     owners: BTreeMap<String, Owner>,
@@ -331,6 +335,7 @@ impl Router {
             like_next_start: config.like_next_start,
             trailing_slash: config.trailing_slash,
             files: config.files,
+            hidden: config.hidden,
             prerendered: config.prerendered,
             i18n: config.i18n.filter(|_| config.like_next_start),
             owners: config.owners,

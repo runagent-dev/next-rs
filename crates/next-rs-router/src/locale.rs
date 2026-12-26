@@ -490,6 +490,11 @@ impl Router {
             let name = self.output_named(place)?;
             (self.owner(name) == owner).then_some(())
         };
+        // `getItem` compares the address of images before it takes a locale off.
+        let is_image = self.inside(places.file.path()) == Some("/_next/image");
+        if is_image && places.file.path() != url.path() {
+            return None;
+        }
         if named(&places.file, None).is_some() {
             return self.exact(&places.file, request);
         }

@@ -50,10 +50,15 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
         let value;
         (value, rest) = if let Some(quote) = quote {
             let inside = &from_value[1..];
-            let close = closing(inside, quote).map_err(wrong)?;
-            let after = &inside[close + 1..];
+            let (value, after) = match closing(inside, quote) {
+                Ok(close) => (&inside[..close], &inside[close + 1..]),
+                Err(why) => {
+                    let value = with_quotes_inside(plain, quote).ok_or_else(|| wrong(why))?;
+                    (value, &rest[end..])
+                }
+            };
             let end = after.find('\n').unwrap_or(after.len());
-            let mut value = inside[..close].to_owned();
+            let mut value = value.to_owned();
             if quote == '"' {
                 value = value.replace("\\n", "\n").replace("\\r", "\r");
             }
@@ -91,6 +96,13 @@ fn closing(text: &str, quote: char) -> Result<usize, &'static str> {
     };
     let end = quotes.into_iter().rev().find(is_end);
     end.ok_or("has more text after its value")
+}
+
+/// The value of `"say "hi" now"`. dotenv reads such a line as one without quotes, up to a `#`, and then takes the
+/// outer ones away. Where that leaves the first quote in the value, we say that something is wrong.
+fn with_quotes_inside(plain: &str, quote: char) -> Option<&str> {
+    let value = plain.split('#').next().unwrap_or_default().trim();
+    value.strip_prefix(quote)?.strip_suffix(quote)
 }
 
 #[cfg(test)]

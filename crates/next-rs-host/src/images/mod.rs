@@ -36,6 +36,9 @@ const VERSION: &str = "next-rs 1";
 /// How many large sources may be in memory, for each of the two kinds. Each has up to `maximumResponseBody`
 /// bytes.
 const SOURCES: usize = 16;
+/// How many images may be in the making. The work goes on without the client, so somebody who asks for ever new
+/// addresses and leaves would fill the memory (SEC-8).
+const MOST_RUNNING: usize = 1024;
 
 /// Why there is no image.
 #[derive(Debug, Clone)]
@@ -84,9 +87,14 @@ fn shown(url: &Url) -> String {
     format!("{url}{query}")
 }
 
-/// The same for what a client asks for. A path of the app stays as it is.
+/// The same for what a client asks for, which can be a path of the app.
 fn shown_href(href: &str) -> String {
-    Url::parse(href).map_or_else(|_| href.to_owned(), |url| shown(&url))
+    if let Ok(url) = Url::parse(href) {
+        return shown(&url);
+    }
+    let end = href.find(['?', '#']).unwrap_or(href.len());
+    let query = if end < href.len() { "?..." } else { "" };
+    format!("{}{query}", &href[..end])
 }
 
 /// `isRedirectStatus`
@@ -148,12 +156,14 @@ pub fn moved(answer: &Response<Body>) -> Option<String> {
 }
 
 pub fn own_loop(href: &str) -> Failure {
+    let href = shown_href(href);
     complain(format_args!("the image {href} has too many redirects"));
     Failure::told(StatusCode::LOOP_DETECTED, OWN_ANSWER)
 }
 
 /// The app gave no answer.
 pub fn own_error(href: &str, e: &(dyn std::error::Error + 'static)) -> Failure {
+    let href = shown_href(href);
     let causes: Vec<String> = body::causes(e).map(ToString::to_string).collect();
     complain(format_args!("the image {href}: {}", causes.join(": ")));
     let text = "\"url\" parameter is valid but upstream response is invalid";
@@ -206,7 +216,7 @@ pub async fn read(
     memory: &Arc<Semaphore>,
 ) -> Result<Source, Failure> {
     let refused = |status, why: &str| {
-        complain(format_args!("the image {href} {why}"));
+        complain(format_args!("the image {} {why}", shown_href(href)));
         Err(Failure::told(status, OWN_ANSWER))
     };
     let status = answer.status();
@@ -266,8 +276,15 @@ impl Images {
         let most = settings.maximum_disk_cache_size;
         let is_kept = settings.keep && most != Some(0);
         let folder = build.join("cache/images");
+        let is_inside = cache::is_inside(build, &folder);
+        if is_kept && !is_inside {
+            let folder = folder.display();
+            complain(format_args!(
+                "{folder} is a link that leaves the build, so no image is kept"
+            ));
+        }
         Self {
-            cache: is_kept.then(|| Arc::new(Cache::new(folder, most))),
+            cache: (is_kept && is_inside).then(|| Arc::new(Cache::new(folder, most))),
             optimizer: Optimizer::new(program, settings.concurrency),
             own: Arc::new(Semaphore::new(SOURCES)),
             remote: Arc::new(Semaphore::new(SOURCES)),
@@ -432,6 +449,11 @@ impl Images {
         let mut running = self.running();
         if let Some(made) = running.get(&key) {
             return made.clone();
+        }
+        if running.len() >= MOST_RUNNING {
+            let text = "Too many images are being made".to_owned();
+            let failure = Failure::Told(StatusCode::SERVICE_UNAVAILABLE, text);
+            return watch::channel(Some(Err(failure))).1;
         }
         let (send, receive) = watch::channel(None);
         running.insert(key.clone(), receive.clone());
@@ -663,6 +685,35 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     }
 
+    #[tokio::test]
+    async fn sec_8_the_images_in_the_making_have_a_limit() {
+        let settings = serde_json::from_value(serde_json::json!({
+            "widths": [64], "formats": [], "minimumCacheTtl": 0, "domains": [], "remotePatterns": [],
+            "maximumRedirects": 0, "maximumResponseBody": 1000, "allowLocalIp": false,
+            "allowSvg": false, "contentSecurityPolicy": "", "contentDisposition": "",
+            "maxInputPixels": 0, "timeoutInSeconds": 0, "mozjpeg": true, "keep": false,
+        }));
+        let settings = settings.expect("settings");
+        let images = Images::new(settings, "", Path::new("/"), PathBuf::new());
+        let images = Arc::new(images);
+        let query = |name: &str| {
+            [("url", name), ("w", "64"), ("q", "75")].map(|(k, v)| (k.into(), v.into()))
+        };
+        let start = |name: &str| {
+            let params = images.rules.check(&query(name), "").expect("allowed");
+            let load: Load = Box::new(|| Box::pin(std::future::pending()));
+            images.start(name.into(), &params, None, load)
+        };
+        for n in 0..MOST_RUNNING {
+            assert!(start(&format!("/{n}")).borrow().is_none());
+        }
+        let refused = start("/more").borrow().clone();
+        assert!(matches!(refused, Some(Err(Failure::Told(status, _))) if status == 503));
+        // Who wants one of the others still waits for it.
+        assert!(start("/7").borrow().is_none());
+        assert_eq!(images.running().len(), MOST_RUNNING);
+    }
+
     #[test]
     fn sec_1_the_log_has_no_secret_of_an_address() {
         for (href, expected) in [
@@ -671,7 +722,8 @@ mod tests {
                 "https://a.test/x.png?...",
             ),
             ("https://a.test/x.png", "https://a.test/x.png"),
-            ("/photo.jpg?v=1", "/photo.jpg?v=1"),
+            ("/photo.jpg?sign=1", "/photo.jpg?..."),
+            ("/photo.jpg", "/photo.jpg"),
         ] {
             assert_eq!(shown_href(href), expected);
         }

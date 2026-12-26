@@ -59,6 +59,7 @@ async function prepare(dir) {
     'animated.webp': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).webp().toBuffer(),
     'animated.gif': await sharp(await Promise.all([1, 2].map(async (n) => (await photo(60 * n, 60)).resize(60, 60).png().toBuffer())), { join: { animated: true } }).gif().toBuffer(),
     'picture.svg': Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>'),
+    'paper.pdf': Buffer.from('%PDF-1.6\n<svg width="100" height="100"/>'),
     'app.ico': Buffer.concat([Buffer.from([0, 0, 1, 0]), Buffer.alloc(60)]),
     'picture.bmp': Buffer.concat([Buffer.from('BM'), Buffer.alloc(60)]),
     'text.txt': Buffer.from('hello'),
@@ -275,7 +276,7 @@ test('CAC-7 what is not optimized comes as it is', { skip }, async (t) => {
 
 test('CAC-7 what is refused', { skip }, async (t) => {
   const paths = [
-    image('/text.txt'), image('/none.png'), image('/_next/image'), image('/photo.jpg', { w: 7 }), image('/photo.jpg', { q: 7 }), '/_next/image', '/_next/image?url=/photo.jpg', image('ftp://a.test/a'),
+    image('/text.txt'), image('/paper.pdf'), image('/none.png'), image('/_next/image'), image('/photo.jpg', { w: 7 }), image('/photo.jpg', { q: 7 }), '/_next/image', '/_next/image?url=/photo.jpg', image('ftp://a.test/a'),
     ...['text', 'empty', 'missing', 'broken', 'throws', 'relative', 'protocol', 'self', 'loop', 'blank'].map((kind) => image(`/img/${kind}`)),
     ...['large', 'empty', 'gone', 'teapot', 'page', 'loop', 'scheme', 'nowhere', 'blank', 'hop4', 'many', 'bomb', 'cut', 'junk', 'window'].map((name) => image(`${base}/ok/${name}.jpg`)),
     image(`${base}/other/photo.jpg`), image('http://no-such-host.invalid/a.png'), image('http://localhost:1/a.png'),
@@ -361,8 +362,10 @@ test('CAC-7 images that the app makes', { skip }, async () => {
 
 test('CAC-7 an image of the app is for everybody, as in next start', { skip }, async () => {
   for (const server of apps.open.servers) {
-    const ask = (localAddress) => fetchRaw(server, image('/img/visitor'), { localAddress });
+    const ask = (localAddress, name = '') => fetchRaw(server, image(`/img/visitor${name}`), { localAddress });
     const [first, second] = [await ask('127.0.0.1'), await ask('127.0.0.2')];
+    // The second one alone would get another picture.
+    assert.ok(!(await ask('127.0.0.2', '?alone')).raw.equals(first.raw));
     assert.deepEqual([first, second].map((r) => r.headers['x-nextjs-cache'][0]), ['MISS', 'HIT']);
     assert.ok(second.raw.equals(first.raw));
     assert.match(second.headers['cache-control'][0], /^public/);
@@ -414,6 +417,7 @@ async function maker(server) {
   for (const end = Date.now() + 10_000; Date.now() < end; ) {
     const pid = await new Promise((resolve) => execFile('pgrep', ['-P', String(server.child.pid), '-f', 'optimize-image'], (_, out) => resolve(out.trim().split('\n')[0])));
     if (pid) return Number(pid);
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
   throw new Error(`no process makes an image:\n${server.log}`);
 }
@@ -494,8 +498,17 @@ test('CAC-7 an old image comes at once, and a new one is made', { skip, timeout:
   const path = image(`${base}/ok/changes.jpg`);
   const asked = () => remote.seen.filter(([url]) => url === '/ok/changes.jpg').length;
   const get = async () => (await fetchRaw(server, path)).headers;
-  const until = async (count) => { while (asked() < count) await new Promise((resolve) => setTimeout(resolve, 20)); };
-  const fresh = async () => { for (;;) { const headers = await get(); if (headers['x-nextjs-cache'][0] === 'HIT') return headers; await new Promise((resolve) => setTimeout(resolve, 20)); } };
+  /** Waits, but not for ever: the timeout of a test does not end its loops. */
+  const wait = async (look) => {
+    for (const end = Date.now() + 8000; Date.now() < end; ) {
+      const found = await look();
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('it never came');
+  };
+  const until = (count) => wait(() => asked() >= count);
+  const fresh = () => wait(async () => { const headers = await get(); return headers['x-nextjs-cache'][0] === 'HIT' && headers; });
   const first = await get();
   assert.equal(first['x-nextjs-cache'][0], 'MISS');
   const start = asked();

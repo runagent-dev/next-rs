@@ -71,7 +71,9 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
   says 500 to both.
 - When the app sends no headers for an image within 5 minutes, everybody who waits gets an error, and the next
   request tries again. In `next start` that image is blocked until a restart.
-- The log leaves out the query and the password of an address of another server: they can be secrets.
+- The log leaves out the query and the password of an address: they can be secrets.
+- At most 1024 images can be in the making. More get the answer 503. `next start` has no limit.
+- When `.next-rs/cache/images` is a link that leaves the build, no image is kept (SEC-4), and the log says so.
 - `images.customCacheHandler` has no effect; the build says so.
 - `experimental.imgOptSafeMode` only leaves out AVIF, as it does in Next.js. Its other encoder does not
   exist here.
@@ -90,6 +92,8 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
 - **An image that the app makes is for everybody, as in `next start`.** The app gets no cookie and no
   authorization, but it gets the address of the visitor who came first. `private` and `no-store` of the source do
   not count. An app must not make images for one visitor behind `next/image`.
+- `maximumDiskCacheSize` is a limit for each server. Servers that share a folder can use more together: each
+  counts what it wrote or read itself, and what was there when it started.
 - A kept image is read into memory for each request, as in `next start`.
 - WebP, AVIF, interlaced PNG and progressive JPEG are decoded whole. A file of 38 bytes that says it has
   268 million pixels, the limit of Next.js, needs 1.8 GB for some seconds, and sharp 0.2 GB.

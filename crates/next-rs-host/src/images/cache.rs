@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -112,7 +113,11 @@ impl Cache {
     pub async fn get(self: &Arc<Self>, name: &str) -> Option<Entry> {
         let (cache, name) = (Arc::clone(self), name.to_owned());
         let read = move || {
-            let data = fs::read(cache.folder.join(&name)).ok()?;
+            let mut data = vec![];
+            open(&cache.folder.join(&name))
+                .ok()?
+                .read_to_end(&mut data)
+                .ok()?;
             let size = data.len() as u64;
             let entry = parse(data)?;
             // Another server with the same folder can have made it.
@@ -142,7 +147,7 @@ impl Cache {
         let count = self.count.fetch_add(1, Ordering::Relaxed);
         let part = format!("{name}-{}-{count}{PART}", std::process::id());
         let part = self.folder.join(part);
-        let written = fs::File::create(&part)
+        let written = fs::File::create_new(&part)
             .and_then(|mut file| {
                 file.write_all(&head)?;
                 file.write_all(&entry.body)
@@ -178,14 +183,18 @@ impl Cache {
             let (Ok(name), Ok(meta)) = (file.file_name().into_string(), file.metadata()) else {
                 continue;
             };
+            // The rest belongs to somebody else, and stays.
+            if !is_ours(&name) || !meta.is_file() {
+                continue;
+            }
             if name.ends_with(PART) {
                 let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
-                if is_ours(&name) && age.is_some_and(|age| age > ABANDONED) {
+                if age.is_some_and(|age| age > ABANDONED) {
                     let _ = fs::remove_file(file.path());
                 }
             } else if let Some(head) = read_head(&file.path()) {
                 found.push((head.expire_at, name, meta.len()));
-            } else if is_ours(&name) {
+            } else {
                 let _ = fs::remove_file(file.path());
             }
         }
@@ -200,8 +209,7 @@ impl Cache {
     }
 }
 
-/// Whether a file has a name that we give: a SHA-256 in Base64 for URLs, and for a part more after it. Anything
-/// else in the folder belongs to somebody else, and stays.
+/// Whether a file has a name that we give: a SHA-256 in Base64 for URLs, and for a part more after it.
 fn is_ours(name: &str) -> bool {
     const LENGTH: usize = 43;
     let is_letter = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
@@ -219,11 +227,31 @@ fn half_of_free(folder: &Path) -> u64 {
     known.map_or(0, |disk| disk.f_bavail.saturating_mul(disk.f_frsize) / 2)
 }
 
+/// Opens an image. A link could lead out of the build (SEC-4).
+fn open(path: &Path) -> io::Result<fs::File> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let flags = i32::try_from(flags.bits()).map_err(io::Error::other)?;
+    fs::File::options()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+/// Whether `folder`, which may not exist yet, is in `build` also after all links (SEC-4).
+pub fn is_inside(build: &Path, folder: &Path) -> bool {
+    let real = folder.ancestors().find_map(|dir| dir.canonicalize().ok());
+    let build = build.canonicalize();
+    real.is_some_and(|real| build.is_ok_and(|build| real.starts_with(build)))
+}
+
 fn read_head(path: &Path) -> Option<Head> {
     let mut start = Vec::with_capacity(4096);
     // The ETag of another server is in it, so there is no exact limit.
-    let file = fs::File::open(path).ok()?;
-    file.take(64 * 1024).read_to_end(&mut start).ok()?;
+    open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut start)
+        .ok()?;
     let end = start.iter().position(|b| *b == b'\n')?;
     serde_json::from_slice(&start[..end]).ok()
 }
@@ -254,11 +282,19 @@ mod tests {
         }
     }
 
+    /// A name in the form of ours.
+    fn long(name: &str) -> String {
+        format!("{name:_<43}")
+    }
+
     fn names(folder: &Path) -> Vec<String> {
         let files = fs::read_dir(folder).expect("folder").flatten();
         let names = files.filter_map(|f| f.file_name().into_string().ok());
         let mut names: Vec<String> = names.collect();
         names.sort();
+        for name in &mut names {
+            name.truncate(name.trim_end_matches('_').len());
+        }
         names
     }
 
@@ -267,13 +303,16 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let open = || Arc::new(Cache::new(folder.path().join("a/b"), None));
         let cache = open();
-        assert!(cache.get("x").await.is_none());
-        cache.set("x", entry(3, now() + 9000)).await.expect("saved");
-        let found = open().get("x").await.expect("found");
+        assert!(cache.get(&long("x")).await.is_none());
+        cache
+            .set(&long("x"), entry(3, now() + 9000))
+            .await
+            .expect("saved");
+        let found = open().get(&long("x")).await.expect("found");
         assert_eq!((&found.body[..], found.is_stale()), (&b"\n\n\n"[..], false));
         assert_eq!(found.head, entry(3, found.head.expire_at).head);
-        open().set("x", entry(4, 1)).await.expect("saved");
-        assert!(cache.get("x").await.expect("found").is_stale());
+        open().set(&long("x"), entry(4, 1)).await.expect("saved");
+        assert!(cache.get(&long("x")).await.expect("found").is_stale());
         assert_eq!(names(&folder.path().join("a/b")), ["x"]);
     }
 
@@ -285,17 +324,17 @@ mod tests {
         let cache = open();
         for (i, name) in ["a", "b", "c"].iter().enumerate() {
             let entry = entry(1000, i64::try_from(i).expect("small"));
-            cache.set(name, entry).await.expect("saved");
+            cache.set(&long(name), entry).await.expect("saved");
         }
-        assert!(cache.get("a").await.is_some());
-        cache.set("d", entry(1000, 9)).await.expect("saved");
+        assert!(cache.get(&long("a")).await.is_some());
+        cache.set(&long("d"), entry(1000, 9)).await.expect("saved");
         assert_eq!(names(folder.path()), ["a", "c", "d"]);
         // A server that starts knows only which expires first.
         fs::write(folder.path().join("B".repeat(43)), "x").expect("file");
         let cache = open();
-        cache.set("e", entry(1000, 9)).await.expect("saved");
+        cache.set(&long("e"), entry(1000, 9)).await.expect("saved");
         assert_eq!(names(folder.path()), ["c", "d", "e"]);
-        assert!(cache.set("f", entry(30_000, 9)).await.is_err());
+        assert!(cache.set(&long("f"), entry(30_000, 9)).await.is_err());
         assert_eq!(names(folder.path()), ["c", "d", "e"]);
     }
 
@@ -304,12 +343,15 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let open = || Arc::new(Cache::new(folder.path().to_owned(), Some(21_000)));
         let (ours, theirs) = (open(), open());
-        ours.set("a", entry(1000, 9)).await.expect("saved");
+        ours.set(&long("a"), entry(1000, 9)).await.expect("saved");
         for name in ["b", "c"] {
-            theirs.set(name, entry(1000, 9)).await.expect("saved");
-            assert!(ours.get(name).await.is_some());
+            theirs
+                .set(&long(name), entry(1000, 9))
+                .await
+                .expect("saved");
+            assert!(ours.get(&long(name)).await.is_some());
         }
-        ours.set("d", entry(1000, 9)).await.expect("saved");
+        ours.set(&long("d"), entry(1000, 9)).await.expect("saved");
         assert_eq!(names(folder.path()), ["b", "c", "d"]);
     }
 
@@ -322,8 +364,28 @@ mod tests {
             let file = fs::File::create(folder.path().join(name)).expect("file");
             file.set_modified(long_ago).expect("a time");
         }
-        let cache = Arc::new(Cache::new(folder.path().to_owned(), None));
-        cache.set("x", entry(3, 9)).await.expect("saved");
-        assert_eq!(names(folder.path()), ["movie.part", "notes.txt", "x"]);
+        // Also one that looks like an image, when there is no room, and a link with one of our names.
+        fs::write(folder.path().join("link.txt"), "secret").expect("file");
+        let link = folder.path().join(long("l"));
+        std::os::unix::fs::symlink(folder.path().join("link.txt"), link).expect("a link");
+        let cache = || Arc::new(Cache::new(folder.path().to_owned(), Some(6000)));
+        cache().set(&long("y"), entry(3, 9)).await.expect("saved");
+        let copy = folder.path().join("copy.bin");
+        fs::rename(folder.path().join(long("y")), copy).expect("a copy");
+        cache().set(&long("x"), entry(3, 9)).await.expect("saved");
+        let expected = ["copy.bin", "l", "link.txt", "movie.part", "notes.txt", "x"];
+        assert_eq!(names(folder.path()), expected);
+        assert!(open(&folder.path().join(long("l"))).is_err());
+    }
+
+    #[test]
+    fn sec_4_no_images_outside_of_the_build() {
+        let (build, other) = (tempfile::tempdir(), tempfile::tempdir());
+        let (build, other) = (build.expect("folder"), other.expect("folder"));
+        let folder = build.path().join("cache/images");
+        assert!(is_inside(build.path(), &folder));
+        fs::create_dir(build.path().join("cache")).expect("folder");
+        std::os::unix::fs::symlink(other.path(), &folder).expect("a link");
+        assert!(!is_inside(build.path(), &folder));
     }
 }

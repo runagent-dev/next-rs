@@ -68,7 +68,12 @@ pub async fn fetch(
             };
             let most = settings.maximum_response_body;
             let (parts, body) = response.into_parts();
-            let (body, permit, deadline) = match collect(body, most, memory, deadline).await {
+            // The limit is for the image. Its encoded form can be a little larger.
+            let encoded = match codings[..] {
+                [] => most,
+                _ => most.saturating_add(most / 8 + 64 * 1024),
+            };
+            let (body, permit, deadline) = match collect(body, encoded, memory, deadline).await {
                 Ok(collected) => collected,
                 Err(Unread::TooLarge) => {
                     return refused(StatusCode::PAYLOAD_TOO_LARGE, "is too large");
@@ -84,17 +89,21 @@ pub async fn fetch(
             };
             let deadline = deadline + start.elapsed();
             let until = deadline.into_std();
-            let decoding = spawn_blocking(move || decode(body, &codings, most, until));
-            let body = match timeout_at(deadline, decoding).await.map_err(|_| late())?? {
-                Ok(body) => body,
-                Err(BadBody::TooLarge) => {
-                    return refused(StatusCode::PAYLOAD_TOO_LARGE, "is too large");
-                }
-                Err(BadBody::Broken(e)) if e.kind() == io::ErrorKind::TimedOut => {
-                    return Err(late());
-                }
-                Err(BadBody::Broken(e)) => return Err(e.into()),
-            };
+            let decoding = spawn_blocking(move || {
+                // The right stays with the memory, also when nobody waits for this any more.
+                decode(body, &codings, most, until).map(|body| (body, permit))
+            });
+            let (body, permit) =
+                match timeout_at(deadline, decoding).await.map_err(|_| late())?? {
+                    Ok(done) => done,
+                    Err(BadBody::TooLarge) => {
+                        return refused(StatusCode::PAYLOAD_TOO_LARGE, "is too large");
+                    }
+                    Err(BadBody::Broken(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                        return Err(late());
+                    }
+                    Err(BadBody::Broken(e)) => return Err(e.into()),
+                };
             if body.is_empty() {
                 return refused(StatusCode::BAD_REQUEST, "is empty");
             }
@@ -301,8 +310,7 @@ mod tests {
         .expect("settings")
     }
 
-    /// Gets a small body, while nobody may keep another large image in memory.
-    async fn is_waiting(encoding: &str, body: Vec<u8>) -> bool {
+    async fn get(encoding: &str, body: Vec<u8>, permits: usize) -> Result<Source, Failure> {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let port = listener.local_addr().expect("an address").port();
         let head = format!(
@@ -314,20 +322,39 @@ mod tests {
             let _ = stream.read(&mut [0; 4096]).await;
             let _ = stream.write_all(&[head.as_bytes(), &body].concat()).await;
         });
-        let (memory, settings) = (Arc::new(Semaphore::new(0)), settings());
+        let (memory, settings) = (Arc::new(Semaphore::new(permits)), settings());
         let href = format!("http://127.0.0.1:{port}/");
-        let got = fetch(&href, &settings, 0, &memory);
-        let got = tokio::time::timeout(Duration::from_secs(1), got).await;
+        fetch(&href, &settings, 0, &memory).await
+    }
+
+    fn gzip(data: &[u8], level: Compression) -> Vec<u8> {
+        let mut gzip = GzEncoder::new(vec![], level);
+        gzip.write_all(data).expect("bytes");
+        gzip.finish().expect("bytes")
+    }
+
+    const GZIP: &str = "content-encoding: gzip\r\n";
+
+    #[tokio::test]
+    async fn sec_7_the_limit_of_bytes_is_for_the_decoded_image() {
+        for (size, is_allowed) in [(1_000_000, true), (1_000_001, false)] {
+            let body = gzip(&vec![7; size], Compression::none());
+            assert!(body.len() > 1_000_000);
+            assert_eq!(get(GZIP, body, 1).await.is_ok(), is_allowed, "{size}");
+        }
+    }
+
+    /// Gets a small body, while nobody may keep another large image in memory.
+    async fn is_waiting(encoding: &str, body: Vec<u8>) -> bool {
+        let got = tokio::time::timeout(Duration::from_secs(1), get(encoding, body, 0)).await;
         got.map(|got| got.map(|_| ()).expect("an image")).is_err()
     }
 
     #[tokio::test]
     async fn sec_7_a_small_body_that_grows_needs_the_right_to_use_memory() {
         assert!(!is_waiting("", vec![1; 1000]).await);
-        let mut gzip = GzEncoder::new(vec![], Compression::best());
-        gzip.write_all(&vec![0; 900_000]).expect("bytes");
-        let body = gzip.finish().expect("bytes");
+        let body = gzip(&vec![0; 900_000], Compression::best());
         assert!(body.len() < 2000);
-        assert!(is_waiting("content-encoding: gzip\r\n", body).await);
+        assert!(is_waiting(GZIP, body).await);
     }
 }

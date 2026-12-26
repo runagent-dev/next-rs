@@ -89,7 +89,7 @@ impl Optimizer {
                 limit.as_secs(),
                 used.as_secs()
             ),
-            is_short: used < limit / 2,
+            is_short: is_busy(used, limit),
         })
     }
 
@@ -108,6 +108,11 @@ impl Optimizer {
             .kill_on_drop(true)
             .spawn()
     }
+}
+
+/// Whether the machine had little time for a process that did not end in `limit`.
+fn is_busy(used: Duration, limit: Duration) -> bool {
+    used < limit / 2
 }
 
 /// How much processor time a process has used, where `/proc` says it.
@@ -171,32 +176,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cac_7_a_slow_image_is_not_the_fault_of_the_machine() {
+    async fn cac_7_an_image_without_processor_time_is_tried_again() {
         let folder = tempfile::tempdir().expect("folder");
+        let program = folder.path().join("program");
         // `exec`, so that the end of the process ends all of it.
-        for (script, is_short) in [("while :; do :; done", false), ("exec sleep 60", true)] {
-            let program = folder.path().join("program");
-            std::fs::write(
-                &program,
-                format!("#!/bin/sh\nPATH=/bin:/usr/bin\n{script}\n"),
-            )
-            .expect("a file");
-            let rights = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(&program, rights).expect("a program");
-            let job = Job {
-                from: Format::Png,
-                to: Format::Webp,
-                width: 64,
-                quality: 75,
-                max_input_pixels: 0,
-                mozjpeg: true,
-                seconds: 1,
-                threads: 8,
-            };
-            let optimizer = Optimizer::new(program, None);
-            let failed = optimizer.run(Bytes::from_static(b"x"), &job).await;
-            let failed = failed.expect_err("too slow");
-            assert_eq!(failed.is_short, is_short, "{script}: {failed}");
-        }
+        std::fs::write(&program, "#!/bin/sh\nPATH=/bin:/usr/bin\nexec sleep 60\n").expect("a file");
+        let rights = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&program, rights).expect("a program");
+        let job = Job {
+            from: Format::Png,
+            to: Format::Webp,
+            width: 64,
+            quality: 75,
+            max_input_pixels: 0,
+            mozjpeg: true,
+            seconds: 1,
+            threads: 8,
+        };
+        let optimizer = Optimizer::new(program, None);
+        let failed = optimizer.run(Bytes::from_static(b"x"), &job).await;
+        assert!(failed.expect_err("too slow").is_short);
+    }
+
+    #[test]
+    fn cac_7_a_slow_image_is_not_the_fault_of_the_machine() {
+        let seconds = Duration::from_secs;
+        assert!(is_busy(seconds(1), seconds(28)));
+        assert!(!is_busy(seconds(27), seconds(28)));
+        // The time comes from the system, and grows with the work.
+        let used = || processor_time(std::process::id()).expect("a time");
+        let start = used();
+        while used() < start + Duration::from_millis(50) {}
     }
 }

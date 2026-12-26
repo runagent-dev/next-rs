@@ -32,7 +32,7 @@ const kinds = {
   // What reaches the app.
   headers: (request) => (request.headers.get('cookie') || request.headers.get('authorization') ? new Response('private', { status: 418 }) : new Response(photo())),
   // Another image for each address.
-  visitor: (request) => new Response(new Uint8Array([...photo(), ...Buffer.from(String(request.headers.get('x-forwarded-for')))]), { headers: { 'cache-control': 'private, no-store' } }),
+  visitor: (request) => new Response(request.headers.get('x-forwarded-for') === '127.0.0.2' ? readFileSync(join(process.cwd(), 'public/small.png')) : photo(), { headers: { 'cache-control': 'private, no-store' } }),
   // Each answer is another image.
   count: () => new Response(new Uint8Array([...photo(), ++count])),
   counted: () => Response.json(count),

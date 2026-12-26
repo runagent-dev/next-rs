@@ -112,6 +112,7 @@ fn is_other(bytes: &[u8]) -> bool {
             .get(4..6)
             .is_some_and(|count| count.iter().any(|b| *b != 0));
     is_cursor
+        || bytes.starts_with(b"%PDF-")
         || bytes.starts_with(b"DDS ")
         || bytes.starts_with(&[0xff, 0x4f, 0xff, 0x51])
         || bytes.starts_with(b"8BPS")

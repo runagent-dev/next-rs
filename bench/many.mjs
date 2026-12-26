@@ -192,7 +192,8 @@ if (command === 'report' && file) {
       for (const system of order(Object.keys(SYSTEMS), run)) {
         const load = loadavg()[0];
         slice = `nextrsbench${process.pid}n${results.length}.slice`;
-        const result = { run, system, load, ...(await SYSTEMS[system](apps, dirs, folder)) };
+        const measured = await SYSTEMS[system](apps, dirs, folder).finally(() => scopes && exec('systemctl', ['--user', 'stop', slice]));
+        const result = { run, system, load, ...measured };
         results.push(result);
         console.error(`${run + 1}/${runs} ${system}: ${Math.round(result.active)} MiB active${result.asleep ? `, ${result.asleep.toFixed(1)} MiB asleep, p95 wake ${Math.round(percentile(result.wakes, 95))} ms` : ''}, ${result.errors} errors`);
       }

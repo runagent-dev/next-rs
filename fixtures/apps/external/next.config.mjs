@@ -14,5 +14,5 @@ export default {
     afterFiles: [],
     fallback: [{ source: '/:path*', destination: `${to}/fallback/:path*` }],
   }),
-  experimental: { proxyTimeout: 700 },
+  experimental: { proxyTimeout: Number(process.env.SILENCE ?? 30_000) },
 };

@@ -23,7 +23,7 @@ const upstream = createServer(async (req, res) => {
     res.setHeader('content-type', 'text/plain');
     for (const part of ['one ', 'two ', 'three']) {
       res.write(part);
-      await sleep(300);
+      await sleep(600);
     }
     return res.end();
   }
@@ -61,7 +61,7 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     const paths = [
       '/up/a/b', '/up/a/b?x=1&x=2&y=%20z&e=', '/up', '/up/', '/up/caf%C3%A9', '/up/a%2Fb', '/up/a%20b?q=caf%C3%A9+x&r=%26', '/up/%ff',
       '/user/7', '/user/7?id=8&z=1', '/user/a%26b', '/fixed/1', '/fixed/1/2/3?b=9', '/has?name=ann', '/has?name=a%2Fb', '/has?name=..',
-      '/nothing', '/nothing/here?a=1', '/up/moved', '/up/gone', '/up/none', '/up/gzip', '/nowhere', '/up/close', '/up/never', '/_next/static/nope.js',
+      '/nothing', '/nothing/here?a=1', '/up/moved', '/up/gone', '/up/none', '/up/gzip', '/nowhere', '/up/close', '/_next/static/nope.js',
     ];
     await compare(t, app, servers, [
       ...paths.map((path) => ['GET', path]),
@@ -76,13 +76,18 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     ]);
   });
 
-  test('RTE-5 RTE-6 an answer streams, and only silence is too long', { skip }, async () => {
+  test('RTE-5 RTE-6 an answer streams, and only silence is too long', { skip }, async (t) => {
+    const short = { ...env, SILENCE: '1200' };
+    const dir = await build('fixtures/apps/external', { env: short });
+    const both = await Promise.all([nextStart(dir, { hostname, env: short }), nextRs(dir, { hostname, env: short })]);
+    const server = both[1];
     const chunks = [];
     // It takes longer than `proxyTimeout`.
-    const { status } = await fetchRaw(servers[1], '/up/parts', { onChunk: (chunk) => chunks.push(chunk) });
+    const { status } = await fetchRaw(server, '/up/parts', { onChunk: (chunk) => chunks.push(chunk) });
     assert.deepEqual([status, chunks], [200, ['one ', 'two ', 'three']]);
     const start = Date.now();
-    assert.deepEqual([(await fetchRaw(servers[1], '/up/never')).status, Date.now() - start < 5000], [500, true]);
+    assert.deepEqual([(await fetchRaw(server, '/up/never')).status, Date.now() - start < 5000], [500, true]);
+    await compare(t, dir, both, [['GET', '/up/never']]);
   });
 
   test('SEC-3 RTE-6 a client cannot say where it comes from', { skip }, async () => {

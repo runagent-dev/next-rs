@@ -2,6 +2,7 @@
 //! have is an error, so that nobody relies on one that does nothing.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -103,7 +104,7 @@ struct Defaults {
     runtime: Option<PathBuf>,
     memory_profile: Option<Profile>,
     max_heap: Option<Mebibytes>,
-    queue_limit: Option<usize>,
+    queue_limit: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,7 +121,7 @@ struct AppTable {
     runtime: Option<PathBuf>,
     memory_profile: Option<Profile>,
     max_heap: Option<Mebibytes>,
-    queue_limit: Option<usize>,
+    queue_limit: Option<NonZeroUsize>,
 }
 
 /// The whole file, checked and with the defaults in each app.
@@ -228,7 +229,10 @@ fn check(app: AppTable, defaults: &Defaults, folder: &Path) -> Result<App, Strin
         },
         memory_profile: profile.unwrap_or(Profile::Balanced),
         max_heap: max_heap.map_or(2048, |size| size.0),
-        queue_limit: app.queue_limit.or(defaults.queue_limit).unwrap_or(256),
+        queue_limit: app
+            .queue_limit
+            .or(defaults.queue_limit)
+            .map_or(256, usize::from),
         name: app.name,
     })
 }
@@ -332,6 +336,7 @@ mod tests {
             ),
             ("queue_limit = 7", "max_workers = 2", "max_workers"),
             ("[defaults]", "[cache]", "cache"),
+            ("queue_limit = 7", "queue_limit = 0", "nonzero"),
             (
                 "name = \"jobs\"",
                 "name = \"shop\"",

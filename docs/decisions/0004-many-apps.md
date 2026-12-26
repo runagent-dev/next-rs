@@ -8,7 +8,7 @@ Date: 2026-12-26. Status: accepted for Phase 2. Requirements: APP-1 to APP-4, AP
 
 Next.js also sends requests to the app itself: `res.revalidate()` and the redirect of a Server Action go to
 `__NEXT_PRIVATE_ORIGIN`. Apps do the same with `http://localhost:${PORT}`. At the public address such a request
-does not name an app. So each app gets a second listener, at `127.0.0.1` and a free port, where only it answers.
+does not name an app. So each app gets a second listener, at `127.0.0.1` (and `::1`) and a free port, where only it answers.
 `PORT` and `request.url` in the app have that port. For the app this is as `next start` behind a proxy.
 
 - An app that calls `http://localhost:3000` with a fixed port gets 404. It has to use `PORT` or its public URL.

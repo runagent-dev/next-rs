@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
@@ -59,6 +59,10 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.ok(answers.every((a) => a.file !== 'of-the-server'));
     // The app finds itself at an address of its own, as if it were alone.
     assert.equal(new Set(answers.map((a) => a.port)).size, 20);
+    // Some systems find `localhost` at ::1 first.
+    if (Object.values(networkInterfaces()).flat().some((n) => n.address === '::1')) {
+      for (const { port, secret } of answers.slice(1, 3)) assert.equal((await (await fetch(`http://[::1]:${port}/api/env`)).json()).secret, secret);
+    }
     // What one app revalidates stays as it was in the others.
     const page = '/big/1';
     const old = (await get(server, 'app0', page)).body;

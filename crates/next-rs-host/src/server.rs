@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::error::Error;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,8 +195,14 @@ impl Connections {
 /// An address of its own for each app of many, only for this machine. Next.js sends requests to the
 /// app itself (`__NEXT_PRIVATE_ORIGIN`), and so do apps, to `localhost` and `PORT`. At the address of
 /// the server such a request does not name the app.
-async fn own_listener() -> io::Result<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+///
+/// The second listener has the same port at `::1`, where some systems find `localhost` first. Without IPv6, or
+/// when another program has that port there, the first is enough.
+async fn own_listeners() -> io::Result<(TcpListener, Option<TcpListener>)> {
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = first.local_addr()?.port();
+    let second = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await;
+    Ok((first, second.ok()))
 }
 
 /// Serves the apps until SIGTERM or SIGINT, then finishes the open requests. Gives the exit code.
@@ -238,7 +244,7 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
         abort: CancellationToken::new(),
     };
     // Dropping them closes the listeners.
-    let (mut public, mut own_listeners) = (JoinSet::new(), JoinSet::new());
+    let (mut public, mut own_tasks) = (JoinSet::new(), JoinSet::new());
     let own_connections = Connections {
         graceful: None,
         abort: CancellationToken::new(),
@@ -249,11 +255,11 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
     for app in apps {
         let name = Arc::clone(&app.worker.name);
         let own = match app.hosts {
-            Some(_) => Some(own_listener().await?),
+            Some(_) => Some(own_listeners().await?),
             None => None,
         };
         let own_port = match &own {
-            Some(own) => own.local_addr()?.port(),
+            Some((own, _)) => own.local_addr()?.port(),
             None => address.port(),
         };
         let site = Site::new(
@@ -274,9 +280,13 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
             )
         })?;
         let site = Arc::new(site);
-        if let Some(own) = own {
+        for listener in own
+            .into_iter()
+            .flat_map(|(v4, v6)| [Some(v4), v6])
+            .flatten()
+        {
             let to = To::One(Arc::clone(&site));
-            own_listeners.spawn(own_connections.clone().accept(own, to));
+            own_tasks.spawn(own_connections.clone().accept(listener, to));
         }
         sites.push(site);
     }
@@ -306,7 +316,7 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
     let deadline = deadline.max(Instant::now() + LAST_CALL);
     let own = apps.stop(deadline).await;
     // No worker is left that could ask.
-    drop(own_listeners);
+    drop(own_tasks);
     own_connections.abort.cancel();
     drop(admin);
     Ok(own.unwrap_or(code))

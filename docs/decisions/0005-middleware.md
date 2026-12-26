@@ -69,7 +69,8 @@ as in `next start`. Files keep their address.
   sets none. `next start` drops it then.
 - The certificate of another server must come from an authority. A server that uses the certificate of the authority
   itself, as `openssl req -x509` makes it, does not work, also not with `NODE_EXTRA_CA_CERTS`.
-- `/en/_next/data/<build>/a.json`, which no client router asks for, gives data in `next start` and 404 here.
+- With `i18n`, `/en/_next/data/<build>/a.json`, which no client router asks for, can give the page `/a` in `next start`.
+  We answer 404.
 - A `content-type` that middleware sets does not change the type of a prerendered page. In `next start` it does.
 - A rewrite to `/a?q=:path*` whose `:path*` is absent gives the page `q=` here, and the text `:path*` in `next start`.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
@@ -79,5 +80,10 @@ as in `next start`. Files keep their address.
   that it uses.
 - With `-H 127.0.0.1`, `next start` does not know itself by the name `localhost` that middleware sees. It sends itself
   a request for each rewrite, and middleware runs again. We rewrite in place.
-- When middleware rewrites to a path that nobody can decode, such as `/en/%2`, `next start` answers 500. We answer 400.
+- When middleware rewrites to a path that nobody can decode, and an intercepting route could match it, `next start`
+  answers 500. We answer 400, as both do for other routes.
+- Middleware sees `x-forwarded-*` of a client only when the client is a trusted proxy (`--trusted-proxy`, SEC-3).
+  `next start` believes everybody.
+- The app does not see `x-invoke-path`, `x-invoke-query` and `x-invoke-output` of a client. Older versions of Next.js
+  took orders from them.
 - Of a body that is too long, `next start` drops the whole chunk that goes over the limit. We keep what fits.

@@ -152,6 +152,9 @@ async function render404(req, res) {
 
 const NO_STORE = 'private, no-cache, no-store, max-age=0, must-revalidate';
 
+/** As `DecodeError` of Next.js: a rewrite led to a path that nobody can decode. */
+class NotDecodable extends Error {}
+
 function isReadable(url) {
   try {
     decodeURIComponent(url.split('?', 1)[0]);
@@ -167,7 +170,7 @@ async function renderError(thrown, req, res, ofMiddleware) {
   const { run } = manifest.error;
   const own = ofLocale(req)?.ownError ?? manifest.error.own;
   // A path that is not UTF-8 is an error of the client (`DecodeError`), whatever page it names.
-  const isOurs = isReadable(req.url);
+  const isOurs = !(thrown instanceof NotDecodable) && isReadable(req.url);
   res.statusCode = isOurs ? 500 : 400;
   if (!isOurs) {
     res.removeHeader('vary');
@@ -285,7 +288,8 @@ function dropHeader(req, name) {
   // Node makes this object from `rawHeaders` on first use, and expects the full list then.
   delete req.headersDistinct[name];
   // Names and values take turns, and a value of the client can be the same text.
-  req.rawHeaders.splice(req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text.toLowerCase() === name), 2);
+  const at = req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text.toLowerCase() === name);
+  if (at >= 0) req.rawHeaders.splice(at, 2);
 }
 
 /** Takes our message out of the request, so that the app never sees it. */
@@ -304,7 +308,9 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
     if (status) res.statusCode = status;
-    for (const [name, value] of headers) res.appendHeader(name, value);
+    // `false`: the server cannot decode them. `next start` finds that out before it sets any header.
+    const isDecoded = params !== false;
+    if (isDecoded) for (const [name, value] of headers) res.appendHeader(name, value);
     if (keeps) keepCookies(res, headers);
     // What the server of Next.js passes to a handler (`handleRequest` in server/base-server.ts).
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
@@ -312,8 +318,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     metas.set(req, meta);
     ofMiddleware = Boolean(middleware);
     if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
-    // The server says that it cannot decode a parameter.
-    if (params === false) throw new Error('Failed to decode a parameter of the path');
+    if (!isDecoded) throw new NotDecodable('Failed to decode a parameter of the path');
     await invoke(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
   } catch (error) {
     console.error(error);

@@ -81,6 +81,8 @@ const requests = [
     ['GET', `/static?do=status&to=${encodeURIComponent(to.replace(/other|3$/, '9'))}`],
   ]),
   ['POST', '/any?do=rewrite&to=%2Fapi%2Fecho', text, 'sent on'],
+  // To a path that nobody can decode.
+  ...['/old/%2', '/blog/%2', '/legacy/%2'].flatMap((to) => [['GET', to], ['GET', `/any?do=rewrite&to=${encodeURIComponent(to)}`]]),
   ...['/', '/static', '/dash', '/hi.txt', '/legacy', '/old/1', '/api/echo', '/nope'].map((path) => ['GET', path, as('status')]),
   // The client of the App Router.
   ...['/static', '/dash', '/blog/built', '/nope'].map((path) => ['GET', `${path}?_rsc`, rsc]),

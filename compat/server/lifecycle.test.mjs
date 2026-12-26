@@ -283,12 +283,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
       const codes = await Promise.all([nextStart(dir), nextRs(dir)].map(async (starting) => {
         const server = await starting;
         await fetchRaw(server, `/api/on-signal?clean=${clean}`, { method: 'POST' });
-        let first;
-        const started = new Promise((resolve) => (first = resolve));
-        const slow = fetchRaw(server, '/slow', { onChunk: () => first() }).catch(() => {});
-        await started;
+        // It never ends, so only the app can end the server before the drain timeout. A slow one can be over
+        // before the app is clean, and then `next start` decides.
+        const open = fetchRaw(server, '/api/hang').catch(() => {});
+        while (!(await fetchRaw(server, '/api/hang?state')).body.includes('waiting')) await pause(20);
         const exit = await server.stop();
-        await slow;
+        await open;
         log += `${server.log}\n`;
         return exit;
       }));

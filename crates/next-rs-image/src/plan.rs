@@ -83,6 +83,22 @@ fn has_too_many_chunks(bytes: &[u8]) -> bool {
 pub const COMMAND: &str = "optimize-image";
 
 impl Job {
+    /// How much processor time the image may use, in seconds. The time limit of sharp ends before the encoder
+    /// starts, so the encoder gets as much again, and the one for AVIF, which takes the longest, five times
+    /// as much.
+    #[must_use]
+    pub fn processor_seconds(&self) -> u64 {
+        let share = if self.to == Format::Avif { 6 } else { 2 };
+        self.seconds.saturating_mul(share * self.threads as u64)
+    }
+
+    /// How long all of it may take, in seconds. One thread gets its processor time also when it has to share.
+    #[must_use]
+    pub fn clock_seconds(&self) -> u64 {
+        let share = if self.to == Format::Avif { 12 } else { 4 };
+        self.seconds.saturating_mul(share)
+    }
+
     #[must_use]
     pub fn to_args(&self) -> Vec<String> {
         vec![
@@ -145,5 +161,21 @@ mod tests {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         assert_eq!(Job::from_args(&args), Some(job));
         assert_eq!(Job::from_args(&args[1..]), None);
+    }
+
+    /// A photo of 3840x2880 with much detail took 24 s of processor time on one thread, and sharp 89 s.
+    #[test]
+    fn cac_7_a_large_avif_has_the_time_it_needs_on_one_processor() {
+        let args = ["jpeg", "avif", "3840", "75", "0", "true", "7", "1"];
+        let avif = Job::from_args(&args).expect("a job");
+        assert!(
+            avif.processor_seconds() > 24 * 3 / 2
+                && avif.clock_seconds() > avif.processor_seconds()
+        );
+        let webp = Job {
+            to: Format::Webp,
+            ..avif
+        };
+        assert_eq!((webp.processor_seconds(), webp.clock_seconds()), (14, 28));
     }
 }

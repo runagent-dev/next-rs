@@ -47,13 +47,17 @@ pub(super) fn quantize(image: &Image, quality: u8) -> Result<Indexed, Error> {
     let mut result = with_colors(256)?;
     let allowed = allowed_error(quality);
     let sample: Vec<_> = every(pixels, 8192).into_iter().map(premultiplied).collect();
+    // A few pixels hardly change the mean, and still are a red word or a sign. So no color may move far.
+    let all: Vec<_> = colors(&result).into_iter().map(premultiplied).collect();
     // The fewest colors that stay below the allowed error.
     let (mut too_few, mut enough) = (1, result.get_palette().count.clamp(2, 256));
     if palette_error(&sample, &colors(&result)) <= allowed {
         while enough - too_few > 1 + enough / 16 {
             let count = u32::midpoint(too_few, enough);
             let candidate = with_colors(count)?;
-            if palette_error(&sample, &colors(&candidate)) <= allowed {
+            let palette = colors(&candidate);
+            let farthest = distances(&all, &palette).into_iter().fold(0.0, f32::max);
+            if farthest <= FARTHEST && palette_error(&sample, &palette) <= allowed {
                 enough = count;
                 result = candidate;
             } else {
@@ -106,8 +110,17 @@ pub(super) fn premultiplied([r, g, b, a]: [u8; 4]) -> [f32; 4] {
     ]
 }
 
+/// How far a color may move, as a squared distance: about 40 of 255 in one channel.
+const FARTHEST: f32 = 1500.0;
+
 /// The mean of the squared distances from the pixels to the nearest color of the palette.
 pub(super) fn palette_error(sample: &[[f32; 4]], palette: &[[u8; 4]]) -> f32 {
+    let count = u16::try_from(sample.len()).unwrap_or(u16::MAX).max(1);
+    distances(sample, palette).iter().sum::<f32>() / f32::from(count)
+}
+
+/// The squared distance from each pixel to the nearest color of the palette.
+fn distances(sample: &[[f32; 4]], palette: &[[u8; 4]]) -> Vec<f32> {
     let palette: Vec<_> = palette.iter().copied().map(premultiplied).collect();
     let distance =
         |a: &[f32; 4], b: &[f32; 4]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
@@ -117,6 +130,5 @@ pub(super) fn palette_error(sample: &[[f32; 4]], palette: &[[u8; 4]]) -> f32 {
             .map(|color| distance(pixel, color))
             .fold(f32::INFINITY, f32::min)
     };
-    let count = u16::try_from(sample.len()).unwrap_or(u16::MAX).max(1);
-    sample.iter().map(nearest).sum::<f32>() / f32::from(count)
+    sample.iter().map(nearest).collect()
 }

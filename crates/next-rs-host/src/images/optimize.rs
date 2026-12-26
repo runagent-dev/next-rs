@@ -76,20 +76,21 @@ impl Optimizer {
         }
         // The process limits its own processor time (`next-rs optimize-image`), but one thread alone does not
         // reach the limit of all.
-        let limit = Duration::from_secs(job.seconds.saturating_mul(4));
+        let limit = Duration::from_secs(job.clock_seconds());
         if let Ok(done) = timeout(limit, work).await {
             return done;
         }
         // The process ends with `child`. Without much processor time the machine was busy, and the image is
         // not at fault.
         let used = id.and_then(processor_time).unwrap_or_default();
+        let waited = id.and_then(waiting_time).unwrap_or_default();
         Err(Failed {
             why: format!(
                 "not done after {} s, with {} s of processor time",
                 limit.as_secs(),
                 used.as_secs()
             ),
-            is_short: is_busy(used, limit),
+            is_short: is_busy(used, waited, limit),
         })
     }
 
@@ -111,8 +112,20 @@ impl Optimizer {
 }
 
 /// Whether the machine had little time for a process that did not end in `limit`.
-fn is_busy(used: Duration, limit: Duration) -> bool {
-    used < limit / 2
+fn is_busy(used: Duration, waited: Duration, limit: Duration) -> bool {
+    used < limit / 2 || waited > used
+}
+
+/// How long the threads of a process were ready to run and had no processor, where `/proc` says it.
+fn waiting_time(id: u32) -> Option<Duration> {
+    let threads = std::fs::read_dir(format!("/proc/{id}/task"))
+        .ok()?
+        .flatten();
+    let waited = threads.filter_map(|thread| {
+        let text = std::fs::read_to_string(thread.path().join("schedstat")).ok()?;
+        text.split(' ').nth(1)?.parse::<u64>().ok()
+    });
+    Some(Duration::from_nanos(waited.sum()))
 }
 
 /// How much processor time a process has used, where `/proc` says it.
@@ -201,11 +214,14 @@ mod tests {
     #[test]
     fn cac_7_a_slow_image_is_not_the_fault_of_the_machine() {
         let seconds = Duration::from_secs;
-        assert!(is_busy(seconds(1), seconds(28)));
-        assert!(!is_busy(seconds(27), seconds(28)));
+        assert!(is_busy(seconds(1), seconds(0), seconds(28)));
+        assert!(!is_busy(seconds(27), seconds(1), seconds(28)));
+        // Eight threads that shared one processor.
+        assert!(is_busy(seconds(19), seconds(150), seconds(28)));
         // The time comes from the system, and grows with the work.
         let used = || processor_time(std::process::id()).expect("a time");
         let start = used();
         while used() < start + Duration::from_millis(50) {}
+        assert!(waiting_time(std::process::id()).is_some());
     }
 }

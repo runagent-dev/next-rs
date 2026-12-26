@@ -49,9 +49,8 @@ fn confine(job: &Job) {
     };
     let _ = setrlimit(Resource::As, memory);
     if job.seconds > 0 {
-        // Not the time on the clock: this process has to wait when the machine is busy. The time limit of
-        // sharp ends before the encoder starts, so the encoder gets as much again.
-        let most = job.seconds.saturating_mul(2 * job.threads as u64);
+        // Not the time on the clock: this process has to wait when the machine is busy.
+        let most = job.processor_seconds();
         let time = Rlimit {
             current: Some(most),
             maximum: None,

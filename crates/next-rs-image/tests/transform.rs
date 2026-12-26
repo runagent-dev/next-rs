@@ -164,3 +164,36 @@ fn cac_7_a_regular_pattern_keeps_its_colors() {
         assert!(has_color, "{color:?}: {palette:?}");
     }
 }
+
+/// A few pixels hardly change the mean error, and still are a red word or a sign.
+#[test]
+fn cac_7_small_details_keep_their_colors() {
+    const WIDTH: u32 = 1200;
+    let colors = [[255, 0, 0], [0, 170, 0], [0, 0, 255]];
+    // Gray lines on white, as a page of text, and three squares of 12x12.
+    let file = png(WIDTH, 1000, |i| {
+        let (x, y) = (i % WIDTH, i / WIDTH);
+        let square = y.checked_sub(50).map(|y| (y / 20, y % 20));
+        match square {
+            Some((n @ 0..=2, 0..12)) if (900..912).contains(&x) => colors[n as usize],
+            _ if y % 20 < 9 && x < 800 => [(x * 7 + y * 13).to_le_bytes()[0]; 3],
+            _ => [255; 3],
+        }
+    });
+    for quality in [50, 75] {
+        let job = Job {
+            max_input_pixels: 0,
+            quality,
+            ..job(Format::Png, Format::Png, WIDTH)
+        };
+        let made = transform(&file, &job).expect("an image");
+        let reader = png::Decoder::new(std::io::Cursor::new(made)).read_info();
+        let palette = reader.expect("a PNG").info().palette.clone();
+        let palette = palette.expect("a palette").into_owned();
+        for color in colors {
+            let is_near = |c: &[u8; 3]| c.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 45);
+            let has_color = palette.as_chunks().0.iter().any(is_near);
+            assert!(has_color, "{color:?} at {quality}: {palette:?}");
+        }
+    }
+}

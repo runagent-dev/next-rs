@@ -16,7 +16,8 @@ in the memory of that process, and a file that is made to break a decoder breaks
   when the app itself makes the image.
 - **Each image is made in a process of its own**: the same binary with a hidden command. It gets the
   source on standard input, no environment and at most 4 GiB of address space, and it cannot open files or connections.
-  It ends when it has used too much processor time (`imgOptTimeoutInSeconds`, twice, for each thread).
+  It ends when it has used too much processor time (`imgOptTimeoutInSeconds`, twice for each thread, and
+  six times for an AVIF).
   Time on the clock would punish images for a busy machine. Its memory goes back to the system.
 - As many images at a time as there are processors, but never more than 4 (`imgOptConcurrency` changes
   it). The processes have a low priority, so that requests go first.
@@ -69,8 +70,9 @@ therefore differs too. `compat/server/images.test.mjs` compares the pictures and
 - An SVG that is kept stops coming when `dangerouslyAllowSVG` is turned off. `next start` still sends it.
 - An address with a wrong `%` gets the answer 400, and a method that the source refuses gets 405. `next start`
   says 500 to both.
-- When the app sends no headers for an image within 5 minutes, everybody who waits gets an error, and the next
-  request tries again. In `next start` that image is blocked until a restart.
+- The app has 5 minutes to send the headers of an image, and then 1 minute for the image. After that everybody who
+  waits gets an error, and the next request tries again. `next start` waits without a limit, so an answer that
+  never comes blocks the image until a restart.
 - The log leaves out the query and the password of an address: they can be secrets.
 - At most 1024 images can be in the making. More get the answer 503. `next start` has no limit.
 - When `.next-rs/cache/images` is a link that leaves the build, no image is kept (SEC-4), and the log says so.

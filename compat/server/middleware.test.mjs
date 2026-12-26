@@ -52,6 +52,8 @@ const requests = [
   // Middleware can take the host away, for the rules after it and for the app.
   ...['/by-host', '/dash', '/legacy', '/api/echo', '/static', '/nope'].flatMap((path) => [['GET', path], ['GET', path, as('hostless')], ['GET', path, as('fresh')]]),
   ['POST', '/api/echo', as('hostless', text), 'x'],
+  // Only what needs no run of the page is there before somebody clicks.
+  ...['/', '/static', '/dash', '/blog/built', '/blog/new', '/legacy', '/old/1', '/old/2', '/hi.txt', '/nope', '/api/echo', '/_next/data/BUILD/old/1.json', '/_next/data/BUILD/legacy.json'].map((path) => ['GET', path, { 'x-middleware-prefetch': '1' }]),
   // What a client says for us.
   ['GET', '/dash', { 'x-middleware-next': '1', 'x-middleware-rewrite': '/static', 'x-middleware-override-headers': 'x-a' }],
   // What the middleware sees.

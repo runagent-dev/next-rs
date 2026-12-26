@@ -96,6 +96,7 @@ describe('i18n', { concurrency: 3 }, () => {
     await compare(t, dir, servers, [
       ...get([...everywhere, ...ruled, ...others, ...chunks, ...data]), ...hosts, ...detected,
       ...methods(['/about', '/fr/live', '/nope', '/fr/nope', '/fr/404', '/fr/x.txt', '/x.txt']),
+      ...get(['/about', '/fr/about', '/fr/timed', '/live', '/fr/post/one', '/nope', '/_next/data/BUILD/en/about.json', '/_next/data/BUILD/fr/timed.json'], { 'x-middleware-prefetch': '1' }),
     ]);
   });
 

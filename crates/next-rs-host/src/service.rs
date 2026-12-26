@@ -476,11 +476,10 @@ impl Service {
             return Ok(response);
         }
         if request.headers().contains_key(PREFETCH)
-            && matches!(output, Output::Function { .. })
-            && matches!(kind, Kind::Pages | Kind::AppPage)
+            && !is_ssg(output, kind, route)
             && error.is_none()
         {
-            return no_prefetch(self.page_name(route), &headers);
+            return no_prefetch(self.without_locale(self.page_name(route)), &headers);
         }
         // A page has data for RSC requests; the prerender of a route handler does not.
         let variant = if is_rsc && kind == Kind::AppPage && page.is_some() {
@@ -1393,6 +1392,16 @@ fn no_data(path: &str, config_headers: &HeaderMap) -> Result<Response<Body>, Err
     headers.insert(header::CONTENT_TYPE, json);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
     Ok(response)
+}
+
+/// `isSSG` in `renderToResponseWithComponentsImpl`: a page with `getStaticProps`, or what the build made
+/// of the app folder, without parameters. API routes of the Pages Router do not come there.
+fn is_ssg(output: &Output, kind: Kind, route: &str) -> bool {
+    match output {
+        Output::Prerender { run, .. } if kind == Kind::Pages => run.is_some(),
+        Output::Prerender { .. } if kind.is_app() => !route.contains('['),
+        _ => kind != Kind::Pages && !kind.is_app(),
+    }
 }
 
 /// The client router asked for data before somebody clicks, and only a run of the page can make it

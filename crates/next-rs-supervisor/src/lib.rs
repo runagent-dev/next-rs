@@ -523,8 +523,7 @@ struct Running {
     tags: u64,
     messages: JoinHandle<()>,
     heap_full: Arc<AtomicBool>,
-    /// The tasks that pass its output on.
-    output: Vec<JoinHandle<()>>,
+    output: Output,
 }
 
 /// Why a start failed.
@@ -702,6 +701,9 @@ async fn replace(running: Running, shared: Arc<Shared>, stop: CancellationToken)
 /// How long the programs that a worker started get to end.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
+/// How long the reader of our output gets for the last lines of a worker.
+const SLOW_READER: Duration = Duration::from_secs(10);
+
 /// Ends the worker after its work, or after `most`.
 async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
     drain(&mut running, shared, most).await;
@@ -714,15 +716,31 @@ async fn clean_up(running: Running, shared: &Shared) {
     last_lines(running.output).await;
 }
 
+/// The tasks that pass the output of a worker on.
+#[derive(Default)]
+struct Output {
+    tasks: Vec<JoinHandle<()>>,
+    /// How many of them write now, to a reader that can be slow.
+    writing: Arc<AtomicUsize>,
+}
+
 /// Waits until the output of a process that ended is passed on.
-async fn last_lines(output: Vec<JoinHandle<()>>) {
-    let all = async {
-        for task in output {
-            let _ = task.await;
+async fn last_lines(output: Output) {
+    let Output { tasks, writing } = output;
+    let begin = Instant::now();
+    let mut quiet = begin;
+    while tasks.iter().any(|task| !task.is_finished()) {
+        let now = Instant::now();
+        if writing.load(Ordering::Relaxed) > 0 {
+            quiet = now;
         }
-    };
-    // Bounded, because a program that the worker started may keep a pipe open.
-    let _ = timeout(LAST_WORDS, all).await;
+        // A program that the worker started may keep a pipe open and write nothing. And nobody may read our
+        // own output any more.
+        if now - quiet >= LAST_WORDS || now - begin >= SLOW_READER {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Notes the end of the processes of `group` that are our children. Those that lost their parent are, when
@@ -1085,16 +1103,18 @@ async fn start(
     let mut unfinished = Unfinished::new(config, group);
     let heap_full = Arc::new(AtomicBool::new(false));
     let label = log::label(&config.name);
-    let mut output = vec![];
+    let mut output = Output::default();
     if let Some(pipe) = child.stdout.take() {
         let out = tokio::io::stdout();
-        let task = forward(pipe, out, label.clone(), Arc::default());
-        output.push(tokio::spawn(task));
+        let writing = Arc::clone(&output.writing);
+        let task = forward(pipe, out, label.clone(), Arc::default(), writing);
+        output.tasks.push(tokio::spawn(task));
     }
     if let Some(pipe) = child.stderr.take() {
         let out = tokio::io::stderr();
-        let task = forward(pipe, out, label, Arc::clone(&heap_full));
-        output.push(tokio::spawn(task));
+        let writing = Arc::clone(&output.writing);
+        let task = forward(pipe, out, label, Arc::clone(&heap_full), writing);
+        output.tasks.push(tokio::spawn(task));
     }
 
     let handshake = shake_hands(shared, &listener, generation);
@@ -1156,6 +1176,7 @@ async fn forward(
     mut out: impl AsyncWrite + Unpin,
     label: String,
     heap_full: Arc<AtomicBool>,
+    writing: Arc<AtomicUsize>,
 ) {
     let mut lines = BufReader::new(pipe);
     let mut line = label.clone().into_bytes();
@@ -1167,14 +1188,17 @@ async fn forward(
         if String::from_utf8_lossy(&line).contains(HEAP_FULL) {
             heap_full.store(true, Ordering::Relaxed);
         }
+        writing.fetch_add(1, Ordering::Relaxed);
         let _ = out.write_all(&line).await;
+        // Only this waits for the reader.
+        let _ = out.flush().await;
+        writing.fetch_sub(1, Ordering::Relaxed);
         let is_whole = line.ends_with(b"\n");
         line.clear();
         if is_whole {
             line.extend_from_slice(label.as_bytes());
         }
     }
-    let _ = out.flush().await;
 }
 
 /// Handles the messages of a ready worker until it closes the socket.

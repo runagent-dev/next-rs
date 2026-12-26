@@ -196,10 +196,21 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('APP-2 the last lines of an app are in the log when the server stops', { skip }, async (t) => {
-    const server = await nextRsServe(copies(t, 4));
-    for (let i = 0; i < 4; i++) await get(server, `app${i}`, '/api/on-signal?lines=5000', { method: 'POST' });
-    await server.stop();
-    for (let i = 0; i < 4; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, 5000, `app${i}`);
+    const apps = copies(t, 6);
+    // More than a pipe holds, and just less: then an app ends before anybody has read its lines.
+    for (const [count, lines] of [[2, 5000], [6, 1100]]) {
+      const server = await nextRsServe(apps.slice(0, count));
+      for (let i = 0; i < count; i++) await get(server, `app${i}`, `/api/on-signal?lines=${lines}`, { method: 'POST' });
+      // Also when the reader of the log is slow for a moment.
+      const { stdout } = server.child;
+      stdout.pause();
+      const stopped = server.stop();
+      await pause(2000);
+      stdout.resume();
+      await stopped;
+      await server.closed;
+      for (let i = 0; i < count; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, lines, `app${i}`);
+    }
   });
 
   test('RUN-1 with NEXT_MANUAL_SIG_HANDLE an app of many has the drain timeout to end itself', { skip }, async (t) => {

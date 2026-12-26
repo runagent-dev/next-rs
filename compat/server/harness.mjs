@@ -54,7 +54,7 @@ async function start(command, args, options, port) {
   child.stderr.on('data', (d) => (server.log += d));
   server.exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve(code ?? signal)));
   // After the exit, when the whole log is there too.
-  const closed = new Promise((resolve) => child.once('close', resolve));
+  server.closed = new Promise((resolve) => child.once('close', resolve));
   server.stop = async (signal = 'SIGTERM') => {
     child.kill(signal);
     return server.exited;
@@ -62,7 +62,7 @@ async function start(command, args, options, port) {
   cleanups.push(() => server.stop('SIGKILL'));
   const deadline = Date.now() + 30_000;
   while (!/ready/i.test(server.log)) {
-    if (child.exitCode !== null) await closed;
+    if (child.exitCode !== null) await server.closed;
     if (child.exitCode !== null || Date.now() > deadline) throw new Error(`${command} did not start:\n${server.log}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }

@@ -34,7 +34,7 @@ impl TryFrom<String> for Time {
         let time = time.filter(|ms| (1..=1 << 40).contains(ms));
         let time = time.map(|ms| Self(Duration::from_millis(ms)));
         time.ok_or_else(|| {
-            format!("`{text}` is not a time above zero, such as 500ms, 30s, 10m or 2h")
+            "this is not a time above zero, such as 500ms, 30s, 10m or 2h".to_owned()
         })
     }
 }
@@ -56,7 +56,7 @@ impl TryFrom<String> for Mebibytes {
         };
         let size = number.and_then(|n: u32| n.checked_mul(factor));
         let size = size.filter(|size| *size > 0).map(Self);
-        size.ok_or_else(|| format!("`{text}` is not a size above zero, such as 512MiB or 2GiB"))
+        size.ok_or_else(|| "this is not a size above zero, such as 512MiB or 2GiB".to_owned())
     }
 }
 
@@ -162,9 +162,15 @@ pub fn load(file: &Path) -> Result<Config, String> {
 /// Without the text of the line, which can be a secret (SEC-1).
 fn describe(text: &str, error: &toml::de::Error) -> String {
     let message = error.message();
-    // `invalid type: string "<the value>", expected a boolean`
+    // `invalid type: string "<the value>", expected a boolean`. The name of an unknown setting stays.
     let message = match message.rsplit_once(", expected ") {
-        Some((start, expected)) if start.starts_with("invalid ") => format!("expected {expected}"),
+        Some((start, expected))
+            if ["invalid ", "unknown variant "]
+                .iter()
+                .any(|kind| start.starts_with(kind)) =>
+        {
+            format!("expected {expected}")
+        }
         _ => message.to_owned(),
     };
     let before = error.span().and_then(|span| text.get(..span.start));
@@ -354,11 +360,18 @@ mod tests {
         assert!(error.contains("`env`"), "{error}");
         let line = text.lines().position(|l| l.starts_with("env =")).unwrap() + 1;
         assert!(error.starts_with(&format!("line {line}: ")), "{error}");
-        // A value of the wrong type.
-        let text = TWO.replacen("[[apps]]", "[[apps]]\nalways_on = \"hunter2, expected\"", 1);
-        let error = parse(&text, Path::new("/")).expect_err("no boolean");
-        assert!(!error.contains("hunter2"), "{error}");
-        assert!(error.contains("expected a boolean"), "{error}");
+        // A value of the wrong type, and one that is not in the list.
+        for (setting, why) in [
+            ("always_on", "expected a boolean"),
+            ("memory_profile", "expected one of `compact`"),
+            ("idle_timeout", "10m"),
+            ("max_heap", "2GiB"),
+        ] {
+            let text = format!("[[apps]]\n{setting} = \"hunter2, expected\"");
+            let error = parse(&text, Path::new("/")).expect_err(setting);
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(error.contains(why), "{error}");
+        }
     }
 
     #[test]

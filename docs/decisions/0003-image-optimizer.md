@@ -1,6 +1,6 @@
 # 0003: `next/image` in Rust, one process per image
 
-Status: moved ahead of Phase 2 by the owner on 2026-12-25; the design is under review
+Status: moved ahead of Phase 2 by the owner on 2026-12-25; the owner decides on it with the pull request
 
 ## Context
 

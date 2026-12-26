@@ -20,7 +20,8 @@ Node process that starts on the first request that needs it. With `--runtime bun
 more requests per second, but [more memory and some differences](docs/testing.md#the-worker-on-bun).
 
 `next/image` works without sharp and without a worker: Rust makes the images, each in a process
-of its own ([decision](docs/decisions/0003-image-optimizer.md)).
+of its own ([decision](docs/decisions/0003-image-optimizer.md),
+[measurements](bench/results/images.md)).
 
 Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
 servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements

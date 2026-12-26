@@ -20,8 +20,11 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         let whole = &rest[..end];
-        // Also `name: value`, with any space after the colon.
-        let is_colon = |at: usize| whole[at + 1..].starts_with(char::is_whitespace);
+        // Also `name: value`, with any space after the colon and none before it.
+        let is_colon = |at: usize| {
+            whole[at + 1..].starts_with(char::is_whitespace)
+                && !whole[..at].ends_with(char::is_whitespace)
+        };
         let (at, _) = whole
             .char_indices()
             .find(|(at, c)| *c == '=' || *c == ':' && is_colon(*at))
@@ -106,6 +109,8 @@ mod tests {
             ("A=\"1\n2\"\nB='x' hunter2", 3),
             ("hunter2 x=1", 1),
             ("=hunter2", 1),
+            // Not a variable for dotenv either.
+            ("A : hunter2", 1),
             ("A=hunter2\0", 1),
         ] {
             let error = parse(text).expect_err(text);

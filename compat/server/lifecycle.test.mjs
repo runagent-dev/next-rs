@@ -480,6 +480,8 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const response = await fetchRaw(server, '/dash');
     assert.equal(response.status, 503);
     assert.doesNotMatch(response.body, /no-such-runtime/);
+    // The log comes through another pipe, and can be later than the answer.
+    for (const start = Date.now(); !server.log.includes('no-such-runtime') && Date.now() - start < 5000;) await pause(20);
     assert.match(server.log, /cannot start the runtime no-such-runtime/);
     assert.equal((await fetchRaw(server, '/')).status, 200);
   });

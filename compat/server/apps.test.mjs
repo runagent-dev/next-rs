@@ -535,6 +535,16 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.ok(app.cpuSeconds > 0.05, JSON.stringify(app));
   });
 
+  test('OBS-1 the CPU time of a worker that crashed before it was ready counts too', { skip }, async (t) => {
+    const [app] = copies(t, 1);
+    const runtime = join(app.build, 'runtime.sh');
+    writeFileSync(runtime, `#!/bin/sh\nexec '${process.execPath}' -e 'for (const end = Date.now() + 4000; Date.now() < end;); process.exit(1)'\n`, { mode: 0o755 });
+    const server = await nextRsServe([{ ...app, runtime }]);
+    assert.equal((await get(server, 'app0', '/dash')).status, 503);
+    const { cpuSeconds, crashes } = await until(server, 'app0', (status) => status.crashes > 0);
+    assert.ok(cpuSeconds > 0.05, `${cpuSeconds} s, ${crashes} crashes`);
+  });
+
   test('SEC-5 only the user of the server can use the admin socket, and a second server does not take it', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1));
     const socket = join(server.folder, 'admin.sock');

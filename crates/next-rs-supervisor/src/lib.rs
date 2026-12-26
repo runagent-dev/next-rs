@@ -35,7 +35,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::activity::Activity;
@@ -186,35 +186,44 @@ struct Processes {
     ended: Duration,
 }
 
+/// How often we note the processor time of a worker: after a crash nobody can ask for it any more.
+const LOOK: Duration = Duration::from_secs(2);
+
 /// One process, as long as it runs.
 struct Alive {
     shared: Arc<Shared>,
     pid: u32,
+    looks: JoinHandle<()>,
 }
 
 impl Alive {
     fn new(shared: &Arc<Shared>, pid: u32) -> Self {
-        let mut processes = shared.processes();
-        processes.alive.insert(pid, Duration::ZERO);
-        drop(processes);
+        shared.processes().alive.insert(pid, Duration::ZERO);
+        let looks = tokio::spawn({
+            let shared = Arc::clone(shared);
+            async move {
+                loop {
+                    tokio::time::sleep(LOOK).await;
+                    shared.look(pid);
+                }
+            }
+        });
         Self {
             shared: Arc::clone(shared),
             pid,
+            looks,
         }
     }
 
     /// Notes the processor time while the process is still there.
     fn look(&self) {
-        let now = usage::processor_time(self.pid);
-        if let Some(last) = self.shared.processes().alive.get_mut(&self.pid) {
-            // A process that just ended has no time any more.
-            *last = now.max(*last);
-        }
+        self.shared.look(self.pid);
     }
 }
 
 impl Drop for Alive {
     fn drop(&mut self) {
+        self.looks.abort();
         let mut processes = self.shared.processes();
         let last = processes.alive.remove(&self.pid);
         processes.ended += last.unwrap_or_default();
@@ -296,6 +305,14 @@ struct Shared {
 }
 
 impl Shared {
+    fn look(&self, pid: u32) {
+        let now = usage::processor_time(pid);
+        if let Some(last) = self.processes().alive.get_mut(&pid) {
+            // A process that just ended has no time any more.
+            *last = now.max(*last);
+        }
+    }
+
     fn processes(&self) -> std::sync::MutexGuard<'_, Processes> {
         self.processes
             .lock()
@@ -573,9 +590,6 @@ fn fall_asleep(shared: &Shared, idle: Duration) -> bool {
     })
 }
 
-/// How often we note the processor time of a worker: after a crash nobody can ask for it any more.
-const LOOK: Duration = Duration::from_secs(2);
-
 async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationToken) -> End {
     let mut signal = shared.signal.subscribe();
     let mut late_tag = shared.late_tag.subscribe();
@@ -588,8 +602,6 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
         }
         Sleep::Never | Sleep::AlwaysOn { .. } => std::future::pending().await,
     };
-    let mut look = tokio::time::interval(LOOK);
-    look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         signal.mark_unchanged();
         pass_signal(running, shared);
@@ -611,9 +623,6 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
             Ok(()) = late_tag.changed() => {}
             time = idle(shared) => if fall_asleep(shared, time) {
                 return End::Idle;
-            },
-            _ = look.tick() => if let Some(alive) = &running.alive {
-                alive.look();
             },
         }
     }

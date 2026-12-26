@@ -43,7 +43,8 @@ risks of the PRD name it as the fallback for Phase 2.
 
 Programs that a worker started end with it: they get SIGTERM, and SIGKILL after a second. Otherwise each sleep
 could leave some behind. When the server stops before a worker is ready, they get SIGKILL
-at once. A program in a process group of its own (`detached: true`) goes on.
+at once. A program in a process group of its own (`detached: true`) goes on, and
+when it kept the output of its worker, the server passes that on until the program ends.
 
 An app that sets `NEXT_MANUAL_SIG_HANDLE` in its `env_file` ends its worker itself, as under `next start`, and has
 `drain_timeout` for that. It does not decide when the server stops. Without the variable, a handler for SIGTERM is

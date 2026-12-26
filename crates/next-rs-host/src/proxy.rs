@@ -173,10 +173,11 @@ impl Proxy {
             Some((generation, client)) if *generation == worker.generation => client.clone(),
             _ => {
                 let client = Client::builder(TokioExecutor::new())
-                    // The timer closes what a burst leaves. Idle for 5 seconds, as
-                    // `keepAliveTimeout` of Node.
+                    // The timer closes what a burst leaves, after at most 5 idle seconds, as
+                    // `keepAliveTimeout` of Node. It looks once in each such time, so a connection can
+                    // stay for twice as long.
                     .pool_timer(TokioTimer::new())
-                    .pool_idle_timeout(Duration::from_secs(5))
+                    .pool_idle_timeout(Duration::from_millis(2500))
                     // `maxHeadersCount` of Node. The default is 100.
                     .http1_max_headers(2000)
                     .build(Connect(Arc::new(worker.socket.clone())));

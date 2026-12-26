@@ -7,8 +7,9 @@ use super::pixels::{Image, average};
 use super::{Error, Job, encode_error};
 
 /// An image with more pixels for each thread gets the fast preset of the encoder: a third of the time, and
-/// files that are 10 to 30% larger. The other preset would pass the time limit (`imgOptTimeoutInSeconds`).
-const FAST_ABOVE: usize = 500_000;
+/// files of photos that are 10 to 15% larger. The other preset took up to 5.5 s of processor time for a
+/// million pixels, of the 42 s that `Job::processor_seconds` gives each thread.
+const FAST_ABOVE: usize = 1_000_000;
 
 /// The quantizer index at which `heifer-av1-enc` comes as near to the source as sharp does with
 /// `avif({ quality, effort: 3 })`, by PSNR and SSIM: the least squares fit to 20 photos, drawings and
@@ -179,13 +180,20 @@ mod tests {
     use super::*;
 
     /// The threads are those of the job. In a container with a CPU limit, a process that may not open files
-    /// counts all processors of the machine, and an image that takes the slow way there is never done.
+    /// counts all processors of the machine, and a large image that takes the slow way there is never done.
     #[test]
-    fn cac_7_a_large_avif_is_made_the_fast_way() {
-        let is_fast = |threads| matches!(speed(1920, 1280, threads), SpeedPreset::Fast);
+    fn cac_7_only_an_avif_with_many_pixels_for_each_thread_is_made_the_fast_way() {
+        let is_fast =
+            |width, height, threads| matches!(speed(width, height, threads), SpeedPreset::Fast);
+        // What most pages ask for has the better way on one processor too.
+        assert!(!is_fast(1200, 800, 1));
         assert_eq!(
-            [1, 2, 4, 5, 8].map(is_fast),
-            [true, true, true, false, false]
+            [1, 2, 4, 8].map(|threads| is_fast(1920, 1280, threads)),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            [1, 8].map(|threads| is_fast(3840, 2880, threads)),
+            [true, true]
         );
     }
 }

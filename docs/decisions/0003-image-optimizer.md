@@ -16,7 +16,8 @@ in the memory of that process, and a file that is made to break a decoder breaks
   when the app itself makes the image.
 - **Each image is made in a process of its own**: the same binary with a hidden command. It gets the
   source on standard input, no environment, no files, no network and at most 4 GiB of address space.
-  It is killed after `imgOptTimeoutInSeconds`. Its memory goes back to the system when it ends.
+  It ends when it has used too much processor time (`imgOptTimeoutInSeconds`, twice, for each thread).
+  Time on the clock would punish images for a busy machine. Its memory goes back to the system.
 - As many images at a time as there are processors, but never more than 4 (`imgOptConcurrency` changes
   it). The processes have a low priority, so that requests go first.
 - The codecs are crates that `cargo` builds with a C compiler. No sharp, no system library, no nasm or

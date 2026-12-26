@@ -4,7 +4,7 @@
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 
-use next_rs_image::{Job, transform};
+use next_rs_image::{Job, threads, transform};
 use rustix::process::{Resource, Rlimit, setrlimit};
 
 /// Much more than the largest image that Next.js allows needs: 268 million pixels.
@@ -23,7 +23,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 
 fn make(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let job = Job::from_args(args).ok_or("this command is only for next-rs itself")?;
-    confine();
+    confine(job.seconds);
     let mut source = vec![];
     std::io::stdin().lock().read_to_end(&mut source)?;
     let image = transform(&source, &job)?;
@@ -33,7 +33,7 @@ fn make(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Takes from this process what it does not need. Each step is on top of the limits of the decoders, so
 /// one that the system refuses is no reason to stop.
-fn confine() {
+fn confine(seconds: u64) {
     // When memory runs out, this process goes first, and not the server or the app.
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     // The requests of the app need the processor more.
@@ -48,6 +48,16 @@ fn confine() {
         maximum: Some(MEMORY),
     };
     let _ = setrlimit(Resource::As, memory);
+    if seconds > 0 {
+        // Not the time on the clock: this process has to wait when the machine is busy. The time limit of
+        // sharp ends before the encoder starts, so the encoder gets as much again.
+        let most = seconds.saturating_mul(2 * threads() as u64);
+        let time = Rlimit {
+            current: Some(most),
+            maximum: None,
+        };
+        let _ = setrlimit(Resource::Cpu, time);
+    }
     for resource in [Resource::Nofile, Resource::Fsize, Resource::Core] {
         let _ = setrlimit(resource, none);
     }

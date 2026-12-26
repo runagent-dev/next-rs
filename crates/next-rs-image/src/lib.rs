@@ -12,4 +12,4 @@ pub use format::{Format, has_mini_box, is_animated};
 pub use names::{content_disposition, max_age};
 pub use params::{Checked, Params, Rules};
 pub use plan::{COMMAND, Plan, plan};
-pub use transform::{Job, transform};
+pub use transform::{Job, threads, transform};

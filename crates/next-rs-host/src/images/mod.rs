@@ -237,7 +237,7 @@ impl Images {
         let folder = build.join("cache/images");
         Self {
             cache: is_kept.then(|| Arc::new(Cache::new(folder, most))),
-            optimizer: Optimizer::new(program, settings.concurrency, settings.timeout_in_seconds),
+            optimizer: Optimizer::new(program, settings.concurrency),
             own: Arc::new(Semaphore::new(SOURCES)),
             remote: Arc::new(Semaphore::new(SOURCES)),
             stop: CancellationToken::new(),
@@ -528,6 +528,7 @@ impl Images {
                 quality: params.quality,
                 max_input_pixels: most,
                 mozjpeg: settings.mozjpeg,
+                seconds: settings.timeout_in_seconds,
             },
         };
         let made = self.optimizer.run(body.clone(), &job).await;

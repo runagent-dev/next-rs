@@ -49,18 +49,16 @@ pub struct Optimizer {
     program: PathBuf,
     /// How many images at a time.
     slots: Semaphore,
-    timeout: Option<Duration>,
 }
 
 impl Optimizer {
-    pub fn new(program: PathBuf, concurrency: Option<usize>, seconds: u64) -> Self {
+    pub fn new(program: PathBuf, concurrency: Option<usize>) -> Self {
         // More at a time only cost more memory. The processes are polite (`nice`), so requests go first.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let slots = concurrency.unwrap_or(cores.clamp(1, 4));
         Self {
             program,
             slots: Semaphore::new(slots.min(Semaphore::MAX_PERMITS)),
-            timeout: (seconds > 0).then(|| Duration::from_secs(seconds)),
         }
     }
 
@@ -68,14 +66,17 @@ impl Optimizer {
         let slot = self.slots.acquire().await;
         let _slot = slot.map_err(|e| Failed::now(&io::Error::other(e)))?;
         let work = self.work(source, job);
-        let Some(limit) = self.timeout else {
+        if job.seconds == 0 {
             return work.await;
-        };
+        }
+        // The process limits its own processor time (`next-rs optimize-image`). When it takes this long and
+        // is not at that limit, the machine is busy, and not the image at fault.
+        let limit = Duration::from_secs(job.seconds.saturating_mul(4));
         // The end of the future ends the process.
         timeout(limit, work).await.unwrap_or_else(|_| {
             Err(Failed {
-                why: format!("it took more than {} s", limit.as_secs()),
-                is_short: false,
+                why: format!("the machine was too busy for it for {} s", limit.as_secs()),
+                is_short: true,
             })
         })
     }

@@ -16,6 +16,7 @@ fn job(from: Format, to: Format, width: u32) -> Job {
         quality: 75,
         max_input_pixels: 1_000_000,
         mozjpeg: true,
+        seconds: 0,
     }
 }
 

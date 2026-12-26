@@ -386,12 +386,36 @@ test('SEC-7 a source that is made to do harm does not stop the others', { skip }
   await Promise.all([...slow, ...endless]);
 });
 
+/** The process that makes an image for a server. */
+async function maker(server) {
+  for (;;) {
+    const pid = await new Promise((resolve) => execFile('pgrep', ['-P', String(server.child.pid), '-f', 'optimize-image'], (_, out) => resolve(out.trim().split('\n')[0])));
+    if (pid) return Number(pid);
+  }
+}
+
+test('CAC-7 an image is made also when the machine is too busy for it', { skip, timeout: 40_000 }, async () => {
+  const [, server] = apps.open.servers;
+  const answer = fetchRaw(server, image('/huge.jpg?busy', { w: 3840 }), { headers: accepts.avif });
+  const pid = await maker(server);
+  // Longer than `imgOptTimeoutInSeconds`, without any processor time.
+  process.kill(pid, 'SIGSTOP');
+  await new Promise((resolve) => setTimeout(resolve, 8000));
+  process.kill(pid, 'SIGCONT');
+  assert.equal((await answer).headers['content-type'][0], 'image/avif');
+});
+
+test('SEC-7 an image that takes too much processor time is given up', { skip, timeout: 60_000 }, async () => {
+  const noise = await sharp({ create: { width: 3840, height: 2880, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).jpeg().toBuffer();
+  const program = execFile('taskset', ['-c', '0', join(root, 'target/debug/next-rs'), 'optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  program.stdin.on('error', () => {}).end(noise);
+  assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU']);
+});
+
 test('CAC-7 an image whose process someone ends is made again soon', { skip, timeout: 20_000 }, async () => {
   const [, server] = apps.open.servers;
   const answer = fetchRaw(server, image('/huge.jpg', { w: 3840 }), { headers: accepts.avif });
-  let child;
-  while (!child) child = await new Promise((resolve) => execFile('pgrep', ['-P', String(server.child.pid), '-f', 'optimize-image'], (_, out) => resolve(out.trim())));
-  process.kill(Number(child.split('\n')[0]), 'SIGTERM');
+  process.kill(await maker(server), 'SIGTERM');
   const { headers, raw } = await answer;
   assert.deepEqual([headers['cache-control'][0], raw.equals(files['huge.jpg'])], ['public, max-age=10, must-revalidate', true]);
 });

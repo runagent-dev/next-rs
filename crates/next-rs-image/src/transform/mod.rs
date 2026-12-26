@@ -29,6 +29,8 @@ pub struct Job {
     pub max_input_pixels: u64,
     /// `experimental.imgOptMozjpeg`: a smaller JPEG that takes longer.
     pub mozjpeg: bool,
+    /// `experimental.imgOptTimeoutInSeconds`, or 0 for no limit. The process that makes the image keeps to it.
+    pub seconds: u64,
 }
 
 /// Why there is no image. The server sends the source then, as Next.js does.
@@ -42,8 +44,9 @@ fn encode_error(error: impl fmt::Display) -> Error {
     format!("encode: {error}")
 }
 
-/// Threads for AVIF, the only format that uses more than one. `getSharp` takes half of the processors too.
-fn threads() -> usize {
+/// How many threads make an image. Only AVIF uses more than one. `getSharp` takes half of the processors too.
+#[must_use]
+pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 8))
 }
 

@@ -16,6 +16,7 @@ use next_rs_protocol::{Kind, Manifest, Output, Prerender};
 use next_rs_router::{Bypass, Condition, Resolution, Router, Target};
 use next_rs_supervisor::log;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use url::Url;
 
@@ -72,6 +73,8 @@ pub struct Settings {
     pub build: PathBuf,
     /// This program, which also makes the images.
     pub program: PathBuf,
+    /// How many images all apps of the server make at a time.
+    pub image_slots: Option<Arc<Semaphore>>,
 }
 
 /// What a header cannot hold; anything outside ASCII comes on top. Routes can have any name.
@@ -175,7 +178,8 @@ impl Service {
         }
         let images = manifest.images.take().map(|images| {
             let (build, program) = (&settings.build, settings.program.clone());
-            Arc::new(Images::new(images, &manifest.base_path, build, program))
+            let images = Images::new(images, &manifest.base_path, build, program);
+            Arc::new(images.sharing(settings.image_slots.clone()))
         });
         let error_pages = ["/_error", "/_not-found"]
             .iter()

@@ -25,6 +25,7 @@ use crate::admin::Socket;
 use crate::apps::{Apps, Site};
 use crate::body::Body;
 use crate::forwarded::Network;
+use crate::images;
 
 /// One build to serve.
 pub struct App {
@@ -243,6 +244,7 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
         abort: CancellationToken::new(),
         ..connections.clone()
     };
+    let slots = images::shared_slots();
     let mut sites = vec![];
     for app in apps {
         let name = Arc::clone(&app.worker.name);
@@ -254,7 +256,14 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
             Some(own) => own.local_addr()?.port(),
             None => address.port(),
         };
-        let site = Site::new(app, &options, address.port(), own_port).map_err(|e| {
+        let site = Site::new(
+            app,
+            &options,
+            address.port(),
+            own_port,
+            own.is_some().then(|| Arc::clone(&slots)),
+        )
+        .map_err(|e| {
             format!(
                 "{}{e}",
                 if name.is_empty() {

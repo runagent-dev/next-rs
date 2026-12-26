@@ -695,7 +695,13 @@ async fn end_group(shared: &Shared, group: Option<Pid>) {
 }
 
 /// Ends the worker of an app that fell asleep.
-async fn retire(running: Running, shared: Arc<Shared>) {
+async fn retire(mut running: Running, shared: Arc<Shared>) {
+    // As before a stop: apps send their last telemetry in such a handler.
+    let name = "SIGTERM";
+    running.signal = Some(name);
+    let signal = name.to_owned();
+    // An error means that the worker is gone; its exit comes next.
+    let _ = running.control.send(ToWorker::Signal { signal });
     let most = match shared.config.sleep {
         Sleep::After { drain, .. } => Some(drain),
         Sleep::Never | Sleep::AlwaysOn => None,
@@ -853,7 +859,9 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         if heap_full && let Some(heap) = &mut heap {
             grow(heap);
         }
-        if delay > PATIENCE && !pause(&shared, &stop, not_before, why).await {
+        // Under `next start` there is no such state, so with `Sleep::Never` requests wait.
+        let is_patient = delay <= PATIENCE || shared.config.sleep == Sleep::Never;
+        if !is_patient && !pause(&shared, &stop, not_before, why).await {
             break;
         }
     }

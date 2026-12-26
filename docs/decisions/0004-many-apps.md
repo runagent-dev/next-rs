@@ -24,8 +24,16 @@ a `$` and a line that is no variable is an error.
 ## When an app sleeps
 
 After `idle_timeout` (10 minutes) without a request for the worker, an open answer or `waitUntil` work. The worker
-says when that work begins and ends (protocol 5). Then it gets `drain`, as at a stop of the server, and a request
-that comes meanwhile starts a new one. Files and prerendered pages do not wake an app and do not keep it awake.
+says when that work begins and ends (protocol 5). Then the app hears SIGTERM and gets `drain`, as at a stop of the
+server, and a request that comes meanwhile starts a new one.
+
+Files, and prerendered pages that never change, do not wake an app and do not keep it awake. In this phase all
+other pages do, although they are in the cache: those with a time (`revalidate = 60`), and those that the app
+revalidated since the build. So a blog with timed pages stays awake as long as it has visitors. Serving these from
+Rust is Phase 3 (CAC-2, CAC-3).
+
+A client that leaves ends its request, also when the handler goes on for a while. Work that must finish after that
+belongs in `after()` or `waitUntil`.
 
 What sleep takes away: everything in the memory of the worker, such as a counter, a timer or an interval. An app
 with timers needs `always_on = true`. APP-6 is P1, but without it such an app could not move to `serve`, and the
@@ -43,7 +51,7 @@ work: such an app can fall asleep during that work, and then has `drain_timeout`
 ## When an app fails
 
 A crashed worker starts again at the next request, after 100 ms, then 200 ms, and so on up to 5 s. While that pause
-is short, requests wait. When it is longer than 1 s, they get 503 at once until it is over: the state `failed`.
+is short, requests wait. When it is longer than 1 s, they get 503 at once until it is over: the state `failed`. `next-rs start` has no such state; there requests always wait, as before.
 At most `queue_limit` requests of an app wait for its worker; others get 503.
 
 An error in the config, in an `env_file` or in one build keeps the whole server from starting, with the name of the

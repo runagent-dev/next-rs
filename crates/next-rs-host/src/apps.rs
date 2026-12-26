@@ -12,6 +12,7 @@ use hyper::body::Incoming;
 use next_rs_protocol::Manifest;
 use next_rs_router::Router;
 use next_rs_supervisor::{Supervisor, log};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::body::Body;
@@ -59,6 +60,7 @@ impl Site {
         options: &Options,
         port: u16,
         own_port: u16,
+        image_slots: Option<Arc<Semaphore>>,
     ) -> Result<Self, Box<dyn Error>> {
         let manifest = Manifest::load(&app.build)?;
         let router = Router::new(manifest.router_config())?;
@@ -86,6 +88,7 @@ impl Site {
             port,
             build: app.build,
             program: options.program.clone(),
+            image_slots,
         };
         let proxy = Proxy::new(Arc::clone(&supervisor));
         let service = Service::new(manifest, router, proxy, revalidated, settings);

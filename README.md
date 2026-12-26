@@ -35,7 +35,8 @@ env_file = "shop.env"
 ```
 
 `next-rs serve -c next-rs.toml` finds the app by the host name. An app that nobody uses for 10 minutes sleeps: its
-worker ends, its files and prerendered pages still work, and the next request that needs the worker starts it again.
+worker ends, its files and unchanging prerendered pages still work, and the next request that needs the worker
+starts it again. Pages with `revalidate` still need the worker.
 `next-rs status` shows what each app does and uses. An app with timers of its own needs `always_on = true`
 ([decision](docs/decisions/0004-many-apps.md)). With 20 small apps of which 2 are in use, next-rs needed 10% of the
 memory of 20 times `next start` ([measurements and limits](bench/results/many.md)).

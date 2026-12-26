@@ -18,7 +18,7 @@ usage: next-rs serve [-c <file>]
 
 Serves many builds of `next-rs build` at one address. The host name of a request selects the app. An
 app gets a worker when a request needs one, and sleeps when nobody used it for some time: then it needs
-no memory, and its static files and prerendered pages still work.
+no memory, and its static files and unchanging prerendered pages still work.
 
   -c, --config <file>      the settings (default: ./next-rs.toml)
 

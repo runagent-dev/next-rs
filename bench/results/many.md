@@ -17,6 +17,8 @@ the table and the list below it again.
 - The two busy apps had a p95 latency of 37 ms, against 22 ms on `next start`. Two things are not equal there:
   next-rs had its `balanced` memory profile, which costs CPU, and its workers had just started, while `next start`
   had already served one round of the same load. We did not measure how much each of them explains.
+- The wakes are kind to next-rs: one app at a time, a few seconds after its last use, so that its files are still
+  in the memory of the system. After hours, or with several apps that wake at once on 2 CPUs, it can take longer.
 - A request that wakes an app waits for about half a second. `next start` never sleeps, so it has no such wait.
 
 | | Measure | Measured | Required | Goal | |

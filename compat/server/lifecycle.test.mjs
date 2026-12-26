@@ -141,6 +141,15 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal(await server.stop(), STOPPED);
   });
 
+  test('RUN-1 requests wait for the worker also after many crashes', { skip }, async () => {
+    const server = await nextRs(dir);
+    for (let i = 0; i < 6; i++) {
+      await fetchRaw(server, '/api/crash', { method: 'POST' });
+      await crashed(server);
+      assert.equal((await fetchRaw(server, '/dash')).status, 200, `after ${i + 1} crashes`);
+    }
+  });
+
   test('RUN-1 a stop finishes the open requests and leaves no worker', { skip }, async () => {
     const server = await nextRs(dir);
     await fetchRaw(server, '/dash');

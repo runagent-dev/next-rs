@@ -29,6 +29,7 @@ use url::Url;
 use self::cache::{Cache, Entry, Head, now};
 pub use self::fetch::fetch;
 use self::optimize::Optimizer;
+pub use self::optimize::shared_slots;
 use crate::body::{self, Body};
 use crate::files;
 
@@ -294,6 +295,12 @@ impl Images {
             said: Mutex::default(),
             rules: Rules::new(settings, base_path),
         }
+    }
+
+    /// The same, as one of many apps that share these slots.
+    pub fn sharing(mut self, slots: Option<Arc<Semaphore>>) -> Self {
+        self.optimizer.shared = slots;
+        self
     }
 
     /// Ends the work that nobody waits for any more, when the server stops. It could hold a request to the worker.

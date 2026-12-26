@@ -127,6 +127,14 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.match((await slow).body, /late content/);
   });
 
+  test('APP-2 an app hears SIGTERM before it sleeps, as before a stop', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
+    await get(server, 'app0', '/api/on-signal', { method: 'POST' });
+    const { crashes } = await until(server, 'app0', (app) => app.state === 'asleep');
+    assert.equal(crashes, 0);
+    assert.equal(server.log.match(/\[app0\] the app saw SIGTERM 15/g)?.length, 1, server.log);
+  });
+
   test('APP-2 what a worker started ends with it', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
     const isAlive = (pid) => {
@@ -295,15 +303,17 @@ describe('many apps', { concurrency: 4 }, () => {
     const server = await nextRsServe(copies(t, 1));
     const socket = join(server.folder, 'admin.sock');
     assert.equal(statSync(socket).mode & 0o777, 0o600);
-    const second = await promisify(execFile)(binary, ['serve', '-c', join(server.folder, 'next-rs.toml')], { timeout: 10_000 }).catch((e) => e);
+    const config = readFileSync(join(server.folder, 'next-rs.toml'), 'utf8');
+    // At a port of its own, so that only the socket is in the way.
+    const other = join(server.folder, 'other.toml');
+    writeFileSync(other, config.replace(/^listen = .*$/m, 'listen = "127.0.0.1:0"'));
+    const start = () => promisify(execFile)(binary, ['serve', '-c', other], { timeout: 3000 }).catch((e) => e);
+    const second = await start();
     assert.equal(second.code, 1);
+    assert.match(second.stderr, /admin\.sock: another server uses it/);
     assert.equal((await server.status()).apps.length, 1);
     await server.stop();
     // Two that start at the same time: one gets the socket.
-    const start = () => promisify(execFile)(binary, ['serve', '-c', join(server.folder, 'next-rs.toml')], { timeout: 3000 }).catch((e) => e);
-    const config = readFileSync(join(server.folder, 'next-rs.toml'), 'utf8');
-    // Each at a port of its own, so that only the socket is in the way.
-    writeFileSync(join(server.folder, 'next-rs.toml'), config.replace(/^listen = .*$/m, 'listen = "127.0.0.1:0"'));
     const codes = (await Promise.all(Array.from({ length: 6 }, start))).map((e) => e.code).sort();
     assert.deepEqual(codes, [1, 1, 1, 1, 1, 143]);
     assert.throws(() => statSync(socket), { code: 'ENOENT' });

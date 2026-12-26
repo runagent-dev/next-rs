@@ -19,7 +19,8 @@ does not name an app. So each app gets a second listener, at `127.0.0.1` (and `:
 
 Only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`, then its `env_file`. `start` still passes everything on,
 because there the environment is that of the app. An `env_file` reads as a `.env` file of Next.js, but a `$` stays
-a `$` and a line that is no variable is an error.
+a `$` and a line that is no variable is an error. These variables win over the `.env` files of the app, exactly as
+they are.
 
 ## When an app sleeps
 
@@ -40,7 +41,8 @@ with timers needs `always_on = true`. APP-6 is P1, but without it such an app co
 risks of the PRD name it as the fallback for Phase 2.
 
 Programs that a worker started end with it: they get SIGTERM, and SIGKILL after a second. Otherwise each sleep
-could leave some behind. A program in a process group of its own (`detached: true`) goes on.
+could leave some behind. When the server stops before a worker is ready, they get SIGKILL
+at once. A program in a process group of its own (`detached: true`) goes on.
 
 While the server stops, the private addresses stay open until all workers have ended, so that open answers and
 background work can still get files and pages of their own app that need no worker.
@@ -55,4 +57,6 @@ is short, requests wait. When it is longer than 1 s, they get 503 at once until 
 At most `queue_limit` requests of an app wait for its worker; others get 503.
 
 An error in the config, in an `env_file` or in one build keeps the whole server from starting, with the name of the
-app. Two apps cannot have the same build folder, also not through a link, because a worker writes its new pages there.
+app. Two apps cannot have the same build folder, also not through a link, and
+no cached page or `fetch` value of a build can be a hard link to that of another (`cp -al`), because a worker writes
+there. A build without its `worker.mjs` is an error too.

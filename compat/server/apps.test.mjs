@@ -1,7 +1,7 @@
 // Many apps on one server: `next-rs serve`. Each test has a server of its own.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -26,6 +26,15 @@ function copies(t, count, more = () => ({})) {
     return { name: `app${i}`, build: copy, hosts: [`app${i}.test`], ...more(i) };
   });
 }
+
+const isAlive = (pid) => {
+  try {
+    // A process that ended can wait for its parent to notice.
+    return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'));
+  } catch {
+    return false;
+  }
+};
 
 const get = (server, app, path, options = {}) => fetchRaw(server, path, { ...options, headers: { host: `${app}.test`, ...options.headers } });
 
@@ -141,14 +150,6 @@ describe('many apps', { concurrency: 4 }, () => {
 
   test('APP-2 what a worker started ends with it', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
-    const isAlive = (pid) => {
-      try {
-        // A process that ended can wait for its parent to notice.
-        return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'));
-      } catch {
-        return false;
-      }
-    };
     const child = async () => JSON.parse((await get(server, 'app0', '/api/child', { method: 'POST' })).body).pid;
     const first = await child();
     assert.ok(isAlive(first));
@@ -162,6 +163,58 @@ describe('many apps', { concurrency: 4 }, () => {
     for (const end = Date.now() + 5000; isAlive(second); await pause(20)) assert.ok(Date.now() < end);
     await server.stop();
     assert.ok(!isAlive(third));
+  });
+
+  test('APP-2 what a worker started also ends when the app stops itself, or did not start yet', { skip }, async (t) => {
+    const [a, b, c] = copies(t, 3);
+    // It starts a program and is never ready.
+    const runtime = join(c.build, 'runtime.sh');
+    writeFileSync(runtime, `#!/bin/sh\nsleep 120 &\necho $! > ${c.build}/child\nwait\n`, { mode: 0o755 });
+    const server = await nextRsServe([a, b, { ...c, runtime, always_on: true }]);
+    const { pid } = JSON.parse((await get(server, 'app0', '/api/child', { method: 'POST' })).body);
+    await get(server, 'app0', '/api/on-signal?clean=now', { method: 'POST' });
+    let begun;
+    const started = new Promise((resolve) => (begun = resolve));
+    // Its app ends at once at the signal, while the server still waits for this.
+    const slow = get(server, 'app1', '/slow', { onChunk: () => begun() });
+    await started;
+    let child;
+    for (const end = Date.now() + 5000; !child; await pause(20)) {
+      assert.ok(Date.now() < end);
+      child = existsSync(join(c.build, 'child')) && Number(readFileSync(join(c.build, 'child'), 'utf8'));
+    }
+    assert.ok(isAlive(pid) && isAlive(child));
+    await server.stop();
+    await slow;
+    // The kernel needs a moment after the signal.
+    await pause(100);
+    assert.deepEqual([isAlive(pid), isAlive(child)], [false, false]);
+  });
+
+  test('APP-2 a replaced worker that hangs ends after the drain timeout', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { drain_timeout: '500ms' } });
+    await get(server, 'app0', '/dash');
+    const [pid] = await workers(server);
+    const socket = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').find((arg) => arg.endsWith('/http.sock'));
+    process.kill(pid, 'SIGSTOP');
+    rmSync(socket);
+    // A connection that is still open goes to the old one.
+    await pause(6000);
+    assert.equal((await get(server, 'app0', '/dash')).status, 200);
+    for (const end = Date.now() + 5000; isAlive(pid); await pause(50)) assert.ok(Date.now() < end, server.log);
+    assert.equal((await workers(server)).length, 1);
+  });
+
+  test('SEC-1 a value of an env_file stays as it is, also when a .env file of the app has the name', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1, () => ({ env: { FROM_FILE: 'pa$HOME', SECRET: 'pa$HOME' } })));
+    const { file, secret } = JSON.parse((await get(server, 'app0', '/api/env')).body);
+    assert.deepEqual([file, secret], ['pa$HOME', 'pa$HOME']);
+  });
+
+  test('APP-1 a build without its worker stops the server at its start', { skip }, async (t) => {
+    const [a, b] = copies(t, 2);
+    rmSync(join(b.build, 'worker.mjs'));
+    await assert.rejects(nextRsServe([a, b]), /the app app1: .*worker\.mjs/);
   });
 
   test('SEC-1 an app does not get the .env file of the folder where the server started', { skip }, async (t) => {
@@ -185,6 +238,10 @@ describe('many apps', { concurrency: 4 }, () => {
     rmSync(join(b.build, 'files'), { recursive: true });
     symlinkSync(join(a.build, 'files'), join(b.build, 'files'));
     await assert.rejects(nextRsServe([a, b]), /app0 and app1 have the same/);
+    // Nor through hard links, as `cp -al` makes them: a worker writes into the file.
+    rmSync(b.build, { recursive: true });
+    await promisify(execFile)('cp', ['-al', a.build, b.build]);
+    await assert.rejects(nextRsServe([a, b]), /app0 and app1 share the file/);
   });
 
   test('APP-1 an app that writes a line without an end does not fill the memory of the server', { skip }, async (t) => {

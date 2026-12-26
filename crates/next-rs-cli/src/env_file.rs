@@ -19,13 +19,14 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
             rest = rest.get(end + 1..).unwrap_or_default();
             continue;
         }
-        let (name, plain) = rest[..end]
-            .split_once('=')
-            // Also `name: value`, as long as nothing is between the name and the colon.
-            .into_iter()
-            .chain(rest[..end].split_once(": "))
-            .min_by_key(|(name, _)| name.len())
+        let whole = &rest[..end];
+        // Also `name: value`, with any space after the colon.
+        let is_colon = |at: usize| whole[at + 1..].starts_with(char::is_whitespace);
+        let (at, _) = whole
+            .char_indices()
+            .find(|(at, c)| *c == '=' || *c == ':' && is_colon(*at))
             .ok_or_else(|| wrong("has no `=`"))?;
+        let (name, plain) = (&whole[..at], &whole[at + 1..]);
         let name = name.trim();
         let name = match name.split_once(char::is_whitespace) {
             Some(("export", name)) => name.trim_start(),

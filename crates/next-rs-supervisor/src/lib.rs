@@ -71,8 +71,19 @@ pub enum Sleep {
     Never,
     /// Until nobody used it for this long. The worker then gets `drain` to end.
     After { idle: Duration, drain: Duration },
-    /// All the time, also without a request (APP-6).
-    AlwaysOn,
+    /// All the time, also without a request (APP-6). A worker that another one replaces gets `drain`
+    /// to end.
+    AlwaysOn { drain: Duration },
+}
+
+impl Sleep {
+    /// How long a worker can take to end while the server goes on. `None` is no limit.
+    fn drain(self) -> Option<Duration> {
+        match self {
+            Self::Never => None,
+            Self::After { drain, .. } | Self::AlwaysOn { drain } => Some(drain),
+        }
+    }
 }
 
 /// How to run the worker.
@@ -95,6 +106,13 @@ pub struct Config {
     pub start_timeout: Duration,
     /// `NEXT_MANUAL_SIG_HANDLE`: after a signal the app itself ends the worker.
     pub manual_signals: bool,
+}
+
+impl Config {
+    /// Whether the server has other apps too. Then the app gets nothing from the place where the server runs.
+    fn is_one_of_many(&self) -> bool {
+        !self.name.is_empty()
+    }
 }
 
 /// A worker that accepts requests.
@@ -550,7 +568,7 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
             shared.activity.idle(idle).await;
             idle
         }
-        Sleep::Never | Sleep::AlwaysOn => std::future::pending().await,
+        Sleep::Never | Sleep::AlwaysOn { .. } => std::future::pending().await,
     };
     loop {
         signal.mark_unchanged();
@@ -667,7 +685,7 @@ fn ended_by_signal(
 async fn replace(running: Running, shared: Arc<Shared>, stop: CancellationToken) {
     let _ = timeout(LAST_REQUESTS, stop.cancelled()).await;
     let group = running.group;
-    drain(running, &shared, None).await;
+    drain(running, &shared, shared.config.sleep.drain()).await;
     end_group(&shared, group).await;
 }
 
@@ -694,6 +712,23 @@ async fn end_group(shared: &Shared, group: Option<Pid>) {
     }
 }
 
+/// Kills the processes of a start that nobody waits for any more: the server stops meanwhile.
+struct Unfinished(Option<Pid>);
+
+impl Unfinished {
+    fn new(config: &Config, group: Option<Pid>) -> Self {
+        Self(group.filter(|_| config.sleep != Sleep::Never))
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
 /// Ends the worker of an app that fell asleep.
 async fn retire(mut running: Running, shared: Arc<Shared>) {
     // As before a stop: apps send their last telemetry in such a handler.
@@ -702,12 +737,8 @@ async fn retire(mut running: Running, shared: Arc<Shared>) {
     let signal = name.to_owned();
     // An error means that the worker is gone; its exit comes next.
     let _ = running.control.send(ToWorker::Signal { signal });
-    let most = match shared.config.sleep {
-        Sleep::After { drain, .. } => Some(drain),
-        Sleep::Never | Sleep::AlwaysOn => None,
-    };
     let group = running.group;
-    drain(running, &shared, most).await;
+    drain(running, &shared, shared.config.sleep.drain()).await;
     end_group(&shared, group).await;
     shared.draining.fetch_sub(1, Ordering::Relaxed);
 }
@@ -780,7 +811,7 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         let started = tokio::select! {
             () = stop.cancelled() => break,
             started = async {
-                if shared.config.sleep != Sleep::AlwaysOn {
+                if !matches!(shared.config.sleep, Sleep::AlwaysOn { .. }) {
                     shared.demand.notified().await;
                 }
                 set(&shared, State::Starting);
@@ -827,6 +858,7 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     set(&shared, State::Closed);
                     let after = AfterSignal::Exited(code);
                     shared.after_signal.send_replace(Some(after));
+                    end_group(&shared, running.group).await;
                     break;
                 }
                 let (shared, group) = (Arc::clone(&shared), running.group);
@@ -924,22 +956,27 @@ fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> 
     command
         .arg(&config.script)
         .args([&config.build, http, control])
-        // Bun reads `.env` where it starts, and the folder of the server can have one with its secrets
-        // (SEC-1). This folder has none; the worker reads those of the app itself.
-        .current_dir(&config.build)
         .env_clear()
         .envs(config.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         // With several apps, each line needs the name of its app.
-        .stdout(if config.name.is_empty() {
-            Stdio::inherit()
-        } else {
+        .stdout(if config.is_one_of_many() {
             Stdio::piped()
+        } else {
+            Stdio::inherit()
         })
         .stderr(Stdio::piped())
         // Its own group: Ctrl-C reaches only us, and we drain the worker.
         .process_group(0)
         .kill_on_drop(true);
+    if config.is_one_of_many() {
+        command
+            // Our variables win over the `.env` files of the app exactly as they are.
+            .arg("exact-env")
+            // Bun reads `.env` where it starts, and the folder of the server can have one with its secrets
+            // (SEC-1). This folder has none; the worker reads those of the app itself.
+            .current_dir(&config.build);
+    }
     command
 }
 
@@ -1006,6 +1043,7 @@ async fn start(
     let group = child
         .id()
         .and_then(|pid| Pid::from_raw(pid.try_into().ok()?));
+    let mut unfinished = Unfinished::new(config, group);
     let heap_full = Arc::new(AtomicBool::new(false));
     let label = log::label(&config.name);
     if let Some(pipe) = child.stdout.take() {
@@ -1034,6 +1072,7 @@ async fn start(
     match result {
         Ok((reader, control, pid, tags)) => {
             shared.activity.started(generation);
+            unfinished.0 = None;
             Ok(Running {
                 worker: Arc::new(Worker {
                     generation,
@@ -1055,6 +1094,7 @@ async fn start(
         Err(message) => {
             let _ = child.kill().await;
             end_group(shared, group).await;
+            unfinished.0 = None;
             if let Some(stderr) = stderr {
                 let _ = timeout(Duration::from_secs(1), stderr).await;
             }

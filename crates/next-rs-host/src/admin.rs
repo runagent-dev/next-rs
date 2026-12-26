@@ -61,6 +61,14 @@ impl Drop for Serving {
     }
 }
 
+/// The system has a limit of about 100 bytes.
+fn check_length(path: &Path) -> io::Result<()> {
+    let address = std::os::unix::net::SocketAddr::from_pathname(path);
+    address
+        .map(drop)
+        .map_err(|e| io::Error::new(e.kind(), "the path is too long for a socket"))
+}
+
 impl Socket {
     pub fn new(path: &Path) -> io::Result<Self> {
         Self::make(path).map_err(|e| {
@@ -73,6 +81,8 @@ impl Socket {
     }
 
     fn make(path: &Path) -> io::Result<Self> {
+        // The rename below works with any length, but then nobody could connect.
+        check_length(path)?;
         let folder = path.parent().unwrap_or(Path::new("/"));
         DirBuilder::new()
             .recursive(true)
@@ -101,6 +111,7 @@ impl Socket {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(folder)?;
         let new = private.path().join("s");
+        check_length(&new)?;
         let listener = UnixListener::bind(&new)?;
         fs::set_permissions(&new, Permissions::from_mode(0o600))?;
         fs::rename(&new, path)?;
@@ -200,6 +211,10 @@ mod tests {
             assert_eq!(fs::symlink_metadata(&path).expect("there").ino(), before);
             let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
         }
+        // Nobody could connect to it.
+        let long = folder.path().join("x".repeat(100));
+        let error = Socket::new(&long).err().expect("too long");
+        assert!(error.to_string().contains("too long"), "{error}");
         // What a server that was killed leaves.
         drop(std::os::unix::net::UnixListener::bind(&path));
         let socket = Socket::new(&path).expect("replaced");

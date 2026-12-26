@@ -141,6 +141,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal(await server.stop(), STOPPED);
   });
 
+  test('RUN-1 the worker starts in the folder of the server, as relative paths in NODE_OPTIONS need', { skip: skip || (isBun && 'Bun does not read NODE_OPTIONS') }, async () => {
+    // The harness starts the server in the root of the repository.
+    const server = await nextRs(dir, { env: { NODE_OPTIONS: '--require=./package.json' } });
+    assert.equal((await fetchRaw(server, '/dash')).status, 200, server.log);
+  });
+
   test('RUN-1 requests wait for the worker also after many crashes', { skip }, async () => {
     const server = await nextRs(dir);
     for (let i = 0; i < 6; i++) {

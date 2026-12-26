@@ -196,13 +196,29 @@ impl Connections {
 /// app itself (`__NEXT_PRIVATE_ORIGIN`), and so do apps, to `localhost` and `PORT`. At the address of
 /// the server such a request does not name the app.
 ///
-/// The second listener has the same port at `::1`, where some systems find `localhost` first. Without IPv6, or
-/// when another program has that port there, the first is enough.
+/// The second listener has the same port at `::1`, where some systems find `localhost` first. Without IPv6 the
+/// first is enough.
 async fn own_listeners() -> io::Result<(TcpListener, Option<TcpListener>)> {
-    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut tries = 0;
+    loop {
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        match same_port(&first).await {
+            Ok(second) => return Ok((first, second)),
+            Err(_) if tries < 20 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The listener at `::1` with the port of `first`. An error when another program has that port: the requests
+/// of the app would go there.
+async fn same_port(first: &TcpListener) -> io::Result<Option<TcpListener>> {
     let port = first.local_addr()?.port();
-    let second = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await;
-    Ok((first, second.ok()))
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+        Ok(second) => Ok(Some(second)),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Serves the apps until SIGTERM or SIGINT, then finishes the open requests. Gives the exit code.
@@ -320,4 +336,28 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
     own_connections.abort.cancel();
     drop(admin);
     Ok(own.unwrap_or(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn app_1_another_program_does_not_get_the_requests_of_an_app_to_itself() {
+        for _ in 0..20 {
+            let Ok(other) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+                return; // No IPv6 here.
+            };
+            let port = other.local_addr().expect("address").port();
+            // Somebody else can have this one.
+            let Ok(first) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await else {
+                continue;
+            };
+            same_port(&first).await.expect_err("taken");
+            drop(other);
+            same_port(&first).await.expect("free").expect("IPv6");
+            return;
+        }
+        panic!("no free port");
+    }
 }

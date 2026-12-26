@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use next_rs_host::{App, Options};
 use next_rs_supervisor::{Sleep, log};
+use serde::Deserialize;
 
 use crate::start::{own_program, resolve_address, run_server, worker};
 use crate::{config, env_file};
@@ -73,7 +75,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     let config = config::load(file.as_ref())?;
     let drain = config.drain_timeout;
-    let mut builds = HashMap::new();
+    let (mut builds, mut written) = (HashMap::new(), HashMap::new());
     let mut apps = vec![];
     for app in config.apps {
         let name = app.name.clone();
@@ -92,6 +94,17 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
                 return Err(
                     format!("{other} and {name} have the same build in {folder}. {why}").into(),
                 );
+            }
+        }
+        for file in written_files(&app.build) {
+            // Also a hard link, as `cp -al` makes it, is the same file.
+            let Ok(meta) = file.metadata() else { continue };
+            if let Some(other) = written.insert((meta.dev(), meta.ino()), name.clone())
+                && other != name
+            {
+                let file = file.display();
+                let why = "A worker writes to it. Give each app its own copy";
+                return Err(format!("{other} and {name} share the file {file}. {why}").into());
             }
         }
         apps.push(app);
@@ -113,15 +126,52 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     run_server(apps, options)
 }
 
+/// The files of a build that Next.js writes again in place: its pages and the values of `fetch`
+/// (`file-system-cache.ts`).
+fn written_files(build: &Path) -> Vec<PathBuf> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Folders {
+        project_dir: PathBuf,
+        dist_dir: PathBuf,
+    }
+    // The server says what is wrong with a manifest.
+    let text = std::fs::read(build.join("next-rs-manifest.json")).unwrap_or_default();
+    let Ok(at) = serde_json::from_slice::<Folders>(&text) else {
+        return vec![];
+    };
+    let dist = build.join("files").join(at.project_dir).join(at.dist_dir);
+    let mut folders = vec![
+        dist.join("server/route-cache"),
+        dist.join("cache/fetch-cache"),
+    ];
+    let mut files = vec![];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
     let build = app.build.canonicalize();
     let build = build.map_err(|e| format!("cannot open the build {}: {e}", app.build.display()))?;
     let mut worker = worker(&build, app.runtime, app.memory_profile, app.max_heap);
+    if !worker.script.is_file() {
+        let script = worker.script.display();
+        return Err(format!("{script} is missing. Build the app again"));
+    }
     worker.name = Arc::from(app.name);
     worker.start_timeout = app.start_timeout;
     worker.queue_limit = Some(app.queue_limit);
     worker.sleep = if app.always_on {
-        Sleep::AlwaysOn
+        Sleep::AlwaysOn { drain }
     } else {
         let idle = app.idle_timeout;
         Sleep::After { idle, drain }

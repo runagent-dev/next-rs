@@ -1,6 +1,9 @@
 // Runs the built Next.js handlers of one app. The next-rs server starts it, on Node or Bun:
 //
-//   node worker.mjs <build-dir> <http-socket> <control-socket>
+//   node worker.mjs <build-dir> <http-socket> <control-socket> [exact-env]
+//
+// With `exact-env`, the variables of this process stay as they are. Otherwise a `$NAME` in one that a .env
+// file of the app has too becomes a value, as under `next start`.
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
@@ -51,7 +54,7 @@ function onSignal(name) {
 /** Settles when the app has seen the last signal. */
 let handled;
 
-const [buildDir, httpSocket, controlSocket] = process.argv.slice(2).map((p) => resolve(p));
+const [buildDir, httpSocket, controlSocket] = process.argv.slice(2, 5).map((p) => resolve(p));
 const manifest = JSON.parse(readFileSync(join(buildDir, 'next-rs-manifest.json'), 'utf8'));
 const files = join(buildDir, 'files');
 const projectDir = join(files, manifest.projectDir);
@@ -59,7 +62,9 @@ const projectDir = join(files, manifest.projectDir);
 // Handlers find their manifests from the working directory, as under `next start`.
 process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
+const given = process.argv[5] === 'exact-env' ? { ...process.env } : {};
 createRequire(import.meta.url)('./env/index.cjs').loadEnvConfig(projectDir, false, { info() {}, error: console.error });
+Object.assign(process.env, given);
 
 const require = createRequire(join(projectDir, 'package.json'));
 prepare(require);

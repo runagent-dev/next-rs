@@ -22,8 +22,9 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use next_rs_protocol::control::{
-    self, DRAINED, FromWorker, MAX_MESSAGE, PROTOCOL_VERSION, Tag, ToWorker,
+    self, DRAINED, FromWorker, MAX_MESSAGE, OLDEST_VERSION, PROTOCOL_VERSION, Tag, ToWorker,
 };
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
@@ -372,7 +373,8 @@ impl Supervisor {
                     State::Asleep | State::Starting if now.failures.0 > failures => {
                         return Err(Unavailable(now.failures.1.clone()));
                     }
-                    State::Asleep | State::Starting => self.shared.demand.notify_one(),
+                    State::Asleep => self.shared.demand.notify_one(),
+                    State::Starting => {}
                 }
             }
             if place.is_none() {
@@ -479,6 +481,8 @@ impl Supervisor {
 /// A started worker process.
 struct Running {
     worker: Arc<Worker>,
+    /// The process group: the worker and what it started.
+    group: Option<Pid>,
     alive: Option<Alive>,
     _sockets: Sockets,
     child: Child,
@@ -662,7 +666,32 @@ fn ended_by_signal(
 /// it, and a worker that drains closes the connections where it sees none.
 async fn replace(running: Running, shared: Arc<Shared>, stop: CancellationToken) {
     let _ = timeout(LAST_REQUESTS, stop.cancelled()).await;
+    let group = running.group;
     drain(running, &shared, None).await;
+    end_group(&shared, group).await;
+}
+
+/// How long the programs that a worker started get to end.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// Ends what a worker started and left behind. An app that sleeps and wakes would collect such programs.
+/// Under `next start` they go on, so with `Sleep::Never` they do here too.
+async fn end_group(shared: &Shared, group: Option<Pid>) {
+    let Some(group) = group.filter(|_| shared.config.sleep != Sleep::Never) else {
+        return;
+    };
+    // The number stays taken as long as one process of the group is there.
+    if kill_process_group(group, Signal::TERM).is_err() {
+        return;
+    }
+    let end = Instant::now() + LAST_WORDS;
+    while test_kill_process_group(group).is_ok() {
+        if Instant::now() >= end {
+            let _ = kill_process_group(group, Signal::KILL);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Ends the worker of an app that fell asleep.
@@ -671,8 +700,32 @@ async fn retire(running: Running, shared: Arc<Shared>) {
         Sleep::After { drain, .. } => Some(drain),
         Sleep::Never | Sleep::AlwaysOn => None,
     };
+    let group = running.group;
     drain(running, &shared, most).await;
+    end_group(&shared, group).await;
     shared.draining.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Notes the end of a worker that nobody asked to end. Gives whether its heap was full, and what the log
+/// says.
+async fn crashed(
+    shared: &Shared,
+    running: Running,
+    exit: io::Result<ExitStatus>,
+) -> (bool, String) {
+    shared.status.send_modify(|status| {
+        status.state = State::Asleep;
+        status.crashes += 1;
+    });
+    // Before the next start: a message of the old worker must not arrive late.
+    let _ = running.messages.await;
+    if let Some(stderr) = running.stderr {
+        // Bounded, because a child of the worker may keep the pipe open.
+        let _ = timeout(Duration::from_secs(1), stderr).await;
+    }
+    let why = format!("the worker stopped: {}", describe(exit));
+    log::error(format_args!("{why}"));
+    (running.heap_full.load(Ordering::Relaxed), why)
 }
 
 /// The time after repeated crashes when requests get an error. `false` when the server stops.
@@ -700,16 +753,12 @@ async fn forget_demand(shared: &Shared) {
 }
 
 /// Gives the worker, which took `time` to start, to those who wait for it.
-async fn ready(shared: &Shared, running: &Running, time: Duration) {
-    shared.activity.started();
+fn ready(shared: &Shared, running: &Running, time: Duration) {
     shared.status.send_modify(|status| {
         status.state = State::Ready(Arc::clone(&running.worker));
         status.wakes += 1;
         status.last_wake = Some(time);
     });
-    // Several requests may have asked for this one worker. What is left of that must not start
-    // another one after a crash.
-    forget_demand(shared).await;
 }
 
 async fn run(shared: Arc<Shared>, stop: CancellationToken) {
@@ -729,6 +778,9 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     shared.demand.notified().await;
                 }
                 set(&shared, State::Starting);
+                // Several requests may have asked for this one worker. What is left of that must not start
+                // another one. From here on nobody asks, and all wait for this one.
+                forget_demand(&shared).await;
                 sleep_until(not_before).await;
                 demanded = Instant::now();
                 start(&shared, generation, heap).await
@@ -739,7 +791,7 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
         let (heap_full, why) = match started {
             Ok(mut running) => {
                 was_stopped = false;
-                ready(&shared, &running, demanded.elapsed()).await;
+                ready(&shared, &running, demanded.elapsed());
                 let exit = match watch_over(&mut running, &shared, &stop).await {
                     End::Exit(exit) => exit,
                     End::Lost => {
@@ -759,7 +811,9 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     }
                     End::Stop => {
                         set(&shared, State::Closed);
+                        let group = running.group;
                         drain(running, &shared, None).await;
+                        end_group(&shared, group).await;
                         break;
                     }
                 };
@@ -769,19 +823,10 @@ async fn run(shared: Arc<Shared>, stop: CancellationToken) {
                     shared.after_signal.send_replace(Some(after));
                     break;
                 }
-                shared.status.send_modify(|status| {
-                    status.state = State::Asleep;
-                    status.crashes += 1;
-                });
-                // Before the next start: a message of the old worker must not arrive late.
-                let _ = running.messages.await;
-                if let Some(stderr) = running.stderr {
-                    // Bounded, because a child of the worker may keep the pipe open.
-                    let _ = timeout(Duration::from_secs(1), stderr).await;
-                }
-                let why = format!("the worker stopped: {}", describe(exit));
-                log::error(format_args!("{why}"));
-                (running.heap_full.load(Ordering::Relaxed), why)
+                let (shared, group) = (Arc::clone(&shared), running.group);
+                let crash = crashed(&shared, running, exit).await;
+                replaced.spawn(async move { end_group(&shared, group).await });
+                crash
             }
             Err(failure) if failure.stopped && !was_stopped => {
                 // The next one gets no such signal, unless somebody sends another.
@@ -851,9 +896,19 @@ fn describe(exit: io::Result<ExitStatus>) -> String {
     }
 }
 
+/// A path to the runtime does not depend on the folder where the process starts. A name alone is a
+/// program in `$PATH`.
+fn program(runtime: &Path) -> PathBuf {
+    if runtime.components().count() > 1 {
+        std::path::absolute(runtime).unwrap_or_else(|_| runtime.to_owned())
+    } else {
+        runtime.to_owned()
+    }
+}
+
 /// The process of a worker.
 fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> Command {
-    let mut command = Command::new(&config.runtime);
+    let mut command = Command::new(program(&config.runtime));
     command.args(&config.flags);
     if let Some(heap) = heap {
         command.arg(format!("--max-old-space-size={}", heap.start));
@@ -861,6 +916,9 @@ fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> 
     command
         .arg(&config.script)
         .args([&config.build, http, control])
+        // Bun reads `.env` where it starts, and the folder of the server can have one with its secrets
+        // (SEC-1). This folder has none; the worker reads those of the app itself.
+        .current_dir(&config.build)
         .env_clear()
         .envs(config.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
@@ -875,6 +933,38 @@ fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> 
         .process_group(0)
         .kill_on_drop(true);
     command
+}
+
+/// Waits until the worker accepts requests. Gives the connection to it, its process, and the number of the
+/// last tag that it heard of.
+async fn shake_hands(
+    shared: &Shared,
+    listener: &UnixListener,
+    generation: u64,
+) -> io::Result<(OwnedReadHalf, OwnedWriteHalf, u32, u64)> {
+    let (stream, _) = listener.accept().await?;
+    let (mut reader, mut writer) = stream.into_split();
+    let pid = match receive(&mut reader).await? {
+        Some(FromWorker::Hello { protocol, pid })
+            if (OLDEST_VERSION..=PROTOCOL_VERSION).contains(&protocol) =>
+        {
+            pid
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "expected `hello` with protocol {PROTOCOL_VERSION}, got {other:?}. Build the app again"
+            )));
+        }
+    };
+    let (last_tag, tags) = tags_after(shared, 0, generation);
+    for message in tag_messages(tags) {
+        send(&mut writer, &message).await?;
+    }
+    send(&mut writer, &ToWorker::Start).await?;
+    match receive(&mut reader).await? {
+        Some(FromWorker::Ready) => Ok((reader, writer, pid, last_tag)),
+        other => Err(io::Error::other(format!("expected `ready`, got {other:?}"))),
+    }
 }
 
 async fn start(
@@ -905,6 +995,9 @@ async fn start(
             ))
         })?;
     let alive = child.id().map(|pid| Alive::new(shared, pid));
+    let group = child
+        .id()
+        .and_then(|pid| Pid::from_raw(pid.try_into().ok()?));
     let heap_full = Arc::new(AtomicBool::new(false));
     let label = log::label(&config.name);
     if let Some(pipe) = child.stdout.take() {
@@ -916,27 +1009,7 @@ async fn start(
         tokio::spawn(forward(pipe, out, label, Arc::clone(&heap_full)))
     });
 
-    let handshake = async {
-        let (stream, _) = listener.accept().await?;
-        let (mut reader, mut writer) = stream.into_split();
-        let pid = match receive(&mut reader).await? {
-            Some(FromWorker::Hello { protocol, pid }) if protocol == PROTOCOL_VERSION => pid,
-            other => {
-                return Err(io::Error::other(format!(
-                    "expected `hello` with protocol {PROTOCOL_VERSION}, got {other:?}"
-                )));
-            }
-        };
-        let (last_tag, tags) = tags_after(shared, 0, generation);
-        for message in tag_messages(tags) {
-            send(&mut writer, &message).await?;
-        }
-        send(&mut writer, &ToWorker::Start).await?;
-        match receive(&mut reader).await? {
-            Some(FromWorker::Ready) => Ok((reader, writer, pid, last_tag)),
-            other => Err(io::Error::other(format!("expected `ready`, got {other:?}"))),
-        }
-    };
+    let handshake = shake_hands(shared, &listener, generation);
     let mut stopped = false;
     let result = tokio::select! {
         result = timeout(config.start_timeout, handshake) => match result {
@@ -951,24 +1024,29 @@ async fn start(
         }
     };
     match result {
-        Ok((reader, control, pid, tags)) => Ok(Running {
-            worker: Arc::new(Worker {
-                generation,
-                pid,
-                socket: http,
-            }),
-            alive,
-            _sockets: sockets,
-            child,
-            control: write_all(control),
-            signal: None,
-            tags,
-            messages: listen(shared, reader, generation),
-            heap_full,
-            stderr,
-        }),
+        Ok((reader, control, pid, tags)) => {
+            shared.activity.started(generation);
+            Ok(Running {
+                worker: Arc::new(Worker {
+                    generation,
+                    pid,
+                    socket: http,
+                }),
+                group,
+                alive,
+                _sockets: sockets,
+                child,
+                control: write_all(control),
+                signal: None,
+                tags,
+                messages: listen(shared, reader, generation),
+                heap_full,
+                stderr,
+            })
+        }
         Err(message) => {
             let _ = child.kill().await;
+            end_group(shared, group).await;
             if let Some(stderr) = stderr {
                 let _ = timeout(Duration::from_secs(1), stderr).await;
             }
@@ -981,6 +1059,9 @@ async fn start(
     }
 }
 
+/// A longer line goes on in parts, so that an app cannot fill our memory with one.
+const MAX_LINE: u64 = 64 * 1024;
+
 /// Passes the output of the worker on, with `label` before each line, and notes when its heap is full.
 async fn forward(
     pipe: impl AsyncRead + Unpin,
@@ -990,12 +1071,20 @@ async fn forward(
 ) {
     let mut lines = BufReader::new(pipe);
     let mut line = label.clone().into_bytes();
-    while let Ok(1..) = lines.read_until(b'\n', &mut line).await {
+    while let Ok(1..) = (&mut lines)
+        .take(MAX_LINE)
+        .read_until(b'\n', &mut line)
+        .await
+    {
         if String::from_utf8_lossy(&line).contains(HEAP_FULL) {
             heap_full.store(true, Ordering::Relaxed);
         }
         let _ = out.write_all(&line).await;
-        line.truncate(label.len());
+        let is_whole = line.ends_with(b"\n");
+        line.clear();
+        if is_whole {
+            line.extend_from_slice(label.as_bytes());
+        }
     }
 }
 

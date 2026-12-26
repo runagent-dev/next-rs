@@ -43,6 +43,17 @@ const routes = Object.fromEntries(kinds.map((kind) => [kind, JSON.parse(readFile
 const kindOf = (app) => app.replace(/-\d+$/, '');
 const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' };
 
+/** Whether systemd can give the servers of one case a cgroup, for the memory as the kernel counts it. */
+const scopes = await exec('systemd-run', ['--user', '--scope', '--quiet', 'true']).then(() => true, () => false);
+let slice;
+/** The memory of that cgroup in MiB, with its share of the file cache. */
+function cgroup(server) {
+  if (!scopes) return undefined;
+  const own = readFileSync(`/proc/${server.pid}/cgroup`, 'utf8').trim().split('::')[1];
+  if (!own.includes(slice)) throw new Error(`${own} is not in ${slice}`);
+  return Number(readFileSync(`/sys/fs/cgroup${dirname(own)}/memory.current`, 'utf8')) / 2 ** 20;
+}
+
 /** Milliseconds until the first byte of the answer. */
 const firstByte = (port, app, path) => new Promise((resolve, reject) => {
   const began = performance.now();
@@ -59,24 +70,26 @@ async function visit(apps, portOf) {
 }
 
 /** Requests for the two active apps. Gives the memory meanwhile, and how the requests went. */
-async function busy(memory, portOf) {
-  const samples = [];
+async function busy(servers, portOf) {
+  const [samples, kernel] = [[], []];
   // Their wakes are measured apart.
   for (const app of ACTIVE) await firstByte(portOf(app), app, routes[kindOf(app)].mix[0]);
   const orders = (app) => JSON.stringify({ port: portOf(app), host: `${app}.test`, paths: routes[kindOf(app)].mix, users: 5, seconds: 6, rate: RATE });
   const loads = ACTIVE.map((app) => exec('taskset', ['-c', LOAD_CPUS.join(), process.execPath, join(root, 'bench/load.mjs'), orders(app)], { maxBuffer: 1 << 28 }));
   await pause(3000);
   for (let i = 0; i < 5; i++) {
-    samples.push(memory());
+    samples.push(servers.reduce((sum, server) => sum + pss(server.pid), 0));
+    kernel.push(cgroup(servers[0]));
     await pause(400);
   }
   const answers = (await Promise.all(loads)).map(({ stdout }) => JSON.parse(stdout));
-  return { memory: median(samples), p95: percentile(answers.flatMap((a) => a.latencies), 95), errors: answers.reduce((n, a) => n + a.errors, 0) };
+  return { memory: median(samples), cgroup: scopes ? median(kernel) : undefined, p95: percentile(answers.flatMap((a) => a.latencies), 95), errors: answers.reduce((n, a) => n + a.errors, 0) };
 }
 
 /** Starts a server on the CPUs for servers. `stop` waits for its end. */
 function start(argv, cwd) {
-  const child = spawn('taskset', ['-c', SERVER_CPUS, ...argv], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const [program, ...args] = [...(scopes ? ['systemd-run', '--user', '--scope', '--quiet', `--slice=${slice}`] : []), 'taskset', '-c', SERVER_CPUS, ...argv];
+  const child = spawn(program, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const server = { pid: child.pid, log: '' };
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => (server.log += d));
   const exited = new Promise((resolve) => child.once('exit', resolve));
@@ -98,13 +111,12 @@ const SYSTEMS = {
   async 'next start'(apps, dirs) {
     const portOf = (app) => PORT + apps.indexOf(app);
     const servers = apps.map((app) => start([process.execPath, next, 'start', '-H', '127.0.0.1', '-p', String(portOf(app))], dirs[app]));
-    const memory = () => servers.reduce((sum, server) => sum + pss(server.pid), 0);
     try {
       await Promise.all(servers.map((server) => server.ready()));
-      const fresh = await busy(memory, portOf);
+      const fresh = await busy(servers, portOf);
       await visit(apps, portOf);
-      const after = await busy(memory, portOf);
-      return { activeFresh: fresh.memory, active: after.memory, p95: after.p95, errors: fresh.errors + after.errors };
+      const after = await busy(servers, portOf);
+      return { activeFresh: fresh.memory, active: after.memory, activeCgroup: after.cgroup, p95: after.p95, errors: fresh.errors + after.errors };
     } finally {
       await Promise.all(servers.map((server) => server.stop()));
     }
@@ -125,15 +137,15 @@ const SYSTEMS = {
       const unused = pss(server.pid);
       await visit(apps, portOf);
       await allAsleep();
-      const asleep = pss(server.pid);
-      const after = await busy(() => pss(server.pid), portOf);
+      const [asleep, asleepCgroup] = [pss(server.pid), cgroup(server)];
+      const after = await busy([server], portOf);
       await allAsleep();
       const wakes = [];
       for (const app of apps) {
         const { dynamic } = routes[kindOf(app)];
         if (dynamic) wakes.push(await firstByte(PORT, app, dynamic));
       }
-      return { unused, asleep, active: after.memory, p95: after.p95, errors: after.errors, wakes };
+      return { unused, asleep, asleepCgroup, active: after.memory, activeCgroup: after.cgroup, p95: after.p95, errors: after.errors, wakes };
     } finally {
       await server.stop();
     }
@@ -151,6 +163,7 @@ function report({ about, results }) {
     `- ${about.apps} apps: ${kinds.length} kinds, ${about.apps / kinds.length} copies of each. ${ACTIVE.join(' and ')} had ${RATE} requests per second each. ${about.runs} runs, in turns; medians, with the range in parentheses.`,
     `- next-rs had its default settings, except idle_timeout = "${IDLE}" to keep the test short (default 10 minutes).`,
     `- p95 latency of the active apps: next start ${of('next start', 'p95').toFixed(0)} ms, next-rs ${of('next-rs', 'p95').toFixed(0)} ms.`,
+    `- As the cgroup counts it, with file cache: ${results.some((r) => r.activeCgroup) ? `next start ${of('next start', 'activeCgroup').toFixed(0)} MiB, next-rs ${of('next-rs', 'activeCgroup').toFixed(0)} MiB with 2 active apps and ${of('next-rs', 'asleepCgroup').toFixed(0)} MiB asleep` : 'not measured'}.`,
     `- The next-rs server before any request: ${of('next-rs', 'unused').toFixed(0)} MiB.`,
     `- Failed requests: ${results.reduce((n, r) => n + r.errors, 0)}.`,
   ].join('\n');
@@ -159,6 +172,8 @@ function report({ about, results }) {
 if (command === 'report' && file) {
   console.log(report(JSON.parse(readFileSync(file, 'utf8'))));
 } else if (command === 'run') {
+  // This process also sends requests: those that wake an app.
+  await exec('taskset', ['-a', '-cp', LOAD_CPUS.join(), String(process.pid)]);
   await exec('cargo', ['build', '--release', '--locked', '-p', 'next-rs-cli'], { cwd: root });
   const apps = names(kinds, Number(options.copies));
   const folder = join(oracle, '.work-bench-many');
@@ -176,6 +191,7 @@ if (command === 'report' && file) {
     for (let run = 0; run < runs; run++) {
       for (const system of order(Object.keys(SYSTEMS), run)) {
         const load = loadavg()[0];
+        slice = `nextrsbench${process.pid}n${results.length}.slice`;
         const result = { run, system, load, ...(await SYSTEMS[system](apps, dirs, folder)) };
         results.push(result);
         console.error(`${run + 1}/${runs} ${system}: ${Math.round(result.active)} MiB active${result.asleep ? `, ${result.asleep.toFixed(1)} MiB asleep, p95 wake ${Math.round(percentile(result.wakes, 95))} ms` : ''}, ${result.errors} errors`);

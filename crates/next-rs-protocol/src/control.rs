@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 /// Both sides must speak the same version; the worker says it in `ready`.
 pub const PROTOCOL_VERSION: u32 = 5;
 
+/// The oldest version of a worker that still works: a build has its own copy of the worker. Version 4 has no
+/// `waitUntil` messages. Such an app can fall asleep during that work, and then has the drain timeout for it.
+pub const OLDEST_VERSION: u32 = 4;
+
 /// The exit code of a worker that ends because of `drain`. With any other the app ended it.
 pub const DRAINED: i32 = 94;
 

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::Either;
 use http::{Request, Response};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -150,7 +151,9 @@ impl To {
 #[derive(Clone)]
 struct Connections {
     http: hyper::server::conn::http1::Builder,
-    graceful: Arc<GracefulShutdown>,
+    /// Asks the connections to end after their request. `None` at the address of one app of many, where only
+    /// workers connect: they need it until they have ended.
+    graceful: Option<Arc<GracefulShutdown>>,
     /// Closes the connections.
     abort: CancellationToken,
 }
@@ -178,15 +181,12 @@ impl Connections {
                     async move { Ok::<_, Infallible>(to.handle(request, peer).await) }
                 }),
             );
-            let connection = self.graceful.watch(connection);
-            let abort = self.abort.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    // The client went away, or sent something that is not HTTP. Neither is our error.
-                    _ = connection => {}
-                    () = abort.cancelled() => {}
-                }
-            });
+            // An error means that the client went away, or sent something that is not HTTP. Neither is ours.
+            let connection = match &self.graceful {
+                Some(graceful) => Either::Left(graceful.watch(connection)),
+                None => Either::Right(connection),
+            };
+            tokio::spawn(self.abort.clone().run_until_cancelled_owned(connection));
         }
     }
 }
@@ -233,11 +233,16 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
         .max_headers(2000);
     let connections = Connections {
         http,
-        graceful: Arc::default(),
+        graceful: Some(Arc::default()),
         abort: CancellationToken::new(),
     };
     // Dropping them closes the listeners.
-    let mut listeners = JoinSet::new();
+    let (mut public, mut own_listeners) = (JoinSet::new(), JoinSet::new());
+    let own_connections = Connections {
+        graceful: None,
+        abort: CancellationToken::new(),
+        ..connections.clone()
+    };
     let mut sites = vec![];
     for app in apps {
         let name = Arc::clone(&app.worker.name);
@@ -262,7 +267,7 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
         let site = Arc::new(site);
         if let Some(own) = own {
             let to = To::One(Arc::clone(&site));
-            listeners.spawn(connections.clone().accept(own, to));
+            own_listeners.spawn(own_connections.clone().accept(own, to));
         }
         sites.push(site);
     }
@@ -271,25 +276,29 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
         Some(only) => To::One(Arc::clone(only)),
         None => To::Named(Arc::clone(&apps)),
     };
-    listeners.spawn(connections.clone().accept(listener, to));
+    public.spawn(connections.clone().accept(listener, to));
     let admin = admin.map(|socket| socket.serve(Arc::clone(&apps)));
     log::info(format_args!("ready on http://{address}"));
 
     let code = next_signal(&mut signals, &apps).await;
     // Also waits until none of them has `connections`.
-    listeners.shutdown().await;
+    public.shutdown().await;
     // One deadline for the requests and for the workers.
     let deadline = Instant::now() + options.drain_timeout;
     let Connections {
         graceful, abort, ..
     } = connections;
-    let graceful = Arc::into_inner(graceful).ok_or("a listener still runs")?;
+    let graceful = graceful.and_then(Arc::into_inner);
+    let graceful = graceful.ok_or("a listener still runs")?;
     if timeout_at(deadline, graceful.shutdown()).await.is_err() {
         log::error(format_args!("some requests did not finish in time"));
         abort.cancel();
     }
     let deadline = deadline.max(Instant::now() + LAST_CALL);
     let own = apps.stop(deadline).await;
+    // No worker is left that could ask.
+    drop(own_listeners);
+    own_connections.abort.cancel();
     drop(admin);
     Ok(own.unwrap_or(code))
 }

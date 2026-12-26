@@ -21,6 +21,10 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
         }
         let (name, plain) = rest[..end]
             .split_once('=')
+            // Also `name: value`, as long as nothing is between the name and the colon.
+            .into_iter()
+            .chain(rest[..end].split_once(": "))
+            .min_by_key(|(name, _)| name.len())
             .ok_or_else(|| wrong("has no `=`"))?;
         let name = name.trim();
         let name = match name.split_once(char::is_whitespace) {

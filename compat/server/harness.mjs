@@ -86,7 +86,7 @@ const toToml = (table) => Object.entries(table).map(([key, value]) => `${key} = 
  * `next-rs serve` for many apps. Each app has `name`, `build` and `hosts`, and `env` as an object for its `env_file`.
  * `server.folder` has the config and the admin socket.
  */
-export async function nextRsServe(apps, { defaults = {}, env: more = {} } = {}) {
+export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare } = {}) {
   const port = await freePort();
   const folder = mkdtempSync(join(tmpdir(), 'next-rs-serve-'));
   cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
@@ -101,7 +101,9 @@ export async function nextRsServe(apps, { defaults = {}, env: more = {} } = {}) 
     ...tables.map((app) => `[[apps]]\n${toToml(app)}`),
   ];
   writeFileSync(join(folder, 'next-rs.toml'), config.join('\n'));
-  const server = await start(binary, ['serve', '-c', join(folder, 'next-rs.toml')], { cwd: root, env: { ...env, ...more } }, port);
+  // It can add files to the folder where the server starts.
+  await prepare?.(folder);
+  const server = await start(binary, ['serve', '-c', join(folder, 'next-rs.toml')], { cwd: folder, env: { ...env, ...more } }, port);
   /** What `next-rs status --json` says. */
   server.status = async () => {
     const { stdout } = await promisify(execFile)(binary, ['status', '--json', '-c', join(folder, 'next-rs.toml')]);

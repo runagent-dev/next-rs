@@ -11,8 +11,10 @@ struct Counts {
     active: u64,
     /// All requests so far.
     total: u64,
-    /// The generation of the worker that has unfinished `waitUntil` work.
-    background: Option<u64>,
+    /// The generation of the worker that serves.
+    current: u64,
+    /// Whether it has unfinished `waitUntil` work.
+    background: bool,
     /// When the last request or background work ended, or the worker started.
     since: Instant,
 }
@@ -29,7 +31,8 @@ impl Activity {
             counts: Mutex::new(Counts {
                 active: 0,
                 total: 0,
-                background: None,
+                current: 0,
+                background: false,
                 since: Instant::now(),
             }),
             quiet: Notify::new(),
@@ -53,29 +56,32 @@ impl Activity {
         self.quiet.notify_one();
     }
 
-    /// The worker of this generation has background work now, or has finished it.
+    /// The worker of this generation has background work now, or has finished it. One that was replaced
+    /// says nothing about its successor.
     pub fn background(&self, generation: u64, has_work: bool) {
         let mut counts = self.lock();
-        if has_work {
-            counts.background = Some(generation);
-        } else if counts.background == Some(generation) {
-            counts.background = None;
+        if generation != counts.current {
+            return;
+        }
+        counts.background = has_work;
+        if !has_work {
             counts.since = Instant::now();
             self.quiet.notify_one();
         }
     }
 
-    /// A new worker is ready. The work of an earlier one does not keep it awake.
-    pub fn started(&self) {
+    /// A new worker begins, before its first message.
+    pub fn started(&self, generation: u64) {
         let mut counts = self.lock();
-        counts.background = None;
+        counts.current = generation;
+        counts.background = false;
         counts.since = Instant::now();
     }
 
     /// Since when nobody uses the worker. `None` while somebody does.
     fn idle_since(&self) -> Option<Instant> {
         let counts = self.lock();
-        (counts.active == 0 && counts.background.is_none()).then_some(counts.since)
+        (counts.active == 0 && !counts.background).then_some(counts.since)
     }
 
     /// Whether nobody used the worker for this long.
@@ -138,14 +144,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn app_2_background_work_keeps_only_its_own_worker_awake() {
         let activity = Activity::new();
+        activity.started(1);
         activity.background(1, true);
         assert_eq!(wait(&activity).await, None);
         activity.background(1, false);
         assert_eq!(wait(&activity).await, Some(MINUTE));
         // The first worker crashed in the middle of its work.
         activity.background(1, true);
-        activity.started();
+        activity.started(2);
         activity.background(2, true);
+        activity.background(1, false);
+        assert_eq!(wait(&activity).await, None);
+        // The one that was replaced finishes some work of its own.
+        activity.background(1, true);
         activity.background(1, false);
         assert_eq!(wait(&activity).await, None);
         activity.background(2, false);

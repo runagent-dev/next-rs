@@ -31,6 +31,15 @@ What sleep takes away: everything in the memory of the worker, such as a counter
 with timers needs `always_on = true`. APP-6 is P1, but without it such an app could not move to `serve`, and the
 risks of the PRD name it as the fallback for Phase 2.
 
+Programs that a worker started end with it: they get SIGTERM, and SIGKILL after a second. Otherwise each sleep
+could leave some behind. A program in a process group of its own (`detached: true`) goes on.
+
+While the server stops, the private addresses stay open until all workers have ended, so that open answers and
+background work can still get files and pages of their own app that need no worker.
+
+A build has its own copy of the worker. One of protocol 4 still works, but does not say when it has `waitUntil`
+work: such an app can fall asleep during that work, and then has `drain_timeout` for it. Build it again.
+
 ## When an app fails
 
 A crashed worker starts again at the next request, after 100 ms, then 200 ms, and so on up to 5 s. While that pause
@@ -38,4 +47,4 @@ is short, requests wait. When it is longer than 1 s, they get 503 at once until 
 At most `queue_limit` requests of an app wait for its worker; others get 503.
 
 An error in the config, in an `env_file` or in one build keeps the whole server from starting, with the name of the
-app. Two apps cannot have the same build folder, because a worker writes its new pages there.
+app. Two apps cannot have the same build folder, also not through a link, because a worker writes its new pages there.

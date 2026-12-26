@@ -1,12 +1,12 @@
 // Many apps on one server: `next-rs serve`. Each test has a server of its own.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
-import { binary, build, cleanup, fetchRaw, nextRsServe, skip, workers } from './harness.mjs';
+import { binary, build, cleanup, fetchRaw, nextRs, nextRsServe, skip, workers } from './harness.mjs';
 
 let dir;
 before(async () => {
@@ -115,6 +115,88 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.ok(app.wakes > 1 && app.crashes === 0, JSON.stringify(app));
   });
 
+  test('APP-2 a stream that has begun keeps the app awake', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
+    let begun;
+    const started = new Promise((resolve) => (begun = resolve));
+    const slow = get(server, 'app0', '/slow', { onChunk: () => begun() });
+    await started;
+    await pause(500);
+    const [{ state, activeRequests }] = (await server.status()).apps;
+    assert.deepEqual([state, activeRequests], ['ready', 1]);
+    assert.match((await slow).body, /late content/);
+  });
+
+  test('APP-2 what a worker started ends with it', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '200ms' } });
+    const isAlive = (pid) => {
+      try {
+        // A process that ended can wait for its parent to notice.
+        return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'));
+      } catch {
+        return false;
+      }
+    };
+    const child = async () => JSON.parse((await get(server, 'app0', '/api/child', { method: 'POST' })).body).pid;
+    const first = await child();
+    assert.ok(isAlive(first));
+    await until(server, 'app0', (app) => app.state === 'asleep');
+    assert.ok(!isAlive(first));
+    // Also after a crash and at a stop.
+    const second = await child();
+    await get(server, 'app0', '/api/crash', { method: 'POST' });
+    await until(server, 'app0', (app) => app.crashes === 1);
+    const third = await child();
+    for (const end = Date.now() + 5000; isAlive(second); await pause(20)) assert.ok(Date.now() < end);
+    await server.stop();
+    assert.ok(!isAlive(third));
+  });
+
+  test('SEC-1 an app does not get the .env file of the folder where the server started', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1), { prepare: (folder) => writeFileSync(join(folder, '.env'), 'SECRET=of-the-server\n') });
+    assert.equal(JSON.parse((await get(server, 'app0', '/api/env')).body).secret, null);
+  });
+
+  test('APP-1 an open answer can still ask the app itself while the server stops', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1));
+    let begun;
+    const started = new Promise((resolve) => (begun = resolve));
+    const answer = get(server, 'app0', '/api/self', { onChunk: () => begun() });
+    await started;
+    const stopped = server.stop();
+    assert.equal((await answer).body, 'first status 200');
+    assert.equal(await stopped, 143);
+  });
+
+  test('APP-1 two apps cannot share the files of a build through a link', { skip }, async (t) => {
+    const [a, b] = copies(t, 2);
+    rmSync(join(b.build, 'files'), { recursive: true });
+    symlinkSync(join(a.build, 'files'), join(b.build, 'files'));
+    await assert.rejects(nextRsServe([a, b]), /app0 and app1 have the same/);
+  });
+
+  test('APP-1 an app that writes a line without an end does not fill the memory of the server', { skip }, async (t) => {
+    const server = await nextRsServe(copies(t, 1));
+    server.child.stdout.removeAllListeners('data').resume();
+    assert.equal((await get(server, 'app0', '/api/flood', { method: 'POST' })).body, 'written');
+    const peak = Number(/^VmHWM:\s+(\d+)/m.exec(readFileSync(`/proc/${server.child.pid}/status`, 'utf8'))[1]) / 1024;
+    assert.ok(peak < 100, `${peak} MiB`);
+  });
+
+  test('RUN-1 a build of an earlier version still gets its worker', { skip }, async (t) => {
+    const [{ build: copy }] = copies(t, 1);
+    const folder = join(copy, '..');
+    renameSync(copy, join(folder, '.next-rs'));
+    const script = join(folder, '.next-rs/worker.mjs');
+    const text = readFileSync(script, 'utf8');
+    // Version 4 had the same messages, without those about `waitUntil`.
+    const old = text.replace('const PROTOCOL = 5;', 'const PROTOCOL = 4;').replace(/^.*send\(\{ type: 'waitUntil\..*$/gm, '');
+    assert.ok(old.includes('const PROTOCOL = 4;') && !old.includes('waitUntil.'));
+    writeFileSync(script, old);
+    const server = await nextRs(folder);
+    assert.equal((await fetchRaw(server, '/dash')).status, 200, server.log);
+  });
+
   test('APP-3 100 simultaneous requests wake one worker, and all succeed', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1));
     const answers = await Promise.all(Array.from({ length: 100 }, () => get(server, 'app0', '/dash')));
@@ -162,6 +244,10 @@ describe('many apps', { concurrency: 4 }, () => {
   test('APP-4 an app that crashes again and again gets 503 at once, for a time', { skip }, async (t) => {
     const [good, bad] = copies(t, 2);
     const server = await nextRsServe([good, { ...bad, runtime: 'false' }]);
+    // One request is one try.
+    assert.equal((await get(server, 'app1', '/dash')).status, 503);
+    await pause(500);
+    assert.equal((await server.status()).apps[1].crashes, 1);
     const deadline = Date.now() + 20_000;
     let app;
     do {
@@ -213,6 +299,13 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.equal(second.code, 1);
     assert.equal((await server.status()).apps.length, 1);
     await server.stop();
+    // Two that start at the same time: one gets the socket.
+    const start = () => promisify(execFile)(binary, ['serve', '-c', join(server.folder, 'next-rs.toml')], { timeout: 3000 }).catch((e) => e);
+    const config = readFileSync(join(server.folder, 'next-rs.toml'), 'utf8');
+    // Each at a port of its own, so that only the socket is in the way.
+    writeFileSync(join(server.folder, 'next-rs.toml'), config.replace(/^listen = .*$/m, 'listen = "127.0.0.1:0"'));
+    const codes = (await Promise.all(Array.from({ length: 6 }, start))).map((e) => e.code).sort();
+    assert.deepEqual(codes, [1, 1, 1, 1, 1, 143]);
     assert.throws(() => statSync(socket), { code: 'ENOENT' });
     const none = await promisify(execFile)(binary, ['status', '--json', '-c', join(server.folder, 'next-rs.toml')]).catch((e) => e);
     assert.equal(none.code, 1);

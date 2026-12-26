@@ -78,10 +78,21 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     for app in config.apps {
         let name = app.name.clone();
         let app = to_serve(app, drain).map_err(|e| format!("the app {name}: {e}"))?;
-        if let Some(other) = builds.insert(app.build.clone(), name.clone()) {
-            // A worker writes to its build.
-            let why = "They would share their cached pages. Give each its own copy";
-            return Err(format!("{other} and {name} have the same build. {why}").into());
+        for folder in ["", "files", "cache"] {
+            // Each of them can be a link. What is missing has no pages to share.
+            let Ok(folder) = app.build.join(folder).canonicalize() else {
+                continue;
+            };
+            // A worker writes there.
+            if let Some(other) = builds.insert(folder.clone(), name.clone())
+                && other != name
+            {
+                let folder = folder.display();
+                let why = "They would share their cached pages. Give each app its own copy";
+                return Err(
+                    format!("{other} and {name} have the same build in {folder}. {why}").into(),
+                );
+            }
         }
         apps.push(app);
     }

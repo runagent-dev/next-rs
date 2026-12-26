@@ -3,7 +3,10 @@
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+    PermissionsExt as _,
+};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,10 +32,13 @@ pub struct Socket {
     file: File,
 }
 
-/// The file of the socket. Goes away with this, unless another server has replaced it.
+/// The file of the socket. Goes away with this, unless somebody has replaced it.
 struct File {
     path: PathBuf,
     inode: u64,
+    /// Held as long as this server uses the path. The system lets go of it when a server is killed. Its file
+    /// stays: without it, two servers could each lock one of their own.
+    _lock: fs::File,
 }
 
 impl Drop for File {
@@ -72,12 +78,20 @@ impl Socket {
             .recursive(true)
             .mode(0o755)
             .create(folder)?;
-        if UnixStream::connect(path).is_ok() {
-            let why = "another server answers there. Stop it first, or set another admin_socket";
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(lock)?;
+        if lock.try_lock().is_err() || UnixStream::connect(path).is_ok() {
+            let why = "another server uses it. Stop that one first, or set another admin_socket";
             return Err(io::Error::new(io::ErrorKind::AddrInUse, why));
         }
-        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
-            return Err(io::Error::other("a file with this name exists"));
+        if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_socket()) {
+            return Err(io::Error::other("something else has this name"));
         }
         // In a folder that is closed to others, so that nobody can connect before the file has its
         // permissions. The rename also replaces the socket of a server that was killed.
@@ -93,6 +107,7 @@ impl Socket {
         let file = File {
             path: path.to_owned(),
             inode: fs::symlink_metadata(path)?.ino(),
+            _lock: lock,
         };
         Ok(Self { listener, file })
     }
@@ -164,4 +179,33 @@ fn app(site: &Site) -> Value {
         "crashes": report.crashes,
         "lastWakeMs": report.last_wake.map(|time| time.as_secs_f64() * 1000.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sec_5_only_a_socket_is_replaced() {
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("admin.sock");
+        for make in [
+            |path: &Path| fs::write(path, "mine"),
+            |path: &Path| fs::create_dir(path),
+            |path: &Path| std::os::unix::fs::symlink("/dev/null", path),
+        ] {
+            make(&path).expect("made");
+            let before = fs::symlink_metadata(&path).expect("there").ino();
+            assert!(Socket::new(&path).is_err());
+            assert_eq!(fs::symlink_metadata(&path).expect("there").ino(), before);
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+        }
+        // What a server that was killed leaves.
+        drop(std::os::unix::net::UnixListener::bind(&path));
+        let socket = Socket::new(&path).expect("replaced");
+        assert!(Socket::new(&path).is_err());
+        drop(socket);
+        assert!(!path.exists());
+        Socket::new(&path).expect("free again");
+    }
 }

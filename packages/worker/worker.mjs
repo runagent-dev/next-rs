@@ -162,7 +162,7 @@ function isReadable(url) {
 }
 
 /** The page for an error that a handler threw (`renderToResponseImpl` in server/base-server.ts). */
-async function renderError(thrown, req, res) {
+async function renderError(thrown, req, res, ofMiddleware) {
   const error = properError(require, thrown);
   const { run } = manifest.error;
   const own = ofLocale(req)?.ownError ?? manifest.error.own;
@@ -188,9 +188,11 @@ async function renderError(thrown, req, res) {
   if (useOwn && own.page && !own.run) return sendPage(res, own);
   const handler = (useOwn && own.run) || run;
   if (!handler) {
-    // `renderError` in server/base-server.ts
-    res.setHeader('cache-control', NO_STORE);
-    res.setHeader('etag', etagOf(require, 'Internal Server Error'));
+    if (ofMiddleware) {
+      // `renderError` in server/base-server.ts. The error of a page does not get there.
+      res.setHeader('cache-control', NO_STORE);
+      res.setHeader('etag', etagOf(require, 'Internal Server Error'));
+    }
     return sendText(res, 'Internal Server Error');
   }
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });
@@ -295,6 +297,7 @@ function takeMessage(req) {
 
 // The server limits the headers of clients. Its own message comes on top, and has no such limit.
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
+  let ofMiddleware = false;
   try {
     const { middleware, run, authority, status, headers = [], query, lists, params, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
     if (hasHost === false) dropHeader(req, 'host');
@@ -307,6 +310,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
     const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}`, ...(locale && { locale, defaultLocale }) };
     metas.set(req, meta);
+    ofMiddleware = Boolean(middleware);
     if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
     // The server says that it cannot decode a parameter.
     if (params === false) throw new Error('Failed to decode a parameter of the path');
@@ -315,7 +319,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     console.error(error);
     if (res.headersSent) return res.destroy();
     try {
-      await renderError(error, req, res);
+      await renderError(error, req, res, ofMiddleware);
     } catch (second) {
       console.error(second);
       if (res.headersSent) return res.destroy();

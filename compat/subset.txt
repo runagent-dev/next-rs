@@ -1,5 +1,5 @@
 # The fast part of the official suite, run on pull requests (.github/workflows/suite.yml).
-# Apps that next-rs can build: no middleware, Edge runtime or i18n (Phase 4) .
+# Apps that next-rs can build: no middleware, Edge runtime or i18n (Phase 4).
 test/e2e/app-dir/emotion-js/index.test.ts
 test/e2e/app-dir/metadata-options/metadata-options.test.ts
 test/e2e/app-dir/prerender-methods/prerender-methods.test.ts

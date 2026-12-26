@@ -214,6 +214,23 @@ describe('many apps', { concurrency: 4 }, () => {
     }
   });
 
+  test('APP-4 when nobody reads the log, other apps and the stop go on', { skip }, async (t) => {
+    // With one thread, whatever waits holds up everything.
+    const server = await nextRsServe(copies(t, 2), { env: { TOKIO_WORKER_THREADS: '1' }, defaults: { drain_timeout: '500ms' } });
+    server.child.stderr.pause();
+    await get(server, 'app0', '/api/flood?errors', { method: 'POST' });
+    const pids = await workers(server);
+    await get(server, 'app1', '/api/crash', { method: 'POST' });
+    await pause(500);
+    const signal = AbortSignal.timeout(5000);
+    assert.equal((await get(server, 'app1', '/hi.txt', { signal })).status, 200);
+    assert.equal((await get(server, 'app1', '/dash', { signal })).status, 200);
+    pids.push(...(await workers(server)));
+    server.child.kill('SIGTERM');
+    for (const end = Date.now() + 8000; pids.some(isAlive); await pause(50)) assert.ok(Date.now() < end, 'a worker still runs');
+    await server.exited;
+  });
+
   test('RUN-1 with NEXT_MANUAL_SIG_HANDLE an app of many has the drain timeout to end itself', { skip }, async (t) => {
     const env = { NEXT_MANUAL_SIG_HANDLE: 'true' };
     const server = await nextRsServe(copies(t, 2, (i) => ({ env, idle_timeout: i ? '10m' : '300ms' })));
@@ -273,11 +290,14 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('SEC-1 a $ in an env_file stays also in what a .env file of the app makes of it', { skip }, async (t) => {
-    const values = ['pa$HOME', '$FROM_FILE', 'pa\\$HOME'];
+    const values = ['pa$HOME', '$FROM_FILE', 'pa\\$HOME', 'pa$&word'].flatMap((value) => [value, value]);
     const apps = copies(t, values.length, (i) => ({ env: { FROM_FILE: values[i] } }));
-    for (const { build } of apps) {
+    for (const [i, { build }] of apps.entries()) {
       const { projectDir } = JSON.parse(readFileSync(join(build, 'next-rs-manifest.json'), 'utf8'));
-      writeFileSync(join(build, 'files', projectDir, '.env.production'), 'FROM_FILE=other\nSECRET=of-$FROM_FILE\n');
+      // One file has both, or `.env` uses what `.env.production` has.
+      const write = (name, text) => writeFileSync(join(build, 'files', projectDir, name), text, { flag: 'a' });
+      write('.env.production', '\nFROM_FILE=other\n');
+      write(i % 2 ? '.env' : '.env.production', 'SECRET=of-$FROM_FILE\n');
     }
     const server = await nextRsServe(apps);
     for (const [i, value] of values.entries()) {
@@ -341,6 +361,9 @@ describe('many apps', { concurrency: 4 }, () => {
       symlinkSync(empty, join(cache, 'fetch-cache'));
     }
     await assert.rejects(nextRsServe([a, b]), /app0 and app1 share the folder/);
+    // Nor when it is not there yet: the first app that writes makes it.
+    rmSync(empty, { recursive: true });
+    await assert.rejects(nextRsServe([a, b]), /app0: the link .*fetch-cache leads nowhere/);
   });
 
   test('APP-1 an app that writes a line without an end does not fill the memory of the server', { skip }, async (t) => {

@@ -161,10 +161,16 @@ pub fn load(file: &Path) -> Result<Config, String> {
 
 /// Without the text of the line, which can be a secret (SEC-1).
 fn describe(text: &str, error: &toml::de::Error) -> String {
+    let message = error.message();
+    // `invalid type: string "<the value>", expected a boolean`
+    let message = match message.rsplit_once(", expected ") {
+        Some((start, expected)) if start.starts_with("invalid ") => format!("expected {expected}"),
+        _ => message.to_owned(),
+    };
     let before = error.span().and_then(|span| text.get(..span.start));
     match before.map(|before| before.matches('\n').count() + 1) {
-        Some(line) => format!("line {line}: {}", error.message()),
-        None => error.message().to_owned(),
+        Some(line) => format!("line {line}: {message}"),
+        None => message,
     }
 }
 
@@ -348,6 +354,11 @@ mod tests {
         assert!(error.contains("`env`"), "{error}");
         let line = text.lines().position(|l| l.starts_with("env =")).unwrap() + 1;
         assert!(error.starts_with(&format!("line {line}: ")), "{error}");
+        // A value of the wrong type.
+        let text = TWO.replacen("[[apps]]", "[[apps]]\nalways_on = \"hunter2, expected\"", 1);
+        let error = parse(&text, Path::new("/")).expect_err("no boolean");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("expected a boolean"), "{error}");
     }
 
     #[test]

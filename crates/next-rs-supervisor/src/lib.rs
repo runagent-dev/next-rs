@@ -702,7 +702,7 @@ async fn replace(running: Running, shared: Arc<Shared>, stop: CancellationToken)
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// How long the reader of our output gets for the last lines of a worker.
-const SLOW_READER: Duration = Duration::from_secs(10);
+const SLOW_READER: Duration = Duration::from_secs(5);
 
 /// Ends the worker after its work, or after `most`.
 async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
@@ -713,7 +713,7 @@ async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
 /// Does what is left after the end of a worker.
 async fn clean_up(running: Running, shared: &Shared) {
     end_group(shared.config.sleep, running.group).await;
-    last_lines(running.output).await;
+    last_lines(running.output, LAST_WORDS).await;
 }
 
 /// The tasks that pass the output of a worker on.
@@ -725,7 +725,7 @@ struct Output {
 }
 
 /// Waits until the output of a process that ended is passed on.
-async fn last_lines(output: Output) {
+async fn last_lines(output: Output, most_quiet: Duration) {
     let Output { tasks, writing } = output;
     let begin = Instant::now();
     let mut quiet = begin;
@@ -736,7 +736,7 @@ async fn last_lines(output: Output) {
         }
         // A program that the worker started may keep a pipe open and write nothing. And nobody may read our
         // own output any more.
-        if now - quiet >= LAST_WORDS || now - begin >= SLOW_READER {
+        if now - quiet >= most_quiet || now - begin >= SLOW_READER {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -818,7 +818,8 @@ async fn crashed(
     });
     // Before the next start: a message of the old worker must not arrive late.
     let _ = running.messages.await;
-    last_lines(running.output).await;
+    // What it wrote is in the pipe already. The next start does not wait long for a program that keeps it open.
+    last_lines(running.output, LAST_WORDS / 5).await;
     let why = format!("the worker stopped: {}", describe(exit));
     log::error(format_args!("{why}"));
     (running.heap_full.load(Ordering::Relaxed), why)
@@ -1158,7 +1159,7 @@ async fn start(
             let _ = child.kill().await;
             end_group(shared.config.sleep, group).await;
             unfinished.0 = None;
-            last_lines(output).await;
+            last_lines(output, LAST_WORDS).await;
             Err(Failure {
                 message,
                 heap_full: heap_full.load(Ordering::Relaxed),
@@ -1181,7 +1182,6 @@ async fn forward(
 ) {
     let mut lines = BufReader::new(pipe);
     let mut line = label.clone().into_bytes();
-    let mut is_whole = true;
     while let Ok(1..) = (&mut lines)
         .take(MAX_LINE)
         .read_until(b'\n', &mut line)
@@ -1190,21 +1190,17 @@ async fn forward(
         if String::from_utf8_lossy(&line).contains(HEAP_FULL) {
             heap_full.store(true, Ordering::Relaxed);
         }
+        // The next line in the log can be that of another app.
+        if !label.is_empty() && !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
         writing.fetch_add(1, Ordering::Relaxed);
         let _ = out.write_all(&line).await;
         // Only this waits for the reader.
         let _ = out.flush().await;
         writing.fetch_sub(1, Ordering::Relaxed);
-        is_whole = line.ends_with(b"\n");
         line.clear();
-        if is_whole {
-            line.extend_from_slice(label.as_bytes());
-        }
-    }
-    // The next line in the log can be that of another app.
-    if !is_whole && !label.is_empty() {
-        let _ = out.write_all(b"\n").await;
-        let _ = out.flush().await;
+        line.extend_from_slice(label.as_bytes());
     }
 }
 
@@ -1407,5 +1403,41 @@ mod tests {
             let left = test_kill_process_group(group.expect("a process"));
             assert!(left.is_err(), "{script}");
         }
+    }
+
+    #[tokio::test]
+    async fn app_1_each_part_of_a_long_line_names_its_app() {
+        let input = format!("{}\nshort\nno end", "x".repeat(150_000));
+        let mut out = vec![];
+        let label = "[a] ".to_owned();
+        let label_length = label.len();
+        forward(
+            input.as_bytes(),
+            &mut out,
+            label,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+        let out = String::from_utf8(out).expect("text");
+        assert!(out.ends_with("\n[a] short\n[a] no end\n"));
+        // Whole lines, so that no line of another app can come between the parts.
+        let most = label_length + usize::try_from(MAX_LINE).expect("small");
+        assert!(
+            out.lines()
+                .all(|line| line.starts_with("[a] ") && line.len() <= most)
+        );
+        assert_eq!(out.matches('x').count(), 150_000);
+        // As `next start`, `start` changes nothing.
+        let mut same = vec![];
+        forward(
+            input.as_bytes(),
+            &mut same,
+            String::new(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+        assert_eq!(same, input.as_bytes());
     }
 }

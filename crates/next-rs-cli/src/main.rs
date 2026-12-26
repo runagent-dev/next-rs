@@ -12,6 +12,9 @@ mod start;
 mod status;
 
 use std::process::ExitCode;
+use std::time::Duration;
+
+use next_rs_supervisor::log;
 
 const USAGE: &str = "\
 usage: next-rs <command> [options]
@@ -49,5 +52,8 @@ fn main() -> ExitCode {
         println!("{usage}");
         return ExitCode::SUCCESS;
     }
-    command(&args[1..])
+    let code = command(&args[1..]);
+    // Nobody may read the log any more.
+    log::flush(Duration::from_secs(1));
+    code
 }

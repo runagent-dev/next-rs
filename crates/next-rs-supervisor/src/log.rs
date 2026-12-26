@@ -4,8 +4,11 @@
 //! restarted. A server must not stop for that, so a line that cannot be written is lost.
 
 use std::fmt;
-use std::io::Write as _;
-use std::sync::Arc;
+use std::io::{self, Write as _};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 tokio::task_local! {
     /// The app that a task works for, when the server has more than one.
@@ -33,14 +36,74 @@ pub(crate) fn label(app: &str) -> String {
     }
 }
 
+/// Lines that wait for a slow reader. With more, new ones are lost.
+const MAX_WAITING: usize = 1024;
+
+enum Entry {
+    Error(String),
+    Info(String),
+    /// Says that everything before it is written.
+    Flush(SyncSender<()>),
+}
+
+/// How many lines were lost since the last one that was written.
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// A thread writes the lines, because a reader that is stuck must not hold up a request or a stop.
+fn queue() -> Option<&'static SyncSender<Entry>> {
+    static QUEUE: OnceLock<Option<SyncSender<Entry>>> = OnceLock::new();
+    let start = || {
+        let (queue, entries) = sync_channel(MAX_WAITING);
+        let thread = std::thread::Builder::new().name("log".to_owned());
+        thread.spawn(move || write(&entries)).ok()?;
+        Some(queue)
+    };
+    QUEUE.get_or_init(start).as_ref()
+}
+
+fn write(entries: &Receiver<Entry>) {
+    for entry in entries {
+        let lost = LOST.swap(0, Ordering::Relaxed);
+        if lost > 0 {
+            let _ = writeln!(io::stderr(), "next-rs: {lost} lines of the log are lost");
+        }
+        let _ = match entry {
+            Entry::Error(line) => writeln!(io::stderr(), "{line}"),
+            Entry::Info(line) => writeln!(io::stdout(), "{line}"),
+            Entry::Flush(done) => done.try_send(()).map_err(io::Error::other),
+        };
+    }
+}
+
+fn add(entry: Entry) {
+    if queue().is_none_or(|queue| queue.try_send(entry).is_err()) {
+        LOST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Waits until all lines are written, or for `most`. Before the end of the process.
+pub fn flush(most: Duration) {
+    let end = Instant::now() + most;
+    let (done, is_done) = sync_channel(1);
+    while let Some(queue) = queue() {
+        let left = end.saturating_duration_since(Instant::now());
+        if queue.try_send(Entry::Flush(done.clone())).is_ok() {
+            let _ = is_done.recv_timeout(left);
+            return;
+        }
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Writes one line about something that went wrong.
 pub fn error(line: fmt::Arguments<'_>) {
-    let label = label(&app());
-    let _ = writeln!(std::io::stderr().lock(), "next-rs: {label}{line}");
+    add(Entry::Error(format!("next-rs: {}{line}", label(&app()))));
 }
 
 /// Writes one line of normal output.
 pub fn info(line: fmt::Arguments<'_>) {
-    let label = label(&app());
-    let _ = writeln!(std::io::stdout().lock(), "next-rs: {label}{line}");
+    add(Entry::Info(format!("next-rs: {}{line}", label(&app()))));
 }

@@ -69,5 +69,6 @@ At most `queue_limit` requests of an app wait for its worker; others get 503.
 
 An error in the config, in an `env_file` or in one build keeps the whole server from starting, with the name of the
 app. Two apps cannot have the same build folder, also not through a link, and
-no cached page or `fetch` value of a build can be a link to that of another, also not a hard one (`cp -al`), because a worker writes
+no cached page or `fetch` value of a build can be a link to that of another, also not a hard one (`cp -al`) or
+one that leads nowhere yet, because a worker writes
 there. A build without its `worker.mjs` is an error too.

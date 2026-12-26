@@ -11,6 +11,7 @@
 // lists, params }. `headers` and `query` are lists of [name, value]; `lists` names the parameters of the
 // query that are lists. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -65,9 +66,18 @@ process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
 const isOneOfMany = process.argv[5] === 'one-of-many';
 const given = isOneOfMany ? { ...process.env } : {};
-// `\$` is how `@next/env` writes a `$` that is none of a name, also where a .env file uses this variable.
-for (const [name, value] of Object.entries(given)) if (value.includes('$')) process.env[name] = value.replaceAll('$', '\\$');
+// `@next/env` also looks for names in the values that a .env file uses, so it does not get to see a `$`.
+const hidden = [];
+for (const [name, value] of Object.entries(given)) {
+  if (!value.includes('$')) continue;
+  process.env[name] = `next-rs-${randomUUID()}`;
+  hidden.push([process.env[name], value]);
+}
 createRequire(import.meta.url)('./env/index.cjs').loadEnvConfig(projectDir, false, { info() {}, error: console.error });
+for (const [name, value] of Object.entries(process.env)) {
+  const shown = hidden.reduce((text, [key, real]) => text.replaceAll(key, () => real), value);
+  if (shown !== value) process.env[name] = shown;
+}
 Object.assign(process.env, given);
 
 const require = createRequire(join(projectDir, 'package.json'));

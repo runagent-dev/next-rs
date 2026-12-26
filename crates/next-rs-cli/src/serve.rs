@@ -98,7 +98,16 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
         }
         for path in written(&app.build) {
             // Also a hard link, as `cp -al` makes it, is the same file.
-            let Ok(meta) = path.metadata() else { continue };
+            let Ok(meta) = path.metadata() else {
+                if path.is_symlink() {
+                    let path = path.display();
+                    let why = "A worker could make what is there, also for another app";
+                    return Err(
+                        format!("the app {name}: the link {path} leads nowhere. {why}").into(),
+                    );
+                }
+                continue;
+            };
             if let Some(other) = seen.insert((meta.dev(), meta.ino()), name.clone())
                 && other != name
             {
@@ -152,7 +161,10 @@ fn written(build: &Path) -> Vec<PathBuf> {
     // A link can lead back to a folder above it.
     let mut known = HashSet::new();
     while let Some(folder) = folders.pop() {
-        if !folder.canonicalize().is_ok_and(|real| known.insert(real)) {
+        let real = folder.canonicalize();
+        // Also one that is missing, because it can be a link.
+        all.push(folder.clone());
+        if !real.is_ok_and(|real| known.insert(real)) {
             continue;
         }
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -163,7 +175,6 @@ fn written(build: &Path) -> Vec<PathBuf> {
                 all.push(path);
             }
         }
-        all.push(folder);
     }
     all
 }

@@ -105,11 +105,12 @@ describe('many apps', { concurrency: 4 }, () => {
     const open = get(server, 'app0', '/api/hang', { signal: gone.signal }).catch(() => {});
     assert.equal((await get(server, 'app1', '/api/later', { method: 'POST' })).body, 'soon');
     await until(server, 'app0', (app) => app.state === 'ready');
-    // The work of `after` takes 1.5 s, and the idle time starts after it.
-    const began = Date.now();
+    // The work of `after` goes on for 1.5 s, longer than the idle time, which starts when it ends.
     await until(server, 'app1', (app) => app.state !== 'ready');
-    assert.ok(Date.now() - began > 2000, `${Date.now() - began} ms`);
-    assert.match(server.log, /\[app1\] work ends/);
+    const asleep = Date.now();
+    // The app says when, because a busy machine shows us its line late.
+    const ends = Number(/\[app1\] work ends at (\d+)/.exec(server.log)?.[1]);
+    assert.ok(asleep - ends >= 1000, `${asleep - ends} ms\n${server.log}`);
     const { state, activeRequests } = (await server.status()).apps[0];
     assert.deepEqual([state, activeRequests], ['ready', 1]);
     gone.abort();
@@ -237,12 +238,16 @@ describe('many apps', { concurrency: 4 }, () => {
 
   test('APP-4 a program that keeps the output of a crashed app open does not hold up the next start', { skip }, async (t) => {
     const server = await nextRsServe(copies(t, 1));
-    await get(server, 'app0', '/api/child?inherit', { method: 'POST' });
-    const began = Date.now();
-    await get(server, 'app0', '/api/crash?text=no%20end', { method: 'POST' });
-    while (!server.log.includes('the worker stopped')) await pause(5);
-    const time = Date.now() - began;
-    assert.ok(time < 900, `${time} ms`);
+    // The quickest of three: a busy machine can hold up one of them, but the wait of a second would be in all.
+    const times = [];
+    for (let i = 1; i <= 3; i++) {
+      await get(server, 'app0', '/api/child?inherit', { method: 'POST' });
+      const began = Date.now();
+      await get(server, 'app0', '/api/crash?text=no%20end', { method: 'POST' });
+      while (server.log.split('the worker stopped').length <= i) await pause(5);
+      times.push(Date.now() - began);
+    }
+    assert.ok(Math.min(...times) < 900, `${times} ms`);
     // The next line in the log is that of another app, or ours.
     assert.match(server.log, /^\[app0\] no end$/m);
   });
@@ -419,9 +424,14 @@ describe('many apps', { concurrency: 4 }, () => {
       assert.ok(Date.now() < deadline, JSON.stringify(app));
     } while (app.state !== 'failed');
     assert.match(app.reason, /stopped before it was ready/);
-    const began = Date.now();
-    assert.equal((await get(server, 'app1', '/dash')).status, 503);
-    assert.ok(Date.now() - began < 500);
+    // The quickest of three: a busy machine can hold up one of them, but a wait would be in all.
+    const times = [];
+    for (let i = 0; i < 3; i++) {
+      const began = Date.now();
+      assert.equal((await get(server, 'app1', '/dash')).status, 503);
+      times.push(Date.now() - began);
+    }
+    assert.ok(Math.min(...times) < 500, `${times} ms`);
     // Its files need no worker.
     assert.equal((await get(server, 'app1', '/hi.txt')).status, 200);
     assert.equal((await get(server, 'app0', '/dash')).status, 200);

@@ -52,6 +52,8 @@ const requests = [
   // Middleware can take the host away, for the rules after it and for the app.
   ...['/by-host', '/dash', '/legacy', '/api/echo', '/static', '/nope'].flatMap((path) => [['GET', path], ['GET', path, as('hostless')], ['GET', path, as('fresh')]]),
   ['POST', '/api/echo', as('hostless', text), 'x'],
+  // Rules see the cookies of the client, and the page those of middleware.
+  ...['bucket', 'unbucket', 'nothing'].flatMap((name) => [{}, { cookie: 'bucket=old; a=b' }].map((headers) => ['GET', '/by-cookie', as(name, headers)])),
   // As many parameters as the page gets.
   ['GET', `/dash?${'a=1&'.repeat(1000)}last=1`, as('see')], ['GET', `/api/echo?${'a=1&'.repeat(1000)}last=1`, as('nothing')],
   ...['fresh', 'headers'].flatMap((name) => ['/old/1', '/old/2', '/legacy'].map((path) => ['GET', `/_next/data/BUILD${path}.json`, as(name)])),
@@ -159,6 +161,23 @@ describe('middleware', { concurrency: 4 }, () => {
       await compare(t, app, servers, paths.flatMap((path) => ['guard', 'see', 'nothing'].map((action) => ['GET', path, as(action)])));
     });
   }
+
+  test('SEC-2 RTE-6 data behind `assetPrefix` does not get past middleware', { skip, concurrency: 8 }, async (t) => {
+    for (const base of ['', '/base']) {
+      const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, `assetPrefix: '/cdn', basePath: '${base}'`) });
+      const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+      const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
+      // Reviewed difference: in `next start` middleware sees only the address in `/cdn`, and lets it pass.
+      for (const page of ['legacy', 'old/1', 'old/8']) {
+        const { status, headers } = await fetchRaw(servers[1], `/cdn/_next/data/${buildId}/${page}.json`, { headers: as('guard') });
+        assert.deepEqual([status, headers.location], [307, [`/login?from=/${page}`]], base);
+      }
+      await compare(t, app, servers, [
+        ...['guard', 'see', 'nothing'].flatMap((name) => ['/dash', '/legacy', '/old/1', '/_next/data/BUILD/legacy.json', '/_next/data/BUILD/old/1.json'].map((path) => ['GET', base + path, as(name)])),
+        ['GET', '/cdn/_next/static/nope.js', as('nothing')], ['GET', '/cdn/_next/data/other/legacy.json', as('nothing')],
+      ]);
+    }
+  });
 
   test('RTE-6 middleware of an app without a pages folder equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/app-only', { prepare: (dir) => cpSync(join(root, 'fixtures/apps/middleware/proxy.js'), join(dir, 'proxy.js')) });

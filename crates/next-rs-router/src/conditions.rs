@@ -70,19 +70,19 @@ impl Compiled {
     }
 
     /// `hasMatch` in `matchHas`
-    fn holds(&self, url: &Url, headers: &HeaderMap, is_missing: bool) -> Option<Captures> {
+    fn holds(&self, url: &Url, sent: Sent<'_>, is_missing: bool) -> Option<Captures> {
         // `normalizeCaptureKey`, `getSafeParamName`
         let key = self.condition.key.as_deref().unwrap_or_default();
         let key: String = key.chars().filter(char::is_ascii_alphabetic).collect();
         let is_host = self.condition.kind == ConditionKind::Host;
         if !self.like_next_start {
-            let (text, mut captures) = self.matches(self.value(url, headers).as_deref())?;
+            let (text, mut captures) = self.matches(self.value(url, sent).as_deref())?;
             if !is_host {
                 captures.insert(key, text);
             }
             return Some(captures);
         }
-        let last = match self.actual(url, headers) {
+        let last = match self.actual(url, sent) {
             Actual::One(value) if !value.is_empty() => value,
             Actual::Many(values) if self.every_value => {
                 // A handler may read any of them, so one more value must not hide the parameter.
@@ -118,12 +118,12 @@ impl Compiled {
         !has_pattern || regex.is_some_and(|(regex, _)| regex.find(value).is_some())
     }
 
-    fn actual(&self, url: &Url, headers: &HeaderMap) -> Actual {
+    fn actual(&self, url: &Url, sent: Sent<'_>) -> Actual {
         let key = self.condition.key.as_deref().unwrap_or_default();
         let one = |value: Option<String>| value.map_or(Actual::None, Actual::One);
         match self.condition.kind {
-            ConditionKind::Header => one(node_header(headers, key)),
-            ConditionKind::Cookie => one(first_cookie(headers, key)),
+            ConditionKind::Header => one(node_header(sent.headers, key)),
+            ConditionKind::Cookie => one(first_cookie(sent.cookies, key)),
             ConditionKind::Query => {
                 let values = url.query_pairs().filter(|(k, _)| k == key);
                 let mut values: Vec<_> = values.map(|(_, v)| v.into_owned()).collect();
@@ -133,7 +133,7 @@ impl Compiled {
                     _ => Actual::Many(values),
                 }
             }
-            ConditionKind::Host => one(node_header(headers, "host").map(|host| {
+            ConditionKind::Host => one(node_header(sent.headers, "host").map(|host| {
                 let name = host.split(':').next().unwrap_or_default();
                 name.to_lowercase()
             })),
@@ -160,13 +160,13 @@ impl Compiled {
     }
 
     /// `getConditionValue`. An empty value counts as absent.
-    fn value(&self, url: &Url, headers: &HeaderMap) -> Option<String> {
+    fn value(&self, url: &Url, sent: Sent<'_>) -> Option<String> {
         let key = self.condition.key.as_deref().unwrap_or_default();
         let value = match self.condition.kind {
-            ConditionKind::Header => header(headers, key),
+            ConditionKind::Header => header(sent.headers, key),
             // The last cookie of a name wins, and an empty one is present.
             ConditionKind::Cookie => {
-                return header(headers, "cookie")?
+                return header(sent.cookies, "cookie")?
                     .split(';')
                     .filter_map(|c| {
                         let c = c.trim();
@@ -243,18 +243,35 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     (!values.is_empty()).then(|| values.join(", "))
 }
 
+/// What conditions look at. `next start` reads the cookies once, so it does not see those that middleware
+/// changed (`setLazyProp` in `server/api-utils/index.ts`).
+#[derive(Clone, Copy)]
+pub struct Sent<'a> {
+    pub headers: &'a HeaderMap,
+    pub cookies: &'a HeaderMap,
+}
+
+impl<'a> From<&'a HeaderMap> for Sent<'a> {
+    fn from(headers: &'a HeaderMap) -> Self {
+        Self {
+            headers,
+            cookies: headers,
+        }
+    }
+}
+
 /// `checkHasConditions`: the captures when every condition holds.
-pub fn check_has(has: &[Compiled], url: &Url, headers: &HeaderMap) -> Option<Captures> {
+pub fn check_has<'a>(has: &[Compiled], url: &Url, sent: impl Into<Sent<'a>>) -> Option<Captures> {
+    let sent = sent.into();
     let mut captures = Captures::new();
     for condition in has {
-        captures.extend(condition.holds(url, headers, false)?);
+        captures.extend(condition.holds(url, sent, false)?);
     }
     Some(captures)
 }
 
 /// `checkMissingConditions`: true when no condition holds.
-pub fn check_missing(missing: &[Compiled], url: &Url, headers: &HeaderMap) -> bool {
-    missing
-        .iter()
-        .all(|c| c.holds(url, headers, true).is_none())
+pub fn check_missing<'a>(missing: &[Compiled], url: &Url, sent: impl Into<Sent<'a>>) -> bool {
+    let sent = sent.into();
+    missing.iter().all(|c| c.holds(url, sent, true).is_none())
 }

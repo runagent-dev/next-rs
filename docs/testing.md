@@ -54,6 +54,12 @@ The oracle found behavior that a hand-written test would likely have got wrong:
 the adapter outputs) can still add, drop or rename routes. When the adapter exists (Phase 1), a
 second oracle compares against the outputs of a real `next build`.
 
+### Known limits of the comparison
+
+Both servers of `compat/server` run the output of `next-rs build`, which names an adapter. A handler of Next.js then
+answers 404 for a path that a page does not allow (`dynamicParams = false`). Without an adapter, `next start` goes on to
+the `fallback` rewrites, as next-rs does (`adapterPath` in `app-page-runtime` and `pages-handler`).
+
 ## Requirement traceability
 
 Each test names the PRD requirement it covers (`cmp_1_...`, `'RTE-1 ...'`).

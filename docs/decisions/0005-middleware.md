@@ -60,10 +60,15 @@ as in `next start`. Files keep their address.
   redirects to an address outside of the app. We keep the language: the `fallback` rewrites apply, then the answer is 404.
 - Of a body longer than `proxyClientMaxBodySize`, `next start` sends only the start to another server, also when no
   middleware reads it. We send all of it, as it streams through and takes no memory. After middleware the limit applies.
-
-- With `skipTrailingSlashRedirect`, `/_next/data/<build>/a.json/` leads to the data of `/a`. Middleware always sees `/a`
-  then. In `next start` it does not with a base path, or with languages and none in the address, so a check of the path
+- With `skipTrailingSlashRedirect`, `/_next/data/<build>/a.json/` leads to the data of `/a`. Middleware sees `/a`
+  then (with `skipProxyUrlNormalize` the address as it is). In `next start` it does not with a base path, or with languages and none in the address, so a check of the path
   misses the page.
+- The same for data behind the path of `assetPrefix`, such as `/cdn/_next/data/<build>/a.json`: middleware sees `/a`, and
+  in `next start` only the address in `/cdn`.
+- A cookie of middleware reaches the client also when a rule of next.config sends the request to another server that
+  sets none. `next start` drops it then.
+- The certificate of another server must come from an authority. A server that uses the certificate of the authority
+  itself, as `openssl req -x509` makes it, does not work, also not with `NODE_EXTRA_CA_CERTS`.
 - `/en/_next/data/<build>/a.json`, which no client router asks for, gives data in `next start` and 404 here.
 - A `content-type` that middleware sets does not change the type of a prerendered page. In `next start` it does.
 - A rewrite to `/a?q=:path*` whose `:path*` is absent gives the page `q=` here, and the text `:path*` in `next start`.

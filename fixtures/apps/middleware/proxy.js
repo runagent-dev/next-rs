@@ -8,6 +8,7 @@ export const config = {
   ],
 };
 
+const waiting = new Set();
 const actions = {
   headers() {
     const response = NextResponse.next();
@@ -27,6 +28,15 @@ const actions = {
   guard({ nextUrl, url }) {
     const { pathname } = nextUrl;
     if (['/legacy', '/old', '/dash'].some((path) => pathname.startsWith(path))) return NextResponse.redirect(new URL(`/login?from=${pathname}`, url));
+  },
+  // Changes the cookies that the page sees.
+  bucket(request) {
+    request.cookies.set('bucket', 'new');
+    return NextResponse.next({ request });
+  },
+  unbucket(request) {
+    request.cookies.delete('bucket');
+    return NextResponse.next({ request });
   },
   hostless(request) {
     const headers = new Headers(request.headers);
@@ -82,8 +92,11 @@ const actions = {
     event.waitUntil(new Promise((resolve) => setTimeout(resolve, 100)).then(() => console.log('the proxy is done')));
   },
   async wait(request) {
+    // Node and Bun can collect a signal that nothing else holds, and then it never fires. The same with `next start`.
+    waiting.add(request);
     console.log('the proxy waits');
     await new Promise((resolve) => request.signal.addEventListener('abort', resolve));
+    waiting.delete(request);
     console.log('the client is gone');
   },
 };

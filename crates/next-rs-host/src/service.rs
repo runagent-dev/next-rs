@@ -323,8 +323,8 @@ impl Service {
         }
         if let Some(url) = &resolution.external_rewrite {
             // The headers of next.config do not go with it (`resolve-routes.ts`), only what the client
-            // router needs.
-            let own = rewritten(&resolution.headers);
+            // router needs and the cookies of middleware.
+            let own = for_external(&resolution.headers, request.extensions().get());
             return self.external.send(request, url, own).await;
         }
         if let Some(target) = &resolution.target
@@ -1126,14 +1126,19 @@ impl Service {
     }
 }
 
-/// The headers that tell the client router of a rewrite.
-fn rewritten(headers: &HeaderMap) -> HeaderMap {
+/// The headers for the answer of another server: those that tell the client router of the rewrite, and the
+/// cookies of middleware.
+fn for_external(headers: &HeaderMap, kept: Option<&KeepsCookies>) -> HeaderMap {
     let names = [REWRITTEN_PATH, REWRITTEN_QUERY].map(HeaderName::from_static);
     let known = names.into_iter().filter_map(|name| {
         let value = headers.get(&name)?.clone();
         Some((name, value))
     });
-    known.collect()
+    let mut own: HeaderMap = known.collect();
+    for cookie in kept.iter().flat_map(|kept| &kept.0) {
+        own.append(header::SET_COOKIE, cookie.clone());
+    }
+    own
 }
 
 /// The language that `answer` found.

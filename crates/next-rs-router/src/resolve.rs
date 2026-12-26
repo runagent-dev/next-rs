@@ -3,11 +3,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::header::COOKIE;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
 
-use crate::conditions::{check_has, check_missing};
+use crate::conditions::{Sent, check_has, check_missing};
 use crate::destination::{self, Groups, Place, is_external};
 use crate::locale::Asked;
 use crate::{Compiled, Paused, Resolution, Router, Step, Target};
@@ -42,6 +43,8 @@ pub(crate) struct Request<'a> {
 pub(crate) struct About {
     pub origin: url::Origin,
     pub is_data: bool,
+    /// Only the header `cookie`, as the client sent it.
+    pub cookies: HeaderMap,
     /// `initQuery`: the query before any rewrite.
     pub first_query: Vec<(String, String)>,
     /// A request for RSC data hears of rewrites. Holds its search.
@@ -124,18 +127,26 @@ fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
     }
 }
 
+fn only_cookies(headers: &HeaderMap) -> HeaderMap {
+    let cookies = headers.get_all(COOKIE).iter();
+    cookies.map(|value| (COOKIE, value.clone())).collect()
+}
+
 fn match_route(
     rule: &Compiled,
     url: &Url,
     request: &Request<'_>,
     like_next_start: bool,
 ) -> Option<Matched> {
-    let headers = request.headers;
+    let sent = Sent {
+        headers: request.headers,
+        cookies: &request.about.cookies,
+    };
     let first = &request.about.first_query[..];
     let path = url.path();
     let groups = Groups::new(&rule.regex.find(path)?, path);
-    let captures = check_has(&rule.has, url, headers)?;
-    if !check_missing(&rule.missing, url, headers) {
+    let captures = check_has(&rule.has, url, sent)?;
+    if !check_missing(&rule.missing, url, sent) {
         return None;
     }
     let fill_in = |text: &str, place| destination::replace(text, &groups, &captures, place);
@@ -230,6 +241,7 @@ impl Router {
             about: About {
                 origin: url.origin(),
                 is_data: self.is_data_url(url),
+                cookies: only_cookies(headers),
                 first_query: url.query_pairs().into_owned().collect(),
                 rsc: is_rsc.then(|| url.query().unwrap_or_default().to_owned()),
                 keeps_query: false,
@@ -257,10 +269,16 @@ impl Router {
             return Step::Done(*done);
         }
         // `handleNextDataRequest` finds the page also behind an address with a slash at the end, which
-        // stays there with `skipTrailingSlashRedirect`. Middleware must see that page.
+        // stays there with `skipTrailingSlashRedirect`. The file system finds it behind `assetPrefix` too.
+        // Middleware must see that page.
         if self.like_next_start && !request.about.is_data && self.has_middleware() {
             let mut short = state.url.clone();
-            short.set_path(state.url.path().strip_suffix('/').unwrap_or_default());
+            let path = state.url.path();
+            let path = path.strip_suffix('/').unwrap_or(path);
+            let own = path.strip_prefix(&self.asset_prefix);
+            let own = own.filter(|own| own.starts_with("/_next/data/"));
+            let own = own.map(|own| format!("{}{own}", self.base_path));
+            short.set_path(own.as_deref().unwrap_or(path));
             if self.is_data_url(&short) {
                 state.url = short;
                 self.normalize_data(&mut state.url);
@@ -405,6 +423,7 @@ impl Router {
             about: About {
                 origin: url.origin(),
                 is_data: false,
+                cookies: only_cookies(headers),
                 first_query: url.query_pairs().into_owned().collect(),
                 rsc: None,
                 keeps_query: false,

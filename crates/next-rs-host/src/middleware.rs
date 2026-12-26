@@ -46,7 +46,7 @@ pub enum Turn {
 
 /// Of a request: middleware set cookies, and those that the page sets must not replace them.
 #[derive(Clone)]
-pub struct KeepsCookies;
+pub struct KeepsCookies(pub Vec<HeaderValue>);
 
 /// What the worker says in the header `x-next-rs`. A character of a header stands for one byte.
 #[derive(Deserialize)]
@@ -132,8 +132,9 @@ impl Service {
         } = answer;
         let status = StatusCode::from_u16(status)?;
         let mut told = Told::new(headers);
-        if told.headers.contains_key("set-cookie") {
-            parts.extensions.insert(KeepsCookies);
+        if let Some(cookies) = told.headers.get("set-cookie") {
+            let cookies = cookies.iter().filter_map(|cookie| value(cookie));
+            parts.extensions.insert(KeepsCookies(cookies.collect()));
         }
         told.change_request(&mut parts.headers);
         told.copy_to(paused.headers_mut(), &mut parts.headers);

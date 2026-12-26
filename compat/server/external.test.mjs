@@ -77,6 +77,8 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
       ['GET', '/mw/a', { 'x-hostless': '1' }],
       // The client router hears of a rewrite to the servers in `clientParamParsingOrigins`.
       ...['/up/a', '/up/a?x=1', '/user/7?z=1', '/has?name=ann', '/fallback/a', '/nothing/here?a=1', '/mw/a?x=1'].map((path) => ['GET', path, { rsc: '1' }]),
+      // The other server sets cookies, and so does middleware.
+      ['GET', '/up/moved', { 'x-session': '1' }],
       // Middleware changes the query, and then a rule of next.config sends it to the other server.
       ...['', '?own=a+b&src=x', '?src=a%2Fb'].flatMap((query) => [{}, { rsc: '1' }].map((headers) => ['GET', `/campaign${query}`, headers])),
       ['HEAD', '/up/gone'], ['GET', '/up/gone', { 'accept-encoding': 'gzip' }],
@@ -116,6 +118,12 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     const body = 'x'.repeat(11 * 1024 * 1024);
     const answer = await fetchRaw(servers[1], '/up/a', { method: 'POST', headers: text, body });
     assert.deepEqual([answer.status, JSON.parse(answer.body).length], [200, body.length]);
+  });
+
+  test('RTE-6 the cookie of middleware reaches the client when a rule sends the request to another server', { skip }, async () => {
+    // Reviewed difference: `next start` drops it when the other server sets none.
+    const { headers } = await fetchRaw(servers[1], '/fixed/cookie', { headers: { 'x-session': '1' } });
+    assert.deepEqual(headers['set-cookie'], ['session=new; Path=/']);
   });
 
   test('RTE-6 a broken answer does not look whole', { skip }, async () => {

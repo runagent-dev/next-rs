@@ -488,7 +488,12 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('RUN-1 a worker that hangs does not stop the server from stopping', { skip }, async (t) => {
     // The old worker has more to tell than fits into the socket of the new one, which reads nothing.
     const [server, late] = await withoutSocket(t, (server) => fetchRaw(server, '/api/tags?n=600&size=1000&after=1500', { method: 'POST' }), dir, ['--drain-timeout', '1'], 'the tags wait');
-    await fetchRaw(server, '/dash');
+    // One request can find an idle connection to the old worker. If the next one did too, it would hang the
+    // worker that owes us the answer of `late`. Several at once need a new connection.
+    for (const end = Date.now() + 10_000; !server.log.includes('lost its socket'); await pause(20)) {
+      assert.ok(Date.now() < end, server.log);
+      await Promise.all(Array.from({ length: 4 }, () => fetchRaw(server, '/dash')));
+    }
     const hangs = fetchRaw(server, '/api/spin', { method: 'POST' }).catch(() => {});
     await late;
     await pause(300);

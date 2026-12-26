@@ -123,10 +123,15 @@ export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare
   return Object.assign(server, { folder });
 }
 
+/** Far more than any answer needs. A request without an answer then fails its own test, by name. */
+const MAX_WAIT = 120_000;
+
 /** One request, with the path exactly as given. Resolves with the whole response. */
 export function fetchRaw(server, path, { method = 'GET', headers = {}, body, onChunk, signal, localAddress } = {}) {
   return new Promise((resolve, reject) => {
     const req = httpRequest({ host: '127.0.0.1', port: server.port, path, method, agent: false, signal, localAddress, headers: { host: 'app.test', ...headers } });
+    const limit = setTimeout(() => req.destroy(new Error(`${method} ${path}: no whole answer in ${MAX_WAIT} ms\n${server.log?.slice(-2000)}`)), MAX_WAIT);
+    req.once('close', () => clearTimeout(limit));
     req.once('error', reject);
     req.once('response', (res) => {
       const chunks = [];

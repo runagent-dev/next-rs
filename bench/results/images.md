@@ -1,38 +1,42 @@
 # Images: next-rs against `next start`
 
-`next/image` (CAC-7) at commit `b637b12`, Next.js 16.5.3, Node v22.23.4, on 2026-12-26.
+`next/image` (CAC-7), Next.js 16.5.3, Node v22.23.4, on 2026-12-26. Making images: the code of commit `8fce175`,
+measured just before it was committed. Sending kept images: commit `b637b12`.
 
 **Read these first**
-- The servers had 2 CPUs of a machine that also did other work: the load average was about 10 to 23 on 24
+- The servers had 2 CPUs of a machine that also did other work: the load average was about 10 to 34 on 24
   CPUs. Compare the two servers with each other, and do not quote the absolute numbers.
 - The pictures are made by a program: large shapes with a fine texture. Photos can give other sizes.
 
 ## Making an image
 
 12 JPEG files of 3000x2000 pixels, each made 1080 pixels wide at quality 75, 4 requests at a time, with an
-empty cache. 5 runs in turns; the median and the range. Raw numbers:
-[images-b637b12.json](images-b637b12.json), from `node bench/images.mjs run --runs 5`.
+empty cache. 3 runs in turns; the median and the range. Raw numbers:
+[images-74ff95a-dirty.json](images-74ff95a-dirty.json), from `node bench/images.mjs run --runs 3`.
 
 | | next start | next-rs |
 | --- | --- | --- |
-| avif: ms until an image is there | 4086 (3942–4173) | 2713 (2643–2751) |
-| avif: CPU ms for each image | 2033 (2012–2106) | 1353 (1318–1375) |
-| avif: kB of an image | 109 (109–109) | 160 (160–160) |
-| avif: most MiB meanwhile | 437 (366–472) | 87 (86–89) |
-| webp: ms until an image is there | 777 (729–831) | 706 (699–724) |
-| webp: CPU ms for each image | 384 (375–415) | 354 (348–358) |
+| avif: ms until an image is there | 4383 (4331–4629) | 8769 (8205–10010) |
+| avif: CPU ms for each image | 2150 (2108–2319) | 4323 (4097–4413) |
+| avif: kB of an image | 109 (109–109) | 148 (148–148) |
+| avif: most MiB meanwhile | 428 (420–433) | 108 (104–111) |
+| webp: ms until an image is there | 880 (764–1707) | 1242 (1081–1260) |
+| webp: CPU ms for each image | 406 (394–430) | 397 (388–405) |
 | webp: kB of an image | 200 (200–200) | 200 (200–200) |
-| webp: most MiB meanwhile | 403 (357–426) | 87 (68–92) |
-| jpeg: ms until an image is there | 929 (913–952) | 1105 (1099–1119) |
-| jpeg: CPU ms for each image | 468 (457–483) | 553 (543–565) |
+| webp: most MiB meanwhile | 422 (420–438) | 81 (75–81) |
+| jpeg: ms until an image is there | 1046 (973–1456) | 1402 (1359–1569) |
+| jpeg: CPU ms for each image | 498 (478–534) | 608 (604–611) |
 | jpeg: kB of an image | 174 (174–174) | 174 (174–174) |
-| jpeg: most MiB meanwhile | 430 (388–431) | 84 (75–88) |
-| MiB 5 s later | 429 (388–431) | 9 (9–12) |
+| jpeg: most MiB meanwhile | 442 (435–449) | 70 (70–73) |
+| MiB 5 s later | 442 (435–449) | 12 (10–16) |
 
 **Where next-rs loses**
-- An AVIF has 47% more bytes than that of `next start` here. With 2 CPUs, an image of this size gets the
-  fast preset of our encoder; with more CPUs it gets the one that makes smaller files.
-- A JPEG takes 18% more CPU time. Only browsers without WebP get one.
+- An AVIF takes twice the CPU time, once for each image that is kept. The fast preset of our encoder took 1353 ms
+  ([images-b637b12.json](images-b637b12.json)), but its files of photos are 10 to 12% larger.
+- An AVIF of these noisy pictures has 36% more bytes. Of 8 photos it had 7% fewer
+  ([decision 0003](../../docs/decisions/0003-image-optimizer.md)).
+- Here an image that is made takes longer to arrive in the other formats too: 41% for WebP, 34% for JPEG.
+- A JPEG takes 22% more CPU time. Only browsers without WebP get one.
 
 Next.js makes an image in the process of the app and keeps the memory. We make it in a process that ends.
 

@@ -21,7 +21,8 @@ So a request that middleware matches needs the worker twice when the page does t
 An app sleeps less when its `matcher` covers files and prerendered pages.
 
 A rewrite to another server, of next.config or of middleware, goes from Rust to that server
-(`crates/next-rs-host/src/external.rs`), as `proxyRequest` does. It does not wake an app that sleeps.
+(`crates/next-rs-host/src/external.rs`), as `proxyRequest` does. It does not wake an app that sleeps, unless
+middleware matches the request: middleware runs first, in the worker.
 Each request gets a new connection. To reuse one would be faster, but the other server may close it just then, and the
 request fails.
 
@@ -53,8 +54,11 @@ A WebSocket that a rewrite sends to another server does not open: we answer the 
 
 ## Reviewed differences from `next start`
 
-- With a base path and languages, `next start` redirects data of a `fallback: false` page for an unknown path to an
-  address outside of the app. We answer 404.
+- For an unknown path of a `fallback: false` page, `next start` with languages begins again without the language in the
+  address. So `/fr/only/a` gets the rules and middleware of the default language, and with a base path its data even
+  redirects to an address outside of the app. We keep the language: the `fallback` rewrites apply, then the answer is 404.
+- Of a body longer than `proxyClientMaxBodySize`, `next start` sends only the start to another server, also when no
+  middleware reads it. We send all of it, as it streams through and takes no memory. After middleware the limit applies.
 
 - A client cannot send any `x-middleware-*` header except `x-middleware-prefetch`. `next start` removes only those
   that it uses.

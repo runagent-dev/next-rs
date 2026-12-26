@@ -21,6 +21,11 @@ const actions = {
     headers.delete('x-secret');
     return NextResponse.next({ request: { headers } });
   },
+  hostless(request) {
+    const headers = new Headers(request.headers);
+    headers.delete('host');
+    return NextResponse.next({ request: { headers } });
+  },
   cookies() {
     const response = NextResponse.next();
     response.cookies.set('session', 'a, b', { path: '/', expires: new Date(2e12) });

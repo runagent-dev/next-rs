@@ -235,8 +235,22 @@ fn prepare(
             None => query.push((key.into_owned(), filled)),
         }
     }
-    // Only what the request had is encoded again: the other values are parts of its path, which are
-    // encoded, or text of next.config.
+    let query = stringify(&query, &before);
+    let mut out = fill(site, Place::Host) + &path;
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query);
+    }
+    if let Some(hash) = hash {
+        out.push('#');
+        out.push_str(&hash);
+    }
+    out
+}
+
+/// `stringifyQuery` (`server/server-route-utils.ts`). Only what the request had (`before`) is encoded
+/// again: the other values are parts of its path, which are encoded, or text of next.config.
+fn stringify(query: &[(String, Vec<String>)], before: &[(String, String)]) -> String {
     let encode = |text: &str| {
         let is_known = before.iter().any(|(k, v)| k == text || v == text);
         let set = if is_known { COMPONENT } else { IN_LOCATION };
@@ -247,17 +261,22 @@ fn prepare(
         .flat_map(|(key, values)| values.iter().map(move |value| (key, value)))
         .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
         .collect();
+    pairs.join("&")
+}
 
-    let mut out = fill(site, Place::Host) + &path;
-    if !pairs.is_empty() {
-        out.push('?');
-        out.push_str(&pairs.join("&"));
+/// The query of an address that middleware rewrote `request` to, as another server gets it
+/// (`proxyRequest` in `server/lib/router-utils/proxy-request.ts`).
+pub fn encode_query(to: &mut Url, request: &Url) {
+    let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
+    let mut query: Vec<(String, Vec<String>)> = vec![];
+    for (key, value) in to.query_pairs().into_owned() {
+        match query.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, values)) => values.push(value),
+            None => query.push((key, vec![value])),
+        }
     }
-    if let Some(hash) = hash {
-        out.push('#');
-        out.push_str(&hash);
-    }
-    out
+    let query = stringify(&query, &before);
+    to.set_query(Some(query.as_str()).filter(|q| !q.is_empty()));
 }
 
 fn split(text: &str, at: char) -> (&str, Option<&str>) {

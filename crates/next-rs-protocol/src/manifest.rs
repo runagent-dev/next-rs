@@ -23,6 +23,12 @@ pub struct Manifest {
     pub base_path: String,
     #[serde(default)]
     pub trailing_slash: bool,
+    /// `skipProxyUrlNormalize` of next.config.
+    #[serde(default)]
+    pub skips_url_normalize: bool,
+    /// `experimental.clientParamParsingOrigins`
+    #[serde(default)]
+    pub param_origins: Vec<String>,
     /// Only rewrites lead to pages (`useFileSystemPublicRoutes: false`).
     #[serde(default)]
     pub hides_pages: bool,
@@ -411,6 +417,8 @@ impl Manifest {
             build_id: self.build_id.clone(),
             base_path: self.base_path.clone(),
             trailing_slash: self.trailing_slash,
+            skips_url_normalize: self.skips_url_normalize,
+            param_origins: self.param_origins.clone(),
             hidden: if self.hides_pages {
                 self.pages()
                     .map(|(name, _)| name.trim_end_matches('/').to_owned())

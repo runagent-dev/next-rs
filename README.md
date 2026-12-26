@@ -49,7 +49,7 @@ Middleware runs in the worker (`proxy.ts` on Node or Bun, `middleware.ts` in the
 applies its answer ([decision](docs/decisions/0005-middleware.md)). An app whose `matcher` covers files and
 prerendered pages needs its worker for those too.
 
-Rewrites to other servers go straight from Rust, without the worker.
+Rewrites to other servers go straight from Rust, without the worker unless middleware matches the request.
 
 The languages of `i18n` in next.config work: in the address, on their domains, and by the language of the browser.
 

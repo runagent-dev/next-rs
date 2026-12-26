@@ -526,6 +526,8 @@ async function write(ctx, out) {
     buildId: ctx.buildId,
     basePath: config.basePath,
     trailingSlash: Boolean(config.trailingSlash),
+    skipsUrlNormalize: Boolean(config.skipProxyUrlNormalize),
+    paramOrigins: config.experimental?.clientParamParsingOrigins ?? [],
     hidesPages: config.useFileSystemPublicRoutes === false,
     projectDir: posix(relative(repoRoot, projectDir)),
     distDir: posix(relative(projectDir, distDir)),

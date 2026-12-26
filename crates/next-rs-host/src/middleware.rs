@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, header};
-use next_rs_router::{Paused, Resolution};
+use next_rs_router::{Paused, Resolution, encode_query};
 use next_rs_supervisor::log;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -140,13 +140,14 @@ impl Service {
         remove_hop_by_hop(&mut parts.headers);
 
         if let Some(to) = told.first(REWRITE) {
-            let to = from_middleware(init.join(to)?, &init);
+            let mut to = from_middleware(init.join(to)?, &init);
             let destination = relative(&to, &init);
             let shown = HeaderValue::from_str(destination)?;
             paused.headers_mut().insert(REWRITE, shown);
             if to.origin() != init.origin() {
                 let request = Request::from_parts(parts, RequestBody::Kept(body));
                 let headers = std::mem::take(paused.headers_mut());
+                encode_query(&mut to, &init);
                 let answer = self.external.send(request, &to, headers).await?;
                 return Ok(Turn::Answer(answer));
             }
@@ -255,11 +256,7 @@ impl Told {
         };
         self.headers.remove(OVERRIDE);
         let names: Vec<_> = names.split(',').map(str::trim).collect();
-        let kept = std::mem::take(request);
-        // Without a host, the worker would refuse the request.
-        if let Some(host) = kept.get(header::HOST) {
-            request.insert(header::HOST, host.clone());
-        }
+        request.clear();
         for name in names {
             let values = self.headers.remove(&format!("{REQUEST}{name}"));
             let Ok(name) = name.parse::<HeaderName>() else {

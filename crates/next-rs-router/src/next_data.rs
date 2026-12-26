@@ -3,6 +3,7 @@
 use url::Url;
 
 use crate::Router;
+use crate::resolve::is_template;
 
 impl Router {
     fn data_prefix(&self) -> String {
@@ -22,7 +23,12 @@ impl Router {
             return;
         };
         let page = page.strip_suffix(".json").unwrap_or(page);
-        let mut path = if page != "index" {
+        // `denormalizePagePath`
+        let inner = page
+            .strip_prefix("index/")
+            .filter(|rest| self.like_next_start && !is_template(rest));
+        let mut path = if inner.is_some() || page != "index" {
+            let page = inner.unwrap_or(page);
             format!("{}/{page}", self.base_path)
         } else if self.base_path.is_empty() {
             "/".to_owned()
@@ -30,7 +36,7 @@ impl Router {
             self.base_path.clone()
         };
         // `maybeAddTrailingSlash`
-        if self.trailing_slash && !path.ends_with('/') {
+        if self.adds_slash && !path.ends_with('/') {
             path.push('/');
         }
         url.set_path(&path);

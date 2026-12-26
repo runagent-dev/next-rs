@@ -6,6 +6,7 @@ export function proxy(request) {
   const { pathname, search } = request.nextUrl;
   const headers = new Headers(request.headers);
   headers.set('x-from-proxy', 'request');
+  if (headers.has('x-hostless')) headers.delete('host');
   const response = NextResponse.rewrite(new URL(pathname.slice(3) + search, process.env.UPSTREAM), { request: { headers } });
   response.headers.set('x-from-proxy', 'response');
   response.headers.set('x-up', 'proxy');

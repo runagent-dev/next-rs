@@ -13,7 +13,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Status
 use hyper::body::Incoming;
 use next_rs_image::{Checked, Params};
 use next_rs_protocol::{Kind, Manifest, Output, Prerender};
-use next_rs_router::{Bypass, Condition, Locale, Resolution, Router, Step, Target};
+use next_rs_router::{
+    Bypass, Condition, Locale, REWRITTEN_PATH, REWRITTEN_QUERY, Resolution, Router, Step, Target,
+};
 use next_rs_supervisor::log;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tokio::sync::Semaphore;
@@ -312,8 +314,16 @@ impl Service {
             return redirect(&relative(location, &url), status);
         }
         if let Some(url) = &resolution.external_rewrite {
-            // The headers of next.config do not go with it (`resolve-routes.ts`).
-            return self.external.send(request, url, HeaderMap::new()).await;
+            // The headers of next.config do not go with it (`resolve-routes.ts`), only what the client
+            // router needs.
+            let mut headers = resolution.headers;
+            let mut own = HeaderMap::new();
+            for name in [REWRITTEN_PATH, REWRITTEN_QUERY] {
+                if let Some(value) = headers.remove(name) {
+                    own.insert(name, value);
+                }
+            }
+            return self.external.send(request, url, own).await;
         }
         if let Some(target) = &resolution.target
             && let Some((name, output)) = self.manifest.output(&target.pathname)
@@ -1080,6 +1090,8 @@ impl Service {
         let message = serde_json::json!({
             "locale": locale.map(|l| &l.name),
             "defaultLocale": locale.map(|l| &l.default),
+            // Middleware can take it away, and HTTP/1.1 needs one on the way to the worker.
+            "hasHost": request.headers().contains_key(header::HOST),
             "keepCookies": request.extensions().get::<KeepsCookies>().is_some(),
             "run": invoke.run,
             "status": invoke.status.map(|s| s.as_u16()),
@@ -1091,6 +1103,10 @@ impl Service {
             "authority": self.settings.authority,
         });
         request.headers_mut().insert(INVOKE, for_worker(&message)?);
+        if !request.headers().contains_key(header::HOST) {
+            let host = HeaderValue::from_static("localhost");
+            request.headers_mut().insert(header::HOST, host);
+        }
         // The URL as the client sent it: the handler applies the rewrites itself (`prepare` in
         // `route-module.ts`), and the page shows the address before them.
         let target = original_path(&request);

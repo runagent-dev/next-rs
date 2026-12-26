@@ -12,9 +12,10 @@ mod middleware;
 mod next_data;
 mod resolve;
 
-pub use destination::without_repeated_slashes;
+pub use destination::{encode_query, without_repeated_slashes};
 pub use locale::{DomainLocale, I18n, Locale, Owner};
 pub use middleware::Paused;
+pub use resolve::{REWRITTEN_PATH, REWRITTEN_QUERY};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -117,6 +118,12 @@ pub struct RouterConfig {
     /// Addresses of pages end in a slash (`trailingSlash` of next.config).
     #[serde(default)]
     pub trailing_slash: bool,
+    /// `skipProxyUrlNormalize` of next.config.
+    #[serde(default)]
+    pub skips_url_normalize: bool,
+    /// `experimental.clientParamParsingOrigins`: patterns of other sites that hear of rewrites.
+    #[serde(default)]
+    pub param_origins: Vec<String>,
     /// The pathnames that are files, by their decoded form.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
@@ -242,13 +249,17 @@ pub struct Router {
     base_path: String,
     pathnames: BTreeSet<String>,
     like_next_start: bool,
-    trailing_slash: bool,
+    /// What the address of a home page in another language ends in (`getLocaleRedirect`).
+    home_slash: &'static str,
+    /// `maybeAddTrailingSlash`
+    adds_slash: bool,
     files: BTreeMap<String, String>,
     hidden: BTreeSet<String>,
     prerendered: BTreeMap<String, String>,
     i18n: Option<I18n>,
     owners: BTreeMap<String, Owner>,
     asset_prefix: String,
+    param_origins: Vec<Regex>,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
     middleware: Vec<Compiled>,
@@ -257,6 +268,16 @@ pub struct Router {
     dynamic_routes: Vec<Compiled>,
     on_match: Vec<Compiled>,
     fallback: Vec<Compiled>,
+}
+
+fn compile_all(sources: &[String]) -> Result<Vec<Regex>, RouterError> {
+    let one = |source: &String| {
+        Regex::new(source).map_err(|e| RouterError::BadRegex {
+            source: source.clone(),
+            error: e.to_string(),
+        })
+    };
+    sources.iter().map(one).collect()
 }
 
 impl Router {
@@ -333,7 +354,9 @@ impl Router {
             base_path: config.base_path,
             pathnames: config.pathnames,
             like_next_start: config.like_next_start,
-            trailing_slash: config.trailing_slash,
+            home_slash: if config.trailing_slash { "/" } else { "" },
+            adds_slash: config.trailing_slash && !config.skips_url_normalize,
+            param_origins: compile_all(&config.param_origins)?,
             files: config.files,
             hidden: config.hidden,
             prerendered: config.prerendered,

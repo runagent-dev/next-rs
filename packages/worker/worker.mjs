@@ -272,21 +272,27 @@ async function invoke(file, req, res, meta) {
   await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
 }
 
+/** Removes a header in each place where the app can see it. */
+function dropHeader(req, name) {
+  delete req.headers[name];
+  // Node makes this object from `rawHeaders` on first use, and expects the full list then.
+  delete req.headersDistinct[name];
+  // Names and values take turns, and a value of the client can be the same text.
+  req.rawHeaders.splice(req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text.toLowerCase() === name), 2);
+}
+
 /** Takes our message out of the request, so that the app never sees it. */
 function takeMessage(req) {
   const text = req.headers[INVOKE_HEADER];
-  delete req.headers[INVOKE_HEADER];
-  // Node makes this object from `rawHeaders` on first use, and expects the full list then.
-  delete req.headersDistinct[INVOKE_HEADER];
-  // Names and values take turns, and a value of the client can be the same text.
-  req.rawHeaders.splice(req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text === INVOKE_HEADER), 2);
+  dropHeader(req, INVOKE_HEADER);
   return JSON.parse(decodeURIComponent(text));
 }
 
 // The server limits the headers of clients. Its own message comes on top, and has no such limit.
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   try {
-    const { middleware, run, authority, status, headers = [], query, lists, params, keepCookies: keeps, locale, defaultLocale } = takeMessage(req);
+    const { middleware, run, authority, status, headers = [], query, lists, params, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
+    if (hasHost === false) dropHeader(req, 'host');
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
     if (status) res.statusCode = status;

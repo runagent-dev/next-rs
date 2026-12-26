@@ -14,5 +14,5 @@ export default {
     afterFiles: [],
     fallback: [{ source: '/:path*', destination: `${to}/fallback/:path*` }],
   }),
-  experimental: { proxyTimeout: Number(process.env.SILENCE ?? 30_000) },
+  experimental: { clientParamParsingOrigins: ['^http://127'], proxyTimeout: Number(process.env.SILENCE ?? 30_000) },
 };

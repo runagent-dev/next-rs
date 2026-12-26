@@ -48,8 +48,8 @@ pub(crate) struct About {
     pub keeps_query: bool,
 }
 
-const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
-pub(crate) const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
+pub const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
+pub const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
 
 /// The state that rules change.
 #[derive(Debug)]
@@ -190,7 +190,7 @@ fn match_route(
 }
 
 /// `isDynamicTemplatePathname`: `/\[[^/]+?\]/`
-fn is_template(pathname: &str) -> bool {
+pub(crate) fn is_template(pathname: &str) -> bool {
     pathname.split('/').any(|segment| {
         segment.find('[').is_some_and(|open| {
             segment[open + 1..]
@@ -442,6 +442,17 @@ impl Router {
     ) -> Option<Flow> {
         if is_external(to) {
             let url = Url::parse(to).ok();
+            if let (Some(search), Some(url)) = (&request.about.rsc, &url)
+                && let origin = url.origin().ascii_serialization()
+                && self.param_origins.iter().any(|o| o.find(&origin).is_some())
+            {
+                if state.url.path() != url.path() {
+                    set_header(&mut state.headers, REWRITTEN_PATH, url.path());
+                }
+                if *search != matched.own_query {
+                    set_header(&mut state.headers, REWRITTEN_QUERY, &matched.own_query);
+                }
+            }
             return Some(state.finish(|r| r.external_rewrite = url));
         }
         if self.like_next_start && destination::climbs(to) {

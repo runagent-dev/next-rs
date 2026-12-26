@@ -67,13 +67,16 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     ];
     await compare(t, app, servers, [
       ...paths.map((path) => ['GET', path]),
-      ...['/a?x=1', '/moved', '/gone', '/none', '/gzip', '/close', '/a%20b?q=%26'].map((path) => ['GET', `/mw${path}`]),
+      ...['/a?x=1', '/moved', '/gone', '/none', '/gzip', '/close', '/a%20b?q=%26', '/a?q=a+b&r=caf%C3%A9&r=%2F&e=&flag', '/a?x=(1)*!~%27'].map((path) => ['GET', `/mw${path}`]),
       ...['/up/a', '/mw/a'].flatMap((path) => [
         ['GET', path, { 'x-forwarded-host': 'evil', 'x-middleware-next': '1', cookie: 'a=b; c=d', 'accept-encoding': 'gzip, br' }],
         ['HEAD', path], ['DELETE', path], ['OPTIONS', path], ['POST', path],
         ['POST', path, text, 'héllo'], ['PUT', path, text, 'x'.repeat(300_000)],
         ['PATCH', path, { ...text, 'transfer-encoding': 'chunked' }, 'no length'],
       ]),
+      ['GET', '/mw/a', { 'x-hostless': '1' }],
+      // The client router hears of a rewrite to the servers in `clientParamParsingOrigins`.
+      ...['/up/a', '/up/a?x=1', '/user/7?z=1', '/has?name=ann', '/fallback/a', '/nothing/here?a=1', '/mw/a?x=1'].map((path) => ['GET', path, { rsc: '1' }]),
       ['HEAD', '/up/gone'], ['GET', '/up/gone', { 'accept-encoding': 'gzip' }],
     ]);
   });
@@ -104,6 +107,13 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
         assert.equal(status, 200, `${method}\n${server.log}`);
       }
     }
+  });
+
+  test('RTE-5 RTE-6 a large body reaches the other server whole', { skip }, async () => {
+    // Reviewed difference: `next start` cuts it off at `proxyClientMaxBodySize`, 10 MB.
+    const body = 'x'.repeat(11 * 1024 * 1024);
+    const answer = await fetchRaw(servers[1], '/up/a', { method: 'POST', headers: text, body });
+    assert.deepEqual([answer.status, JSON.parse(answer.body).length], [200, body.length]);
   });
 
   test('RTE-6 a broken answer does not look whole', { skip }, async () => {

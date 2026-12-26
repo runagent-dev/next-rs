@@ -49,10 +49,13 @@ const requests = [
   ...['/', '/static', '/dash', '/hi.txt', '/legacy', '/old/1', '/api/echo', '/nope', '/moved'].flatMap((path) => ['headers', 'cookies', 'nothing'].map((name) => ['GET', path, as(name)])),
   ...['/api/cookies', '/api/app-cookies'].flatMap((path) => ['cookies', 'headers'].map((name) => ['GET', path, as(name, { cookie: 'session=old; own=1' })])),
   ...['/dash', '/legacy', '/api/echo', '/static'].map((path) => ['GET', path, as('request', { 'x-secret': 'a', 'x-kept': 'b', cookie: 'c=d; e=f' })]),
+  // Middleware can take the host away, for the rules after it and for the app.
+  ...['/by-host', '/dash', '/legacy', '/api/echo', '/static', '/nope'].flatMap((path) => [['GET', path], ['GET', path, as('hostless')]]),
+  ['POST', '/api/echo', as('hostless', text), 'x'],
   // What a client says for us.
   ['GET', '/dash', { 'x-middleware-next': '1', 'x-middleware-rewrite': '/static', 'x-middleware-override-headers': 'x-a' }],
   // What the middleware sees.
-  ...['/', '/a/b?c=d&c=e', '/caf%C3%A9?x=%C3%A9+y', '/a/', '/before?z=1', '/_next/data/BUILD/legacy.json?a=1', '/_next/data/BUILD/index.json', '/_next/data/other/legacy.json', '/dash?nxtPa=1&_rsc=abc'].map((path) => ['GET', path, as('see')]),
+  ...['/', '/a/b?c=d&c=e', '/caf%C3%A9?x=%C3%A9+y', '/a/', '/before?z=1', '/_next/data/BUILD/legacy.json?a=1', '/_next/data/BUILD/index.json', '/_next/data/BUILD/index/legacy.json', '/_next/data/BUILD/index/old/1.json', '/_next/data/BUILD/index/index.json', '/_next/data/BUILD/index/[a].json', '/_next/data/other/legacy.json', '/dash?nxtPa=1&_rsc=abc'].map((path) => ['GET', path, as('see')]),
   ['GET', '/dash?_rsc', as('see', rsc)],
   ['POST', '/dash', as('see'), 'x'],
   // Bodies.
@@ -77,7 +80,7 @@ const requests = [
   ...['/static', '/dash?new=1', '/blog/built', '/before'].map((to) => ['GET', `/any?do=rewrite&to=${encodeURIComponent(to)}&_rsc`, rsc]),
   ['GET', '/any?do=redirect&to=%2Fstatic&_rsc', rsc],
   // The client of the Pages Router.
-  ...['/legacy.json?x=1', '/old/1.json', '/old/2.json', '/nope.json', '/dash.json', '/static.json', '/index.json'].flatMap((path) => [
+  ...['/legacy.json?x=1', '/old/1.json', '/old/2.json', '/index/legacy.json', '/index/old/1.json', '/index/index.json', '/nope.json', '/dash.json', '/static.json', '/index.json'].flatMap((path) => [
     ['GET', `/_next/data/BUILD${path}`],
     ['GET', `/_next/data/BUILD${path}`, { 'x-nextjs-data': '1', 'x-middleware-prefetch': '1' }],
   ]),
@@ -189,6 +192,18 @@ export const config = { matcher: ['/((?!_next).*)'] };`,
         ['GET', `/_next/data/BUILD/any.json?do=rewrite&to=${encodeURIComponent(to)}`],
         ['GET', `/_next/data/BUILD/any.json?do=redirect&to=${encodeURIComponent(to)}`],
       ]),
+    ]);
+  });
+
+  test('RTE-6 middleware that sees addresses as they are, with trailing slashes, equals next start', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, 'skipProxyUrlNormalize: true, trailingSlash: true') });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    await compare(t, app, servers, [
+      ...['/', '/static/', '/static', '/legacy/?a=1', '/_next/data/BUILD/legacy.json?a=1', '/_next/data/BUILD/old/1.json', '/_next/data/BUILD/index.json'].flatMap((path) => [['GET', path], ['GET', path, as('see')]]),
+      ...['/legacy', '/legacy/', '/old/1/', '/static/'].flatMap((to) => ['rewrite', 'redirect'].flatMap((name) => [
+        ['GET', `/any/?do=${name}&to=${encodeURIComponent(to)}`],
+        ['GET', `/_next/data/BUILD/any.json?do=${name}&to=${encodeURIComponent(to)}`],
+      ])),
     ]);
   });
 

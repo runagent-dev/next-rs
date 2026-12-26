@@ -285,7 +285,7 @@ impl Router {
         if !matches!(path, "/" | "/index" | "/index/") {
             return None;
         }
-        let slash = if self.trailing_slash { "/" } else { "" };
+        let slash = self.home_slash;
         let home = |locale: &str| format!("{}/{locale}{slash}", self.base_path);
         i18n.redirect(headers, home, &url[url::Position::AfterPath..])
     }
@@ -308,7 +308,7 @@ impl Router {
         let is_api = found.is_some_and(|(_, rest)| has_prefix(rest, "/api"));
         let inferred = found.is_none() && !own.starts_with("/_next/");
         if inferred {
-            let slash = path.ends_with('/') && self.trailing_slash;
+            let slash = path.ends_with('/') && self.adds_slash;
             let has_base = has_prefix(&path, &self.base_path);
             url.set_path(&self.localized(has_base, &default, own, slash));
         }
@@ -342,7 +342,7 @@ impl Router {
         if let Some((locale, _)) = split(own, &i18n.locales) {
             locale.clone_into(&mut asked.locale.name);
         } else if !own.starts_with("/_next/") {
-            let slash = path.ends_with('/') && self.trailing_slash;
+            let slash = path.ends_with('/') && self.adds_slash;
             let path = self.localized(true, &asked.locale.default, own, slash);
             state.url.set_path(&path);
         }
@@ -367,7 +367,7 @@ impl Router {
         let base = inside.map_or("", |_| &self.base_path);
         let is_home = rest == "/" && !base.is_empty();
         let mut seen = format!("{base}{}", if is_home { "" } else { rest });
-        if path.ends_with('/') && self.trailing_slash && !seen.ends_with('/') {
+        if path.ends_with('/') && self.adds_slash && !seen.ends_with('/') {
             seen.push('/');
         }
         let mut url = url.into_owned();

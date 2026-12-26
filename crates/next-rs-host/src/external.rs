@@ -157,9 +157,9 @@ impl External {
         parts.headers.insert(header::CONNECTION, close);
         // `changeOrigin`
         let host = HeaderValue::from_str(&url[Position::BeforeHost..Position::AfterPort])?;
-        if let Some(asked) = parts.headers.insert(header::HOST, host) {
-            parts.headers.insert(FORWARDED_HOST, asked);
-        }
+        let asked = parts.headers.insert(header::HOST, host);
+        let asked = asked.unwrap_or(HeaderValue::from_static(""));
+        parts.headers.insert(FORWARDED_HOST, asked);
         if !parts.headers.contains_key(header::CONTENT_LENGTH) {
             if !body.is_end_stream() {
                 // The client gave no length. After middleware we know it, but `next start` still

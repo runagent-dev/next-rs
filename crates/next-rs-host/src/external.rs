@@ -13,7 +13,7 @@ use hyper::body::Body as _;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use next_rs_supervisor::log;
 use tokio::net::lookup_host;
 use tokio::time::{Instant, Sleep, sleep, timeout};
@@ -133,10 +133,9 @@ impl External {
     /// `silence` is `experimental.proxyTimeout`.
     pub fn new(silence: Option<Duration>) -> Self {
         let client = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            // Less than the 5 seconds after which a server on Node closes an idle connection.
-            .pool_idle_timeout(Duration::from_secs(4))
-            .pool_max_idle_per_host(64)
+            // A new connection for each request, as in `next start`. The other server may close an idle one
+            // at any time, and a request that is lost then cannot always be sent again.
+            .pool_max_idle_per_host(0)
             // `maxHeadersCount` of Node.
             .http1_max_headers(2000)
             .build(Dial { silence });
@@ -154,6 +153,8 @@ impl External {
         let (mut parts, body) = request.into_parts();
         remove_hop_by_hop(&mut parts.headers);
         parts.headers.remove(header::EXPECT);
+        let close = HeaderValue::from_static("close");
+        parts.headers.insert(header::CONNECTION, close);
         // `changeOrigin`
         let host = HeaderValue::from_str(&url[Position::BeforeHost..Position::AfterPort])?;
         if let Some(asked) = parts.headers.insert(header::HOST, host) {

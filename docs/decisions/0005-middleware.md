@@ -22,6 +22,8 @@ An app sleeps less when its `matcher` covers files and prerendered pages.
 
 A rewrite to another server, of next.config or of middleware, goes from Rust to that server
 (`crates/next-rs-host/src/external.rs`), as `proxyRequest` does. It does not wake an app that sleeps.
+Each request gets a new connection. To reuse one would be faster, but the other server may close it just then, and the
+request fails.
 
 ## What happens when it cannot run
 

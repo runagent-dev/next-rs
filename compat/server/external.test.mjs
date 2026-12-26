@@ -11,6 +11,9 @@ import { build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from '
 /** The other server. It says what it got, or misbehaves by the path. */
 const upstream = createServer(async (req, res) => {
   const { pathname } = new URL(req.url, 'http://n');
+  // It closes a connection that was idle, just as the next request comes.
+  if (req.socket.wasUsed) return req.socket.destroy();
+  req.socket.wasUsed = pathname === '/once';
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   if (pathname === '/never') return;
@@ -31,8 +34,7 @@ const upstream = createServer(async (req, res) => {
   if (pathname === '/gone') return res.writeHead(410, 'So Gone', { 'content-type': 'text/plain' }).end('x'.repeat(2000));
   if (pathname === '/none') return res.writeHead(204).end();
   if (pathname === '/gzip') return res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' }).end(gzipSync('packed '.repeat(500)));
-  const { connection, ...headers } = req.headers;
-  const text = JSON.stringify({ method: req.method, url: req.url, headers: Object.entries(headers).sort(), body: Buffer.concat(chunks).toString().slice(0, 100), length: Buffer.concat(chunks).length });
+  const text = JSON.stringify({ method: req.method, url: req.url, headers: Object.entries(req.headers).sort(), body: Buffer.concat(chunks).toString().slice(0, 100), length: Buffer.concat(chunks).length });
   res.writeHead(200, { 'content-type': 'application/json', 'x-up': 'yes', 'x-config': 'up', etag: '"up"', 'cache-control': 'max-age=5' }).end(text);
 });
 upstream.keepAliveTimeout = 2000;
@@ -92,7 +94,16 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
 
   test('SEC-3 RTE-6 a client cannot say where it comes from', { skip }, async () => {
     const { body } = await fetchRaw(servers[1], '/up/a', { headers: { 'x-forwarded-for': '9.9.9.9', connection: 'x-hop', 'x-hop': '1', te: 'trailers' } });
-    assert.deepEqual(JSON.parse(body).headers.map(([name]) => name), ['host', 'x-forwarded-host']);
+    assert.deepEqual(JSON.parse(body).headers.map(([name]) => name), ['connection', 'host', 'x-forwarded-host']);
+  });
+
+  test('RTE-5 RTE-6 no request fails because the other server closed an idle connection', { skip }, async () => {
+    for (const server of servers) {
+      for (const method of ['GET', 'POST', 'POST', 'GET']) {
+        const { status } = await fetchRaw(server, '/up/once', { method, headers: text, body: method === 'POST' ? 'x' : undefined });
+        assert.equal(status, 200, `${method}\n${server.log}`);
+      }
+    }
   });
 
   test('RTE-6 a broken answer does not look whole', { skip }, async () => {

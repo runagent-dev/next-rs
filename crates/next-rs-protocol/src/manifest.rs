@@ -47,6 +47,9 @@ pub struct Manifest {
     /// What `res.revalidate()` sends (`previewModeId`). A secret of the server and the app.
     #[serde(default)]
     pub preview_id: Option<String>,
+    /// How long another server that a rewrite leads to may be silent, in milliseconds. `None`: for ever.
+    #[serde(default)]
+    pub proxy_timeout: Option<u64>,
     /// What runs before a request that one of `routing.middleware_matchers` matches.
     #[serde(default)]
     pub middleware: Option<Middleware>,

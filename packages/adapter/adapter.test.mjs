@@ -99,16 +99,13 @@ test('BLD-3 an unsupported output fails the build with its name and the reason',
   assert.deepEqual(existsSync(tiers.out) ? readdirSync(tiers.out) : [], []);
 });
 
-test('BLD-3 a rewrite to another server and middleware in Go are refused by name', () => {
+test('BLD-3 middleware in Go and hidden pages are refused by name', () => {
   const none = { pages: [], pagesApi: [], appPages: [], appRoutes: [] };
-  const routing = { beforeFiles: [], afterFiles: [{ source: '/ph/:p*', destination: 'https://example.com/$1' }], fallback: [] };
-  const found = unsupported({ outputs: { ...none, middleware: { sourcePage: 'middleware', runtime: 'go' } }, config: {}, routing });
-  assert.equal(found.length, 2);
-  assert.match(found[0], /^next\.config rewrite \/ph\/:p\*: goes to another server/);
-  assert.match(found[1], /^proxy\.go: is middleware in Go/);
-  for (const runtime of ['nodejs', 'edge']) assert.deepEqual(unsupported({ outputs: { ...none, middleware: { runtime } }, config: {}, routing: { ...routing, afterFiles: [] } }), []);
+  const found = (runtime) => unsupported({ outputs: { ...none, middleware: { runtime } }, config: {} });
+  assert.deepEqual(found('go'), ['proxy.go: is middleware in Go']);
+  for (const runtime of ['nodejs', 'edge']) assert.deepEqual(found(runtime), []);
   // Its pages have no address, so serving them could show what the app hides.
-  const hidden = unsupported({ outputs: none, config: { useFileSystemPublicRoutes: false }, routing: { ...routing, afterFiles: [] } });
+  const hidden = unsupported({ outputs: none, config: { useFileSystemPublicRoutes: false } });
   assert.deepEqual(hidden, ['next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet']);
 });
 

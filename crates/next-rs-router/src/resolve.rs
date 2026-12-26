@@ -150,10 +150,16 @@ fn match_route(
             first.is_some_and(|(key, _)| key == name.as_str())
         })
     };
+    let lists: Vec<String> = rule.route.lists.iter().filter(is_added).cloned().collect();
     Some(Matched {
         own_query: fill(&own_query.join("&")),
-        lists: rule.route.lists.iter().filter(is_added).cloned().collect(),
-        destination: to.map(|to| fill_in(to, place)),
+        destination: to.map(|to| {
+            if like_next_start && is_external(to) {
+                destination::external(to, &groups, &captures, url, &lists)
+            } else {
+                fill_in(to, place)
+            }
+        }),
         headers: rule
             .route
             .headers
@@ -167,6 +173,7 @@ fn match_route(
                 (fill(k), fill(v))
             })
             .collect(),
+        lists,
         groups,
     })
 }

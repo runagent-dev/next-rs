@@ -49,9 +49,10 @@ Middleware runs in the worker (`proxy.ts` on Node or Bun, `middleware.ts` in the
 applies its answer ([decision](docs/decisions/0005-middleware.md)). An app whose `matcher` covers files and
 prerendered pages needs its worker for those too.
 
-Not supported yet: pages and routes with the Edge runtime, i18n routing, rewrites to other
-servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements
-of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
+Rewrites to other servers go straight from Rust, without the worker.
+
+Not supported yet: pages and routes with the Edge runtime, i18n routing and
+`useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
 
 The output has `.env` and `.env.production`, but not `.env.local` and `.env.production.local`, as with
 `output: 'standalone'`. `next start` reads those too, so set their variables where the server runs.

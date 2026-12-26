@@ -1,0 +1,14 @@
+import { NextResponse } from 'next/server';
+
+export const config = { matcher: '/mw/:path*' };
+
+export function proxy(request) {
+  const { pathname, search } = request.nextUrl;
+  const headers = new Headers(request.headers);
+  headers.set('x-from-proxy', 'request');
+  const response = NextResponse.rewrite(new URL(pathname.slice(3) + search, process.env.UPSTREAM), { request: { headers } });
+  response.headers.set('x-from-proxy', 'response');
+  response.headers.set('x-up', 'proxy');
+  response.cookies.set('session', '1');
+  return response;
+}

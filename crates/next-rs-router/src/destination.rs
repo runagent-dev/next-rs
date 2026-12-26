@@ -169,6 +169,31 @@ pub fn without_absent(
 /// Where a redirect of next.config goes (`prepareDestination`, `stringifyQuery` and `url.format`, as
 /// `resolve-routes.ts` and `router-server.ts` use them). A value cannot change the host.
 pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &Url) -> String {
+    let change_path = without_repeated_slashes;
+    prepare(template, groups, captures, request, &[], change_path)
+}
+
+/// The same for a rewrite to another server. It keeps repeated slashes. Of `lists`, which are parameters such
+/// as `:path*`, each segment is a value.
+pub fn external(
+    template: &str,
+    groups: &Groups,
+    captures: &Captures,
+    request: &Url,
+    lists: &[String],
+) -> String {
+    let change_path = str::to_owned;
+    prepare(template, groups, captures, request, lists, change_path)
+}
+
+fn prepare(
+    template: &str,
+    groups: &Groups,
+    captures: &Captures,
+    request: &Url,
+    lists: &[String],
+    change_path: impl Fn(&str) -> String,
+) -> String {
     let fill = |text: &str, place| replace(text, groups, captures, place);
     let (head, hash) = split(template, '#');
     let (head, own) = split(head, '?');
@@ -184,7 +209,7 @@ pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &
     let mut parts = filled.split('#');
     // next.config can have letters that a header cannot.
     let ascii = |text: &str| utf8_percent_encode(text, CONTROLS).to_string();
-    let path = ascii(&without_repeated_slashes(parts.next().unwrap_or_default()));
+    let path = ascii(&change_path(parts.next().unwrap_or_default()));
     let hash = parts.next().filter(|h| !h.is_empty()).map(ascii);
 
     let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
@@ -198,11 +223,16 @@ pub fn redirect(template: &str, groups: &Groups, captures: &Captures, request: &
     let mut own_keys = BTreeSet::new();
     for (key, value) in form_urlencoded::parse(own.unwrap_or_default().as_bytes()) {
         let value = fill(&value, Place::Anywhere);
+        let filled = if lists.iter().any(|list| *list == key) {
+            value.split('/').map(str::to_owned).collect()
+        } else {
+            vec![value]
+        };
         let is_first = own_keys.insert(key.clone());
         match query.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, values)) if is_first => *values = vec![value],
-            Some((_, values)) => values.push(value),
-            None => query.push((key.into_owned(), vec![value])),
+            Some((_, values)) if is_first => *values = filled,
+            Some((_, values)) => values.extend(filled),
+            None => query.push((key.into_owned(), filled)),
         }
     }
     // Only what the request had is encoded again: the other values are parts of its path, which are

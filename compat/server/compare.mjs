@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { fetchRaw, isBun } from './harness.mjs';
 
 /** Reviewed differences. Each has a reason; anything else must be equal. */
@@ -84,6 +85,8 @@ export async function compare(t, app, [a, b], requests) {
     return t.test(name, async () => {
       const target = path.replace('BUILD', buildId).replace('NEXT_URL_HASH', NEXT_URL_HASH);
       const [wanted, got] = await Promise.all([a, b].map((s) => fetchRaw(s, target, { method, headers, body })));
+      // zlib of Node and ours make other bytes of the same text.
+      for (const r of [wanted, got]) if (r.headers['content-encoding']?.[0] === 'gzip') r.body = gunzipSync(r.raw).toString();
       // The echo shows the port of each server. The number of a module, as in `I[37457,`, can be the same.
       got.body = got.body.replace(new RegExp(`(?<![\\[\\d])${b.port}(?!\\d)`, 'g'), a.port);
       // Our connection to the worker is another one.

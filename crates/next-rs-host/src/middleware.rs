@@ -127,19 +127,22 @@ impl Service {
         remove_hop_by_hop(&mut parts.headers);
 
         if let Some(to) = told.first(REWRITE) {
-            let to = with_local_name(init.join(to)?);
+            let to = from_middleware(init.join(to)?, &init);
             let destination = relative(&to, &init);
             let shown = HeaderValue::from_str(destination)?;
             paused.headers_mut().insert(REWRITE, shown);
             if to.origin() != init.origin() {
-                return Err(format!("rewrites to another server ({to}) are not supported").into());
+                let request = Request::from_parts(parts, RequestBody::Kept(body));
+                let headers = std::mem::take(paused.headers_mut());
+                let answer = self.external.send(request, &to, headers).await?;
+                return Ok(Turn::Answer(answer));
             }
             self.router.middleware_rewrite(&mut paused, &to);
         }
         if let Some(to) = told.first("location") {
             // `allowedStatusCodes`
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-                let to = with_local_name(init.join(to)?);
+                let to = from_middleware(init.join(to)?, &init);
                 let mut response = redirect(relative(&to, &init), status)?;
                 let headers = response.headers_mut();
                 let own = std::mem::replace(headers, std::mem::take(paused.headers_mut()));
@@ -183,6 +186,16 @@ fn with_local_name(mut url: Url) -> Url {
         let _ = url.set_host(Some("localhost"));
     }
     url
+}
+
+/// The same for an address of its answer, when it is ours.
+fn from_middleware(to: Url, init: &Url) -> Url {
+    let local = with_local_name(to.clone());
+    if local.origin() == init.origin() {
+        local
+    } else {
+        to
+    }
 }
 
 /// `getRelativeURL`

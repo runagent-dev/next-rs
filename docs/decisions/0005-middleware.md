@@ -20,6 +20,9 @@ wait: the project first gets all features of version 1.0. Decided by the owner o
 So a request that middleware matches needs the worker twice when the page does too, and once when Rust has the page.
 An app sleeps less when its `matcher` covers files and prerendered pages.
 
+A rewrite to another server, of next.config or of middleware, goes from Rust to that server
+(`crates/next-rs-host/src/external.rs`), as `proxyRequest` does. It does not wake an app that sleeps.
+
 ## What happens when it cannot run
 
 The request fails with an error. It never goes on without middleware, which may be what checks a login. An older server

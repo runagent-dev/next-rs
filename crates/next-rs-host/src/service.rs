@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::body::{self, BadBody, Body, Error, RequestBody};
+use crate::external::External;
 use crate::forwarded::{self, Network};
 use crate::headers::{
     INVOKE, NO_STORE, PREFETCH, cookie, remove_hop_by_hop, remove_internal, text,
@@ -57,6 +58,7 @@ pub struct Service {
     error_pages: HashSet<String>,
     pub(crate) router: Router,
     pub(crate) proxy: Proxy,
+    pub(crate) external: External,
     revalidated: Revalidated,
     /// For each prerender, the requests that must reach its handler, by the name of the output.
     bypass: HashMap<String, Arc<Bypass>>,
@@ -190,7 +192,9 @@ impl Service {
             .iter()
             .map(|page| manifest.base_path.clone() + page)
             .collect();
+        let silence = manifest.proxy_timeout.map(Duration::from_millis);
         Self {
+            external: External::new(silence),
             manifest,
             error_pages,
             router,
@@ -290,7 +294,10 @@ impl Service {
         } else {
             self.router.start(&url, request.headers())
         };
-        forwarded::set(request.headers_mut(), peer, self.settings.port);
+        // In `next start` the render server sets them, which does not see such a request.
+        if !matches!(&step, Step::Done(done) if done.external_rewrite.is_some()) {
+            forwarded::set(request.headers_mut(), peer, self.settings.port);
+        }
         let (request, resolution) = match step {
             Step::Done(resolution) => (request, resolution),
             Step::Middleware(paused) => match self.middleware(request, paused).await? {
@@ -302,11 +309,9 @@ impl Service {
             let status = StatusCode::from_u16(*status)?;
             return redirect(&relative(location, &url), status);
         }
-        if let Some(external) = &resolution.external_rewrite {
-            // `next-rs build` refuses such an app (BLD-3).
-            return Err(
-                format!("rewrites to another server ({external}) are not supported").into(),
-            );
+        if let Some(url) = &resolution.external_rewrite {
+            // The headers of next.config do not go with it (`resolve-routes.ts`).
+            return self.external.send(request, url, HeaderMap::new()).await;
         }
         if let Some(target) = &resolution.target
             && let Some((name, output)) = self.manifest.output(&target.pathname)

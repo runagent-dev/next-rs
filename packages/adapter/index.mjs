@@ -47,7 +47,7 @@ export function imageSettings({ images, experimental = {} }, manifest) {
 }
 
 /** What next-rs cannot run yet, as "<name>: <reason>". Refused by name, never skipped (BLD-3). */
-export function unsupported({ outputs, config, routing }) {
+export function unsupported({ outputs, config }) {
   const found = new Set();
   const functions = [...outputs.pages, ...outputs.pagesApi, ...outputs.appPages, ...outputs.appRoutes];
   for (const o of functions) {
@@ -57,11 +57,6 @@ export function unsupported({ outputs, config, routing }) {
   }
   // Without it, a login check in middleware would be skipped.
   if (outputs.middleware?.runtime === 'go') found.add('proxy.go: is middleware in Go');
-  for (const phase of ['beforeFiles', 'afterFiles', 'fallback']) {
-    for (const route of routing[phase]) {
-      if (/^https?:/.test(route.destination ?? '')) found.add(`next.config rewrite ${route.source}: goes to another server, planned for Phase 4`);
-    }
-  }
   // Its pages have no address of their own, only rewrites lead to them.
   if (config.useFileSystemPublicRoutes === false) found.add('next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet');
   if (config.i18n) found.add('next.config i18n: planned for Phase 4');
@@ -488,6 +483,8 @@ async function write(ctx, out) {
     etags: config.generateEtags !== false,
     images: usesOptimizer(config) ? imageSettings(config, readJson(join(distDir, 'images-manifest.json')).images) : undefined,
     previewId,
+    // `proxyRequest` in server/lib/router-utils/proxy-request.ts: with `null` there is no limit.
+    proxyTimeout: config.experimental?.proxyTimeout === null ? undefined : config.experimental?.proxyTimeout || 30_000,
     middleware: middlewareOf(ctx, { add }),
     routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites, { basePath: config.basePath, caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes) }),
     outputs: result,

@@ -1,0 +1,103 @@
+// Rewrites to another server, of next.config and of middleware, against `next start`.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { gzipSync } from 'node:zlib';
+import { compare } from './compare.mjs';
+import { build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
+
+/** The other server. It says what it got, or misbehaves by the path. */
+const upstream = createServer(async (req, res) => {
+  const { pathname } = new URL(req.url, 'http://n');
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  if (pathname === '/never') return;
+  if (pathname === '/close') return req.socket.destroy();
+  if (pathname === '/half') {
+    res.writeHead(200, { 'content-length': '100' });
+    return res.write('half', () => req.socket.destroy());
+  }
+  if (pathname === '/parts') {
+    res.setHeader('content-type', 'text/plain');
+    for (const part of ['one ', 'two ', 'three']) {
+      res.write(part);
+      await sleep(300);
+    }
+    return res.end();
+  }
+  if (pathname === '/moved') return res.writeHead(302, { location: '/else', 'set-cookie': ['a=1', 'b=2; Path=/'] }).end('moved');
+  if (pathname === '/gone') return res.writeHead(410, 'So Gone', { 'content-type': 'text/plain' }).end('x'.repeat(2000));
+  if (pathname === '/none') return res.writeHead(204).end();
+  if (pathname === '/gzip') return res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' }).end(gzipSync('packed '.repeat(500)));
+  const { connection, ...headers } = req.headers;
+  const text = JSON.stringify({ method: req.method, url: req.url, headers: Object.entries(headers).sort(), body: Buffer.concat(chunks).toString().slice(0, 100), length: Buffer.concat(chunks).length });
+  res.writeHead(200, { 'content-type': 'application/json', 'x-up': 'yes', 'x-config': 'up', etag: '"up"', 'cache-control': 'max-age=5' }).end(text);
+});
+upstream.keepAliveTimeout = 2000;
+
+const hostname = 'localhost';
+let app;
+let servers;
+let env;
+before(async () => {
+  if (skip) return;
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  env = { UPSTREAM: `http://127.0.0.1:${upstream.address().port}` };
+  app = await build('fixtures/apps/external', { env });
+  servers = await Promise.all([nextStart(app, { hostname, env }), nextRs(app, { hostname, env })]);
+});
+after(async () => {
+  await cleanup();
+  upstream.closeAllConnections();
+  upstream.close();
+});
+
+const text = { 'content-type': 'text/plain' };
+
+describe('rewrites to another server', { concurrency: 8 }, () => {
+  test('RTE-6 the other server and the client see the same as with next start', { skip, concurrency: 8 }, async (t) => {
+    const paths = [
+      '/up/a/b', '/up/a/b?x=1&x=2&y=%20z&e=', '/up', '/up/', '/up/caf%C3%A9', '/up/a%2Fb', '/up/a%20b?q=caf%C3%A9+x&r=%26', '/up/%ff',
+      '/user/7', '/user/7?id=8&z=1', '/user/a%26b', '/fixed/1', '/fixed/1/2/3?b=9', '/has?name=ann', '/has?name=a%2Fb', '/has?name=..',
+      '/nothing', '/nothing/here?a=1', '/up/moved', '/up/gone', '/up/none', '/up/gzip', '/nowhere', '/up/close', '/up/never', '/_next/static/nope.js',
+    ];
+    await compare(t, app, servers, [
+      ...paths.map((path) => ['GET', path]),
+      ...['/a?x=1', '/moved', '/gone', '/none', '/gzip', '/close', '/a%20b?q=%26'].map((path) => ['GET', `/mw${path}`]),
+      ...['/up/a', '/mw/a'].flatMap((path) => [
+        ['GET', path, { 'x-forwarded-host': 'evil', 'x-middleware-next': '1', cookie: 'a=b; c=d', 'accept-encoding': 'gzip, br' }],
+        ['HEAD', path], ['DELETE', path], ['OPTIONS', path], ['POST', path],
+        ['POST', path, text, 'héllo'], ['PUT', path, text, 'x'.repeat(300_000)],
+        ['PATCH', path, { ...text, 'transfer-encoding': 'chunked' }, 'no length'],
+      ]),
+      ['HEAD', '/up/gone'], ['GET', '/up/gone', { 'accept-encoding': 'gzip' }],
+    ]);
+  });
+
+  test('RTE-5 RTE-6 an answer streams, and only silence is too long', { skip }, async () => {
+    const chunks = [];
+    // It takes longer than `proxyTimeout`.
+    const { status } = await fetchRaw(servers[1], '/up/parts', { onChunk: (chunk) => chunks.push(chunk) });
+    assert.deepEqual([status, chunks], [200, ['one ', 'two ', 'three']]);
+    const start = Date.now();
+    assert.deepEqual([(await fetchRaw(servers[1], '/up/never')).status, Date.now() - start < 5000], [500, true]);
+  });
+
+  test('SEC-3 RTE-6 a client cannot say where it comes from', { skip }, async () => {
+    const { body } = await fetchRaw(servers[1], '/up/a', { headers: { 'x-forwarded-for': '9.9.9.9', connection: 'x-hop', 'x-hop': '1', te: 'trailers' } });
+    assert.deepEqual(JSON.parse(body).headers.map(([name]) => name), ['host', 'x-forwarded-host']);
+  });
+
+  test('RTE-6 a broken answer does not look whole', { skip }, async () => {
+    for (const server of servers) await assert.rejects(fetchRaw(server, '/up/half'), /aborted|ECONNRESET|hang up/);
+  });
+
+  test('RTE-6 a rewrite to another server does not wake the app', { skip }, async () => {
+    const server = await nextRsServe([{ name: 'app', build: join(app, '.next-rs'), hosts: ['app.test'], env }]);
+    const answers = await Promise.all(Array.from({ length: 50 }, () => fetchRaw(server, '/up/a')));
+    assert.ok(answers.every((a) => a.status === 200 && JSON.parse(a.body).url === '/a'));
+    assert.equal((await server.status()).apps[0].wakes, 0);
+  });
+});

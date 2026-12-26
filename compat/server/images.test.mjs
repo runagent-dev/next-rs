@@ -301,8 +301,8 @@ test('CAC-7 methods, and conditional requests', { skip }, async (t) => {
       const { ours } = await same('open', path, { method }, { optimized: true });
       assert.deepEqual([ours.status, ours.headers['x-nextjs-cache']], [200, ['HIT']]);
       const refused = await Promise.all(apps.open.servers.map((s) => fetchRaw(s, image(`/photo.jpg?${method}`), { method })));
-      // Reviewed difference: the file says 405, also in `next start`. For the image `next start` makes that 500.
-      assert.deepEqual(refused.map((r) => [r.status, r.body]), [500, 405].map((status) => [status, '"url" parameter is valid but internal response is invalid']));
+      // Reviewed difference: the file says 405 (400 to OPTIONS), also in `next start`. For the image `next start` makes that 500.
+      assert.deepEqual(refused.map((r) => [r.status, r.body]), [500, method === 'OPTIONS' ? 400 : 405].map((status) => [status, '"url" parameter is valid but internal response is invalid']));
     });
   }
   for (const server of apps.open.servers) {

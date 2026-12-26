@@ -55,6 +55,13 @@ async function crashed(server) {
   }
 }
 
+/** Until the app has the request for /api/hang. */
+async function isHanging(server) {
+  for (const began = Date.now(); !(await fetchRaw(server, '/api/hang?state')).body.includes('waiting'); await pause(20)) {
+    assert.ok(Date.now() - began < 20_000, `no request arrived:\n${server.log}`);
+  }
+}
+
 describe('lifecycle', { concurrency: 4 }, () => {
   test('CAC-1 no client gets a part of a page while res.revalidate() replaces it', { skip }, async (t) => {
     const server = await nextRs(copyBuild(t));
@@ -286,7 +293,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
         // It never ends, so only the app can end the server before the drain timeout. A slow one can be over
         // before the app is clean, and then `next start` decides.
         const open = fetchRaw(server, '/api/hang').catch(() => {});
-        while (!(await fetchRaw(server, '/api/hang?state')).body.includes('waiting')) await pause(20);
+        await isHanging(server);
         const exit = await server.stop();
         await open;
         log += `${server.log}\n`;
@@ -300,7 +307,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const server = await nextRs(dir);
     const first = fetchRaw(server, '/dash');
     let pid;
-    while (!pid) [pid] = await workers(server);
+    for (const began = Date.now(); !pid; [pid] = await workers(server)) assert.ok(Date.now() - began < 20_000, server.log);
     process.kill(pid, 'SIGTERM');
     const exit = server.stop();
     assert.equal((await first).status, 200, server.log);
@@ -310,7 +317,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('RUN-1 a request that never ends delays a stop only for the drain timeout', { skip }, async () => {
     const server = await nextRs(dir, { args: ['--drain-timeout', '1'] });
     const hanging = assert.rejects(fetchRaw(server, '/api/hang'));
-    while (!(await fetchRaw(server, '/api/hang?state')).body.includes('waiting')) await pause(20);
+    await isHanging(server);
     const began = Date.now();
     assert.equal(await server.stop(), STOPPED);
     await hanging;

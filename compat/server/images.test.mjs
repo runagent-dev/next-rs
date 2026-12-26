@@ -440,6 +440,14 @@ test('SEC-7 an image that takes too much processor time is given up', { skip, ti
   assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU']);
 });
 
+test('SEC-7 a limit of processor time that the server has counts for its images too', { skip, timeout: 60_000 }, async () => {
+  await Promise.all(['ulimit -St 1', 'ulimit -St 1; ulimit -Ht 2'].map(async (limit) => {
+    const program = execFile('bash', ['-c', `${limit}; exec "$0" "$@"`, binary, 'optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '7', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+    program.stdin.on('error', () => {}).end(files['huge.jpg']);
+    assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU'], limit);
+  }));
+});
+
 test('CAC-7 an image whose process someone ends is made again soon', { skip, timeout: 20_000 }, async () => {
   const [, server] = apps.open.servers;
   const answer = fetchRaw(server, image('/huge.jpg', { w: 3840 }), { headers: accepts.avif });

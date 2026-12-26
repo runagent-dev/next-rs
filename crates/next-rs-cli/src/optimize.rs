@@ -51,11 +51,11 @@ fn confine(job: &Job) {
     if job.seconds > 0 {
         // Not the time on the clock: this process has to wait when the machine is busy.
         let most = job.processor_seconds();
-        // Whoever started the server can have set a limit, which nobody may raise.
-        let maximum = getrlimit(Resource::Cpu).maximum;
+        // Whoever started the server can have set a lower limit, and that one counts.
+        let theirs = getrlimit(Resource::Cpu);
         let time = Rlimit {
-            current: Some(maximum.map_or(most, |maximum| most.min(maximum))),
-            maximum,
+            current: Some(theirs.current.map_or(most, |current| most.min(current))),
+            maximum: theirs.maximum,
         };
         let _ = setrlimit(Resource::Cpu, time);
     }

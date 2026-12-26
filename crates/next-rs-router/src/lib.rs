@@ -2,14 +2,17 @@
 //! Next.js publishes for adapters. Each function names the one it follows. The tests compare every
 //! result with the original (`fixtures/router`).
 //!
-//! Not supported yet, and refused by [`Router::new`]: middleware and i18n (RTE-6, Phase 4).
+//! Middleware is not code that a router can run: [`Router::start`] stops where its turn is, and
+//! [`Router::resume`] goes on with its answer. Not supported yet: i18n (RTE-6).
 
 mod conditions;
 mod destination;
+mod middleware;
 mod next_data;
 mod resolve;
 
 pub use destination::without_repeated_slashes;
+pub use middleware::Paused;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -103,6 +106,9 @@ pub struct RouterConfig {
     /// - Conditions follow `matchHas` (`shared/lib/router/utils/prepare-destination.ts`).
     #[serde(default)]
     pub like_next_start: bool,
+    /// Addresses of pages end in a slash (`trailingSlash` of next.config).
+    #[serde(default)]
+    pub trailing_slash: bool,
     /// The pathnames that are files, by their decoded form.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
@@ -114,14 +120,18 @@ pub struct RouterConfig {
 /// Why a build's routing cannot be used.
 #[derive(Debug)]
 pub enum RouterError {
+    /// Without `like_next_start`, nothing asks for the turn of middleware.
     Middleware,
-    BadRegex { source: String, error: String },
+    BadRegex {
+        source: String,
+        error: String,
+    },
 }
 
 impl fmt::Display for RouterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Middleware => f.write_str("middleware and proxy.ts are not supported yet"),
+            Self::Middleware => f.write_str("only a server can run middleware"),
             Self::BadRegex { source, error } => {
                 write!(f, "cannot compile the route pattern {source}: {error}")
             }
@@ -156,6 +166,16 @@ pub struct Resolution {
     pub status: Option<u16>,
     /// To add to the response.
     pub headers: HeaderMap,
+    /// The path that no output has, after the rewrites.
+    pub missing: Option<String>,
+}
+
+/// Where [`Router::start`] stops.
+#[derive(Debug)]
+pub enum Step {
+    Done(Resolution),
+    /// Middleware must see the request now. Then call [`Router::resume`].
+    Middleware(Paused),
 }
 
 /// The requests that must reach the handler of a prerendered page (`bypassFor` of the build).
@@ -198,10 +218,12 @@ pub struct Router {
     base_path: String,
     pathnames: BTreeSet<String>,
     like_next_start: bool,
+    trailing_slash: bool,
     files: BTreeMap<String, String>,
     prerendered: BTreeMap<String, String>,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
+    middleware: Vec<Compiled>,
     before_files: Vec<Compiled>,
     after_files: Vec<Compiled>,
     dynamic_routes: Vec<Compiled>,
@@ -232,7 +254,7 @@ impl Router {
     /// not compile. A route is never dropped in silence.
     pub fn new(config: RouterConfig) -> Result<Self, RouterError> {
         let routes = config.routes;
-        if !routes.middleware_matchers.is_empty() {
+        if !routes.middleware_matchers.is_empty() && !config.like_next_start {
             return Err(RouterError::Middleware);
         }
         let flags = if routes.case_sensitive { "" } else { "i" };
@@ -268,11 +290,22 @@ impl Router {
                 })
                 .collect()
         };
+        let mut middleware = compile(routes.middleware_matchers, "")?;
+        for matcher in &mut middleware {
+            let of = |list: &[Condition]| {
+                let list = list.iter().cloned();
+                list.map(conditions::Compiled::of_middleware).collect()
+            };
+            matcher.has = of(&matcher.route.has);
+            matcher.missing = of(&matcher.route.missing);
+        }
         Ok(Self {
+            middleware,
             build_id: config.build_id,
             base_path: config.base_path,
             pathnames: config.pathnames,
             like_next_start: config.like_next_start,
+            trailing_slash: config.trailing_slash,
             files: config.files,
             prerendered: config.prerendered,
             normalize_next_data: routes.should_normalize_next_data,

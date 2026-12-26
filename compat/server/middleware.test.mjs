@@ -1,0 +1,187 @@
+// Middleware (`proxy.ts`, `middleware.ts`) against `next start`. In the fixture a request says what the
+// middleware does, with the header `x-do` or the parameter `do`.
+import assert from 'node:assert/strict';
+import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, test } from 'node:test';
+import { compare } from './compare.mjs';
+import { build, cleanup, fetchRaw, nextRs, nextStart, root, skip } from './harness.mjs';
+
+after(cleanup);
+
+/** The same middleware under its older name, which runs in the Edge sandbox. */
+function asEdge(app) {
+  renameSync(join(app, 'proxy.js'), join(app, 'middleware.js'));
+  const text = readFileSync(join(app, 'middleware.js'), 'utf8');
+  writeFileSync(join(app, 'middleware.js'), text.replace('export function proxy', 'export function middleware'));
+}
+
+/** Adds settings to next.config. */
+function configure(app, settings) {
+  const file = join(app, 'next.config.mjs');
+  writeFileSync(file, readFileSync(file, 'utf8').replace('export default {', `export default {\n  ${settings},`));
+}
+
+async function until(server, pattern) {
+  for (let i = 0; !pattern.test(server.log); i++) {
+    if (i > 500) assert.fail(`${pattern} is not in the log:\n${server.log}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+// With an address, `next start` does not know itself by the name that middleware sees, and sends itself a
+// request for each rewrite.
+const hostname = 'localhost';
+
+const as = (name, headers = {}) => ({ 'x-do': name, ...headers });
+const text = { 'content-type': 'text/plain' };
+const rsc = { rsc: '1' };
+
+const requests = [
+  // Every kind of output, with middleware that only adds a header.
+  ...['/', '/static', '/dash?a=1&a=2&b=%20x', '/blog/built', '/blog/new', '/api/echo?q=1', '/legacy?x=1', '/old/1', '/old/2', '/hi.txt', '/nope', '/moved', '/before', '/after?b=2', '/caf%C3%A9', '/%ff', '/static/', '//static', '/_next/static/nope.js', '/_next/image?url=%2Fnope.png&w=64&q=75'].map((path) => ['GET', path]),
+  ['HEAD', '/static'], ['POST', '/static'], ['OPTIONS', '/dash'], ['POST', '/hi.txt'],
+  // The matchers.
+  ...['/skipped', '/skipped/has', '/skipped/has?run=yes', '/skipped/has?run=no&run=yes', '/skipped/has?run=', '/skipped/missing', '/%73kipped', '/%73kipped/has'].map((path) => ['GET', path]),
+  ['GET', '/skipped/missing', { 'x-no-proxy': '1' }],
+  // Headers and cookies.
+  ...['/', '/static', '/dash', '/hi.txt', '/legacy', '/old/1', '/api/echo', '/nope', '/moved'].flatMap((path) => ['headers', 'cookies', 'nothing'].map((name) => ['GET', path, as(name)])),
+  ...['/api/cookies', '/api/app-cookies'].flatMap((path) => ['cookies', 'headers'].map((name) => ['GET', path, as(name, { cookie: 'session=old; own=1' })])),
+  ...['/dash', '/legacy', '/api/echo', '/static'].map((path) => ['GET', path, as('request', { 'x-secret': 'a', 'x-kept': 'b', cookie: 'c=d; e=f' })]),
+  // What a client says for us.
+  ['GET', '/dash', { 'x-middleware-next': '1', 'x-middleware-rewrite': '/static', 'x-middleware-override-headers': 'x-a' }],
+  // What the middleware sees.
+  ...['/', '/a/b?c=d&c=e', '/caf%C3%A9?x=%C3%A9+y', '/a/', '/before?z=1', '/_next/data/BUILD/legacy.json?a=1', '/_next/data/BUILD/index.json', '/_next/data/other/legacy.json', '/dash?nxtPa=1&_rsc=abc'].map((path) => ['GET', path, as('see')]),
+  ['GET', '/dash?_rsc', as('see', rsc)],
+  ['POST', '/dash', as('see'), 'x'],
+  // Bodies.
+  ...['body', 'read', 'headers', 'request'].flatMap((name) => ['POST', 'PUT'].map((method) => [method, '/api/echo', as(name, text), 'héllo'])),
+  ['POST', '/api/echo', as('read', { ...text, 'transfer-encoding': 'chunked' }), 'a body without a length'],
+  ['POST', '/api/echo', as('read', text), 'x'.repeat(300_000)],
+  ['POST', '/api/echo', as('body')], ['GET', '/api/echo', as('read')],
+  // Answers of its own.
+  ...['stream', 'empty', 'location', 'throw', 'elsewhere', 'permanent'].flatMap((name) => ['GET', 'HEAD', 'POST'].map((method) => [method, '/dash', as(name)])),
+  ['GET', '/legacy', as('throw')], ['GET', '/hi.txt', as('throw')], ['GET', '/dash?_rsc', as('throw', rsc)],
+  ...['/static', '/static?a=b', 'https://example.com/x', '//example.com/x'].flatMap((to) => ['redirect'].map((name) => ['GET', `/dash?do=${name}&to=${encodeURIComponent(to)}`])),
+  // Rewrites.
+  ...['/static', '/dash?new=1', '/blog/built', '/blog/other', '/api/echo?z=1', '/legacy', '/legacy?y=2', '/old/1', '/old/3', '/hi.txt', '/nope', '/before', '/after', '/moved', '/?a=1&a=2', '/caf%C3%A9'].flatMap((to) => [
+    ['GET', `/any?do=rewrite&to=${encodeURIComponent(to)}`],
+    // Another path, because the first request for one fills the cache.
+    ['GET', `/static?do=status&to=${encodeURIComponent(to.replace(/other|3$/, '9'))}`],
+  ]),
+  ['POST', '/any?do=rewrite&to=%2Fapi%2Fecho', text, 'sent on'],
+  ...['/', '/static', '/dash', '/hi.txt', '/legacy', '/old/1', '/api/echo', '/nope'].map((path) => ['GET', path, as('status')]),
+  // The client of the App Router.
+  ...['/static', '/dash', '/blog/built', '/nope'].map((path) => ['GET', `${path}?_rsc`, rsc]),
+  ...['/static', '/dash?new=1', '/blog/built', '/before'].map((to) => ['GET', `/any?do=rewrite&to=${encodeURIComponent(to)}&_rsc`, rsc]),
+  ['GET', '/any?do=redirect&to=%2Fstatic&_rsc', rsc],
+  // The client of the Pages Router.
+  ...['/legacy.json?x=1', '/old/1.json', '/old/2.json', '/nope.json', '/dash.json', '/static.json', '/index.json'].flatMap((path) => [
+    ['GET', `/_next/data/BUILD${path}`],
+    ['GET', `/_next/data/BUILD${path}`, { 'x-nextjs-data': '1', 'x-middleware-prefetch': '1' }],
+  ]),
+  ...['/legacy', '/old/1', '/dash', '/nope', '/hi.txt'].map((to) => ['GET', `/_next/data/BUILD/any.json?do=rewrite&to=${encodeURIComponent(to)}`]),
+  ['GET', '/_next/data/BUILD/any.json?do=redirect&to=%2Flegacy'], ['GET', '/_next/data/BUILD/any.json?do=redirect&to=https%3A%2F%2Fexample.com%2F'],
+  ['GET', '/_next/data/BUILD/legacy.json', as('throw')], ['GET', '/_next/data/BUILD/legacy.json', as('stream')],
+];
+
+describe('middleware', { concurrency: 4 }, () => {
+  for (const [name, prepare] of [['proxy.ts on Node', undefined], ['middleware.ts in the Edge sandbox', asEdge]]) {
+    test(`RTE-6 ${name} equals next start`, { skip, concurrency: 8 }, async (t) => {
+      const app = await build('fixtures/apps/middleware', { prepare });
+      const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+      await compare(t, app, servers, requests);
+
+      await t.test('SEC-2 a client cannot speak for it', async () => {
+        const headers = { 'x-middleware-request-x-a': '1', 'x-middleware-subrequest': 'middleware:middleware:middleware:middleware:middleware', 'x-next-rs': '{}' };
+        const { body } = await fetchRaw(servers[1], '/dash', { headers });
+        assert.match(body, /\{&quot;seen&quot;:\{&quot;x-proxy-ran&quot;:&quot;yes&quot;\}/);
+      });
+
+      await t.test('its answer streams', async () => {
+        const chunks = [];
+        await fetchRaw(servers[1], '/dash', { headers: { ...as('stream'), 'accept-encoding': 'identity' }, onChunk: (chunk) => chunks.push(chunk) });
+        assert.equal(chunks.join(''), 'part 3\npart 2\npart 1\n');
+        assert.ok(chunks.length > 1);
+      });
+    });
+  }
+
+  test('RTE-6 middleware with a base path and trailing slashes equals next start', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, "basePath: '/base', trailingSlash: true") });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    const to = (path) => encodeURIComponent(path);
+    await compare(t, app, servers, [
+      ...['/base/', '/base', '/', '/static', '/base/static', '/base/static/', '/base/hi.txt', '/base/hi.txt/', '/base/nope/', '/base/moved/', '/base/before/', '/base/skipped/', '/skipped/', '/base/legacy/?a=1', '/base/old/1/'].flatMap((path) => [['GET', path], ['GET', path, as('see')], ['GET', path, as('headers')]]),
+      ...['/base/static', '/base/static/', '/static', '/base', '/base/legacy/', '/base/old/1/', '/base/nope/', '/base/hi.txt', '/base/before/'].flatMap((path) => [
+        ['GET', `/base/any/?do=rewrite&to=${to(path)}`],
+        ['GET', `/base/any/?do=redirect&to=${to(path)}`],
+        ['GET', `/base/_next/data/BUILD/any.json?do=rewrite&to=${to(path)}`],
+        ['GET', `/base/_next/data/BUILD/any.json?do=redirect&to=${to(path)}`],
+      ]),
+      ...['legacy', 'old/1', 'old/2', 'index', 'nope'].flatMap((page) => [['GET', `/base/_next/data/BUILD/${page}.json`], ['GET', `/base/_next/data/BUILD/${page}.json`, as('see')]]),
+      ['GET', '/base/any/?do=permanent'], ['GET', '/base/any/?do=elsewhere'],
+    ]);
+  });
+
+  test('RTE-6 middleware of an app without an app folder equals next start', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/pages-error', { prepare: (dir) => cpSync(join(root, 'fixtures/apps/middleware/proxy.js'), join(dir, 'proxy.js')) });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    const paths = ['/', '/nope', '/404', '/500', '/_next/data/BUILD/index.json', '/_next/data/BUILD/nope.json', '/_next/data/BUILD/404.json', '/_next/data/BUILD/500.json'];
+    await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ['HEAD', path], ...['headers', 'status', 'throw', 'see'].map((name) => ['GET', path, as(name)])]));
+  });
+
+  test('RTE-6 middleware that sees addresses as they are equals next start', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, 'skipProxyUrlNormalize: true') });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    await compare(t, app, servers, [
+      ...['/static/?a=1', '/dash?a=1&b=2&a=3', '/_next/data/BUILD/legacy.json?a=1', '/_next/data/BUILD/old/1.json', '/_next/data/BUILD/index.json'].flatMap((path) => [['GET', path], ['GET', path, as('see')]]),
+      ['GET', '/dash?_rsc=x', as('see', rsc)],
+      ...['/legacy', '/old/1', '/static', '/_next/data/BUILD/legacy.json'].flatMap((to) => [
+        ['GET', `/any?do=rewrite&to=${encodeURIComponent(to)}`],
+        ['GET', `/_next/data/BUILD/any.json?do=rewrite&to=${encodeURIComponent(to)}`],
+        ['GET', `/_next/data/BUILD/any.json?do=redirect&to=${encodeURIComponent(to)}`],
+      ]),
+    ]);
+  });
+
+  test('RTE-6 no more of a body reaches the app than the limit', { skip }, async (t) => {
+    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, "experimental: { proxyClientMaxBodySize: '1kb' }") });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    await compare(t, app, servers, ['read', 'body', 'headers'].flatMap((name) => [1000, 1024].map((length) => ['POST', '/api/echo', as(name, text), 'x'.repeat(length)])));
+    const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, '/api/echo', { method: 'POST', headers: text, body: 'x'.repeat(1025) })));
+    // Reviewed difference: `next start` drops the whole chunk that is too much. We keep what fits.
+    assert.deepEqual([a.status, JSON.parse(a.body).length], [200, 0]);
+    assert.deepEqual([b.status, JSON.parse(b.body).length], [200, 1024]);
+    assert.match(servers[1].log, /longer than 1024 bytes/);
+  });
+
+  for (const [name, prepare] of [['proxy.ts', undefined], ['Edge middleware', asEdge]]) {
+    test(`BLD-1 RTE-6 a build with ${name} has all that it needs`, { skip }, async (t) => {
+      const app = await build('fixtures/apps/middleware', { prepare });
+      // Away from the folders that Node would look in.
+      const away = mkdtempSync(join(tmpdir(), 'next-rs-away-'));
+      t.after(() => rmSync(away, { recursive: true, force: true }));
+      cpSync(join(app, '.next-rs'), join(away, '.next-rs'), { recursive: true, verbatimSymlinks: true });
+      const server = await nextRs(away);
+      assert.deepEqual((await fetchRaw(server, '/dash')).headers['x-proxy-ran'], ['yes'], server.log);
+      // On an address without a name too, a rewrite stays inside the server.
+      const { status, headers } = await fetchRaw(server, '/any?do=rewrite&to=%2Fstatic');
+      assert.deepEqual([status, headers['x-middleware-rewrite'], headers['x-proxy-ran']], [200, ['/static'], undefined]);
+
+      await fetchRaw(server, '/static', { headers: as('later') });
+      await until(server, /the proxy is done/);
+
+      // `res.revalidate()` does not pass through it.
+      assert.equal((await fetchRaw(server, '/api/refresh?path=/old/1')).body, '{"done":true}', server.log);
+
+      const gone = new AbortController();
+      const waiting = fetchRaw(server, '/static', { headers: as('wait'), signal: gone.signal }).catch(() => {});
+      await until(server, /the proxy waits/);
+      gone.abort();
+      await waiting;
+      await until(server, /the client is gone/);
+    });
+  }
+});

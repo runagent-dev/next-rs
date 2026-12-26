@@ -5,7 +5,7 @@ use std::future::Future as _;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::TryStreamExt as _;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt as _, Empty, Full, StreamBody};
@@ -70,12 +70,40 @@ impl std::error::Error for BadBody {}
 
 /// The body of a request.
 #[derive(Default)]
-pub struct RequestBody(Option<(Incoming, Pin<Box<Sleep>>)>);
+pub enum RequestBody {
+    #[default]
+    Empty,
+    /// What the client sends, and when it is too late.
+    Client(Incoming, Pin<Box<Sleep>>),
+    /// What it sent.
+    Kept(Bytes),
+}
 
 impl RequestBody {
     /// What the client sends, which must arrive before `deadline` (SEC-8). The response has no limit.
     pub fn new(body: Incoming, deadline: Instant) -> Self {
-        Self((!body.is_end_stream()).then(|| (body, Box::pin(sleep_until(deadline)))))
+        if body.is_end_stream() {
+            return Self::Empty;
+        }
+        Self::Client(body, Box::pin(sleep_until(deadline)))
+    }
+
+    /// Reads all of it, to send it more than once, and says whether it is longer than `most`. Then only
+    /// the start of it is kept.
+    pub async fn keep(mut self, most: usize) -> Result<(Bytes, bool), Error> {
+        if let Self::Kept(bytes) = self {
+            return Ok((bytes, false));
+        }
+        let (mut kept, mut is_longer) = (BytesMut::new(), false);
+        while let Some(frame) = self.frame().await {
+            let Ok(data) = frame?.into_data() else {
+                continue;
+            };
+            let left = most - kept.len();
+            is_longer |= data.len() > left;
+            kept.extend_from_slice(&data[..data.len().min(left)]);
+        }
+        Ok((kept.freeze(), is_longer))
     }
 }
 
@@ -87,8 +115,13 @@ impl HttpBody for RequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
-        let Some((body, late)) = &mut self.0 else {
-            return Poll::Ready(None);
+        let (body, late) = match &mut *self {
+            Self::Empty => return Poll::Ready(None),
+            Self::Client(body, late) => (body, late),
+            Self::Kept(bytes) => {
+                let bytes = std::mem::take(bytes);
+                return Poll::Ready((!bytes.is_empty()).then(|| Ok(Frame::data(bytes))));
+            }
         };
         if let Poll::Ready(frame) = Pin::new(body).poll_frame(cx) {
             return Poll::Ready(frame.map(|f| f.map_err(|e| BadBody::Broken(e).into())));
@@ -98,11 +131,18 @@ impl HttpBody for RequestBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.as_ref().is_none_or(|(body, _)| body.is_end_stream())
+        match self {
+            Self::Empty => true,
+            Self::Client(body, _) => body.is_end_stream(),
+            Self::Kept(bytes) => bytes.is_empty(),
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
-        let body = self.0.as_ref();
-        body.map_or_else(|| SizeHint::with_exact(0), |(body, _)| body.size_hint())
+        match self {
+            Self::Empty => SizeHint::with_exact(0),
+            Self::Client(body, _) => body.size_hint(),
+            Self::Kept(bytes) => SizeHint::with_exact(bytes.len() as u64),
+        }
     }
 }

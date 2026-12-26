@@ -14,6 +14,7 @@ mod files;
 mod forwarded;
 mod headers;
 mod images;
+mod middleware;
 mod params;
 mod proxy;
 mod rsc;

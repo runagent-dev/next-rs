@@ -21,7 +21,7 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
   test('RTE-1 RTE-3 a Pages Router app with a base path equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-base');
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
-    await compare(t, app, servers, samePagesBase);
+    await compare(t, app, servers, [...samePagesBase, ['POST', '/base/x.txt'], ['OPTIONS', '/base/x.txt']]);
     // The API route names a page, not an address: no redirect applies.
     for (const path of ['/kept/a', '/kept/a/', '/base/kept/a', '/base/kept/a/', '/kept/new', '/old', '/', '/base', '/nope', '/x.txt', '//kept/a']) {
       const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, `/base/api/refresh/?path=${path}`)));

@@ -1,0 +1,39 @@
+# 0005: middleware runs in the worker, and Rust applies its answer
+
+Date: 2026-12-26. Status: accepted for Phase 4. Requirements: RTE-6, SEC-2, BLD-3.
+
+## The order of the phases
+
+Middleware and the other routing features (RTE-6) come before Phase 3, because 17 of the 24 real apps in
+`compat/real-apps.json` have middleware and could not start without it. The public demo and the five users of Phase 2
+wait: the project first gets all features of version 1.0. Decided by the owner of the project on 2026-12-26.
+
+## Who does what
+
+- **The router** (`Router::start`) stops where the turn of middleware is, and goes on (`Router::resume`) with the
+  address and the headers that it left. `Router::resolve` panics rather than skip it.
+- **The worker** runs it: `proxy.ts` as a module of Node, `middleware.ts` in the Edge sandbox of Next.js, whose files
+  the build adds to the output. It returns the answer as it is, with the status and the headers in `x-next-rs`.
+- **The server** does with this answer what `resolve-routes.ts` does: headers for the page and for the client, a
+  rewrite, a redirect or an answer of its own. Then files and prerendered pages still come from Rust.
+
+So a request that middleware matches needs the worker twice when the page does too, and once when Rust has the page.
+An app sleeps less when its `matcher` covers files and prerendered pages.
+
+## What happens when it cannot run
+
+The request fails with an error. It never goes on without middleware, which may be what checks a login. An older server
+refuses such a build when it starts: its router does not know middleware. So the manifest has the same version.
+
+## The body of a request
+
+Middleware and the page both read it, so the server keeps it in memory, up to `experimental.proxyClientMaxBodySize`
+(10 MB by default), as `next start` does. Of a longer body only the start reaches the app, and the log says so.
+
+## Reviewed differences from `next start`
+
+- A client cannot send any `x-middleware-*` header except `x-middleware-prefetch`. `next start` removes only those
+  that it uses.
+- With `-H 127.0.0.1`, `next start` does not know itself by the name `localhost` that middleware sees. It sends itself
+  a request for each rewrite, and middleware runs again. We rewrite in place.
+- Of a body that is too long, `next start` drops the whole chunk that goes over the limit. We keep what fits.

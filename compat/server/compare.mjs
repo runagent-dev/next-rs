@@ -84,8 +84,8 @@ export async function compare(t, app, [a, b], requests) {
     return t.test(name, async () => {
       const target = path.replace('BUILD', buildId).replace('NEXT_URL_HASH', NEXT_URL_HASH);
       const [wanted, got] = await Promise.all([a, b].map((s) => fetchRaw(s, target, { method, headers, body })));
-      // The echo shows the port of each server.
-      got.body = got.body.replaceAll(String(b.port), String(a.port));
+      // The echo shows the port of each server. The number of a module, as in `I[37457,`, can be the same.
+      got.body = got.body.replace(new RegExp(`(?<![\\[\\d])${b.port}(?!\\d)`, 'g'), a.port);
       // Our connection to the worker is another one.
       wanted.body = wanted.body.replace('"connection":"close",', '');
       assertSame(got, wanted, `${method} ${path}`);

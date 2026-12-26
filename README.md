@@ -45,7 +45,11 @@ memory of 20 times `next start` ([measurements and limits](bench/results/many.md
 of its own ([decision](docs/decisions/0003-image-optimizer.md),
 [measurements](bench/results/images.md)).
 
-Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
+Middleware runs in the worker (`proxy.ts` on Node or Bun, `middleware.ts` in the Edge sandbox of Next.js), and Rust
+applies its answer ([decision](docs/decisions/0005-middleware.md)). An app whose `matcher` covers files and
+prerendered pages needs its worker for those too.
+
+Not supported yet: pages and routes with the Edge runtime, i18n routing, rewrites to other
 servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements
 of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
 

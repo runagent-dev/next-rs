@@ -19,13 +19,17 @@ impl Router {
             return;
         };
         let page = page.strip_suffix(".json").unwrap_or(page);
-        let path = if page != "index" {
+        let mut path = if page != "index" {
             format!("{}/{page}", self.base_path)
         } else if self.base_path.is_empty() {
             "/".to_owned()
         } else {
             self.base_path.clone()
         };
+        // `maybeAddTrailingSlash`
+        if self.trailing_slash && !path.ends_with('/') {
+            path.push('/');
+        }
         url.set_path(&path);
     }
 
@@ -36,6 +40,11 @@ impl Router {
         }
         let path = url.path();
         let page = path.strip_prefix(&self.base_path).unwrap_or(path);
+        let page = if self.like_next_start {
+            page.strip_suffix('/').unwrap_or(page)
+        } else {
+            page
+        };
         let page = if page.is_empty() || page == "/" {
             "/index"
         } else {

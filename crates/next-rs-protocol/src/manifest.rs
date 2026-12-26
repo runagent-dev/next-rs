@@ -21,6 +21,8 @@ pub struct Manifest {
     pub next_version: String,
     pub build_id: String,
     pub base_path: String,
+    #[serde(default)]
+    pub trailing_slash: bool,
     pub powered_by_header: bool,
     /// Compress responses (`compress` of next.config).
     pub compress: bool,
@@ -28,6 +30,8 @@ pub struct Manifest {
     pub validate_rsc: bool,
     /// The output for "not found".
     pub not_found: Output,
+    #[serde(default)]
+    pub error: ErrorPage,
     /// The path in front of `/_next` in the addresses of assets, when it is not the base path.
     #[serde(default)]
     pub asset_prefix: String,
@@ -43,9 +47,28 @@ pub struct Manifest {
     /// What `res.revalidate()` sends (`previewModeId`). A secret of the server and the app.
     #[serde(default)]
     pub preview_id: Option<String>,
+    /// What runs before a request that one of `routing.middleware_matchers` matches.
+    #[serde(default)]
+    pub middleware: Option<Middleware>,
     /// The settings of `next/image`. `None` when the app does without our optimizer.
     #[serde(default)]
     pub images: Option<ImageSettings>,
+}
+
+/// `_error` of the Pages Router, for any status. The worker reads more of it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ErrorPage {
+    #[serde(default)]
+    pub run: Option<PathBuf>,
+}
+
+/// `proxy.ts` or `middleware.ts`. The worker reads more of it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Middleware {
+    pub run: PathBuf,
+    /// How much of the body of a request it can read, in bytes (`experimental.proxyClientMaxBodySize`).
+    pub body_limit: usize,
 }
 
 /// `images` of next.config, with what `imageSettings` of the adapter adds.
@@ -281,6 +304,11 @@ impl Manifest {
                 }
             }
         }
+        let middleware = manifest.middleware.as_ref().map(|m| ("middleware", &m.run));
+        let error = manifest.error.run.as_ref().map(|run| ("error", run));
+        for (name, run) in middleware.into_iter().chain(error) {
+            absolute(name, &mut run.clone())?;
+        }
         Ok(manifest)
     }
 
@@ -320,6 +348,7 @@ impl Manifest {
             prerendered: prerendered.collect(),
             build_id: self.build_id.clone(),
             base_path: self.base_path.clone(),
+            trailing_slash: self.trailing_slash,
             pathnames,
             routes: self.routing.clone(),
             like_next_start: true,

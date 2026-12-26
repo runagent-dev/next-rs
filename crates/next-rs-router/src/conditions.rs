@@ -1,5 +1,5 @@
 //! `has` and `missing` conditions (`matchers.ts`), in the `'first-value'` mode that rewrites,
-//! redirects and headers use. The `'every-value'` mode is for middleware (RTE-6).
+//! redirects and headers use, and in the `'every-value'` mode of middleware.
 
 use std::collections::BTreeMap;
 
@@ -18,6 +18,8 @@ pub struct Compiled {
     /// then the value is compared as text.
     regexes: Option<(Regex, Regex)>,
     like_next_start: bool,
+    /// Looks at each value of a repeated query parameter, not only at the last.
+    every_value: bool,
 }
 
 /// What a request has for the key of a condition.
@@ -42,6 +44,15 @@ impl Compiled {
             condition,
             regexes: regex.map(|r| (r.clone(), r)),
             like_next_start: true,
+            every_value: false,
+        }
+    }
+
+    /// The same for a matcher of middleware.
+    pub fn of_middleware(condition: Condition) -> Self {
+        Self {
+            every_value: true,
+            ..Self::like_next_start(condition)
         }
     }
 
@@ -54,11 +65,12 @@ impl Compiled {
             condition,
             regexes,
             like_next_start: false,
+            every_value: false,
         }
     }
 
     /// `hasMatch` in `matchHas`
-    fn holds(&self, url: &Url, headers: &HeaderMap) -> Option<Captures> {
+    fn holds(&self, url: &Url, headers: &HeaderMap, is_missing: bool) -> Option<Captures> {
         // `normalizeCaptureKey`, `getSafeParamName`
         let key = self.condition.key.as_deref().unwrap_or_default();
         let key: String = key.chars().filter(char::is_ascii_alphabetic).collect();
@@ -72,6 +84,16 @@ impl Compiled {
         }
         let last = match self.actual(url, headers) {
             Actual::One(value) if !value.is_empty() => value,
+            Actual::Many(values) if self.every_value => {
+                // A handler may read any of them, so one more value must not hide the parameter.
+                let passes = |value: &String| !value.is_empty() && self.fits(value);
+                let holds = if is_missing {
+                    values.iter().all(passes)
+                } else {
+                    values.iter().any(passes)
+                };
+                return holds.then(Captures::new);
+            }
             Actual::Many(mut values) => values.pop()?,
             _ => return None,
         };
@@ -87,6 +109,13 @@ impl Compiled {
             captures.insert("host".to_owned(), last[m.range()].to_owned());
         }
         Some(captures)
+    }
+
+    /// Whether the pattern, if there is one, matches the value.
+    fn fits(&self, value: &str) -> bool {
+        let has_pattern = self.condition.value.as_ref().is_some_and(|v| !v.is_empty());
+        let regex = self.regexes.as_ref();
+        !has_pattern || regex.is_some_and(|(regex, _)| regex.find(value).is_some())
     }
 
     fn actual(&self, url: &Url, headers: &HeaderMap) -> Actual {
@@ -218,12 +247,14 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 pub fn check_has(has: &[Compiled], url: &Url, headers: &HeaderMap) -> Option<Captures> {
     let mut captures = Captures::new();
     for condition in has {
-        captures.extend(condition.holds(url, headers)?);
+        captures.extend(condition.holds(url, headers, false)?);
     }
     Some(captures)
 }
 
 /// `checkMissingConditions`: true when no condition holds.
 pub fn check_missing(missing: &[Compiled], url: &Url, headers: &HeaderMap) -> bool {
-    missing.iter().all(|c| c.holds(url, headers).is_none())
+    missing
+        .iter()
+        .all(|c| c.holds(url, headers, true).is_none())
 }

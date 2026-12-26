@@ -1,4 +1,4 @@
-//! `resolveRoutes` (`resolve-routes.ts`), without middleware and i18n.
+//! `resolveRoutes` (`resolve-routes.ts`), without i18n.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::conditions::{check_has, check_missing};
 use crate::destination::{self, Groups, Place, is_external};
-use crate::{Compiled, Resolution, Router, Target};
+use crate::{Compiled, Paused, Resolution, Router, Step, Target};
 
 /// What a rule does to a URL that it matches (`matchRoute`).
 struct Matched {
@@ -31,19 +31,28 @@ enum Flow {
 
 struct Request<'a> {
     headers: &'a HeaderMap,
-    origin: url::Origin,
-    is_data: bool,
+    about: About,
+}
+
+/// What stays the same while middleware changes the headers.
+#[derive(Debug)]
+pub(crate) struct About {
+    pub origin: url::Origin,
+    pub is_data: bool,
     /// A request for RSC data hears of rewrites. Holds its search.
-    rsc: Option<String>,
+    pub rsc: Option<String>,
+    /// Middleware rewrote the query, and its answer to that wins.
+    pub keeps_query: bool,
 }
 
 const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
-const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
+pub(crate) const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
 
 /// The state that rules change.
-struct State {
-    url: Url,
-    headers: HeaderMap,
+#[derive(Debug)]
+pub(crate) struct State {
+    pub url: Url,
+    pub headers: HeaderMap,
     status: Option<u16>,
     lists: BTreeSet<String>,
 }
@@ -72,16 +81,26 @@ impl State {
 }
 
 /// Adds the headers of a rule, which replace those of earlier rules. In `next start` cookies add up.
-fn set_headers(headers: &mut HeaderMap, matched: &Matched, cookies_add_up: bool) {
+fn set_headers(headers: &mut HeaderMap, matched: &Matched, like_next_start: bool) {
     for (name, value) in &matched.headers {
-        if cookies_add_up && name.eq_ignore_ascii_case("set-cookie") {
-            if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
+        if like_next_start && name.eq_ignore_ascii_case("set-cookie") {
+            if let Some(value) = as_node_sends(value) {
                 headers.append(http::header::SET_COOKIE, value);
+            }
+        } else if like_next_start && !name.eq_ignore_ascii_case("location") {
+            if let (Ok(name), Some(value)) = (name.parse::<HeaderName>(), as_node_sends(value)) {
+                headers.insert(name, value);
             }
         } else {
             set_header(headers, name, value);
         }
     }
+}
+
+/// Node sends each character as one byte (Latin-1). It throws for others.
+fn as_node_sends(value: &str) -> Option<HeaderValue> {
+    let bytes: Option<Vec<u8>> = value.chars().map(|c| u8::try_from(c).ok()).collect();
+    HeaderValue::from_bytes(&bytes?).ok()
 }
 
 fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
@@ -165,14 +184,30 @@ fn is_template(pathname: &str) -> bool {
 
 impl Router {
     /// What the request for `url` resolves to. `headers` are the request's.
+    ///
+    /// # Panics
+    ///
+    /// When the build has middleware for this request, which would be skipped. See [`Router::start`].
     #[must_use]
     pub fn resolve(&self, url: &Url, headers: &HeaderMap) -> Resolution {
+        match self.start(url, headers) {
+            Step::Done(resolution) => resolution,
+            Step::Middleware(_) => panic!("the request for {url} must go through middleware"),
+        }
+    }
+
+    /// Resolves a request up to its middleware, or to the end when none matches.
+    #[must_use]
+    pub fn start(&self, url: &Url, headers: &HeaderMap) -> Step {
+        let is_rsc = self.like_next_start && headers.get("rsc").is_some_and(|v| v == "1");
         let request = Request {
             headers,
-            origin: url.origin(),
-            is_data: self.is_data_url(url),
-            rsc: (self.like_next_start && headers.get("rsc").is_some_and(|v| v == "1"))
-                .then(|| url.query().unwrap_or_default().to_owned()),
+            about: About {
+                origin: url.origin(),
+                is_data: self.is_data_url(url),
+                rsc: is_rsc.then(|| url.query().unwrap_or_default().to_owned()),
+                keeps_query: false,
+            },
         };
         let mut state = State {
             url: url.clone(),
@@ -180,36 +215,74 @@ impl Router {
             status: None,
             lists: BTreeSet::new(),
         };
-        if request.is_data {
+        if request.about.is_data {
             self.normalize_data(&mut state.url);
         }
-        for rules in [&self.before_middleware, &self.before_files] {
-            if let Flow::Done(resolution) = self.apply_rules(rules, &mut state, &request) {
-                return *resolution;
+        if let Flow::Done(done) = self.apply_rules(&self.before_middleware, &mut state, &request) {
+            return Step::Done(*done);
+        }
+        if self.wants_middleware(&state.url, headers) {
+            return Step::Middleware(Paused {
+                state,
+                about: request.about,
+            });
+        }
+        Step::Done(self.finish(state, &request))
+    }
+
+    /// Goes on after middleware. `headers` are the request's, with the changes that it made.
+    #[must_use]
+    pub fn resume(&self, paused: Paused, headers: &HeaderMap) -> Resolution {
+        let Paused { state, about } = paused;
+        self.finish(state, &Request { headers, about })
+    }
+
+    fn finish(&self, mut state: State, request: &Request<'_>) -> Resolution {
+        if let Flow::Done(done) = self.apply_rules(&self.before_files, &mut state, request) {
+            return *done;
+        }
+        let exact = |url: &Url| self.exact(url, request);
+        if let Some(target) = self.data_first(&state.url, request, exact) {
+            let lists = std::mem::take(&mut state.lists);
+            return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
+        }
+        if let Flow::Done(done) = self.apply_rewrites(&self.after_files, &mut state, request) {
+            return *done;
+        }
+        let dynamic = |url: &Url| self.dynamic(url, request, None);
+        let target = if self.like_next_start {
+            self.data_first(&state.url, request, dynamic)
+        } else {
+            dynamic(&state.url)
+        };
+        if let Some(target) = target {
+            let lists = std::mem::take(&mut state.lists);
+            return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
+        }
+        if let Flow::Done(done) = self.apply_rewrites(&self.fallback, &mut state, request) {
+            return *done;
+        }
+        let missing = state.url.path().to_owned();
+        state.done(|r| r.missing = Some(missing))
+    }
+
+    /// Looks for the data of a page, when the request is for data. `next start` finds the page itself,
+    /// and then knows that its data is meant. A page without data, or a file, answers as always.
+    fn data_first(
+        &self,
+        url: &Url,
+        request: &Request<'_>,
+        find: impl Fn(&Url) -> Option<Target>,
+    ) -> Option<Target> {
+        if request.about.is_data {
+            let mut data = url.clone();
+            self.denormalize_data(&mut data);
+            let found = find(&data);
+            if found.is_some() || !self.like_next_start {
+                return found;
             }
         }
-        if request.is_data {
-            self.denormalize_data(&mut state.url);
-        }
-        if let Some(target) = self.exact(&state, &request) {
-            let lists = std::mem::take(&mut state.lists);
-            return state.done(|r| self.set_target(r, Target { lists, ..target }, &request));
-        }
-        if request.is_data {
-            self.normalize_data(&mut state.url);
-        }
-        if let Flow::Done(resolution) = self.apply_rewrites(&self.after_files, &mut state, &request)
-        {
-            return *resolution;
-        }
-        if let Some(target) = self.dynamic(&state.url, &request, None) {
-            let lists = std::mem::take(&mut state.lists);
-            return state.done(|r| self.set_target(r, Target { lists, ..target }, &request));
-        }
-        if let Flow::Done(resolution) = self.apply_rewrites(&self.fallback, &mut state, &request) {
-            return *resolution;
-        }
-        state.done(|_| {})
+        find(url)
     }
 
     /// The page that a path names by itself, without the rules of next.config: what the render server
@@ -239,9 +312,12 @@ impl Router {
         }
         let request = Request {
             headers,
-            origin: url.origin(),
-            is_data: false,
-            rsc: None,
+            about: About {
+                origin: url.origin(),
+                is_data: false,
+                rsc: None,
+                keeps_query: false,
+            },
         };
         self.dynamic(&url, &request, None)
     }
@@ -311,15 +387,15 @@ impl Router {
         let before = std::mem::replace(&mut state.url, after);
         state.lists.extend(matched.lists.iter().cloned());
         // The client router shows the parameters of the page, not those of the address.
-        if let Some(search) = &request.rsc {
+        if let Some(search) = &request.about.rsc {
             if before.path() != state.url.path() {
                 set_header(&mut state.headers, REWRITTEN_PATH, state.url.path());
             }
-            if *search != matched.own_query {
+            if *search != matched.own_query && !request.about.keeps_query {
                 set_header(&mut state.headers, REWRITTEN_QUERY, &matched.own_query);
             }
         }
-        if state.url.origin() != request.origin {
+        if state.url.origin() != request.about.origin {
             let url = state.url.clone();
             return Some(state.finish(|r| r.external_rewrite = Some(url)));
         }
@@ -355,17 +431,17 @@ impl Router {
 
     /// `resolveRewrittenPathname`
     fn rewritten(&self, url: &Url, request: &Request<'_>) -> Option<Target> {
-        let mut checked = url.clone();
-        if request.is_data {
-            self.denormalize_data(&mut checked);
-        }
-        let exact = self.output_named(&checked).cloned();
+        self.data_first(url, request, |url| self.rewritten_to(url, request))
+    }
+
+    fn rewritten_to(&self, checked: &Url, request: &Request<'_>) -> Option<Target> {
+        let exact = self.output_named(checked).cloned();
         let required = exact.as_deref().filter(|p| !is_template(p));
-        self.dynamic(&checked, request, required).or_else(|| {
+        self.dynamic(checked, request, required).or_else(|| {
             exact.map(|pathname| Target {
                 pathname,
                 url_pathname: checked.path().to_owned(),
-                url: checked,
+                url: checked.clone(),
                 route_matches: None,
                 lists: BTreeSet::new(),
             })
@@ -459,8 +535,7 @@ impl Router {
     }
 
     /// The URL names an output. A dynamic route that leads to the same output adds its matches.
-    fn exact(&self, state: &State, request: &Request<'_>) -> Option<Target> {
-        let url = &state.url;
+    fn exact(&self, url: &Url, request: &Request<'_>) -> Option<Target> {
         let exact = self.output_named(url)?;
         let from_dynamic = self.dynamic_matches(url, request).find_map(|matched| {
             let pathname = destination_path(&matched, url).to_owned();

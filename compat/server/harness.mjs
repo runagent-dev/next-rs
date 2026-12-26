@@ -72,12 +72,12 @@ async function start(command, args, options, port) {
   return server;
 }
 
-export async function nextStart(dir, { env: more = {} } = {}) {
+export async function nextStart(dir, { env: more = {}, hostname = '127.0.0.1' } = {}) {
   // Next.js does not say which port it got for 0. Another test can take a free one before it does.
   for (let tries = 1; ; tries++) {
     const port = await freePort();
     try {
-      return await start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+      return await start(process.execPath, ['--dns-result-order=ipv4first', next, 'start', '-H', hostname, '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
     } catch (error) {
       if (tries === 5 || !/EADDRINUSE/.test(error.message)) throw error;
     }
@@ -85,8 +85,8 @@ export async function nextStart(dir, { env: more = {} } = {}) {
 }
 
 /** `files` is the limit of open files that the server starts with. */
-export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
-  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', '0', '--runtime', runtime, ...args];
+export async function nextRs(dir, { args = [], env: more = {}, files, hostname = '127.0.0.1' } = {}) {
+  const command = [binary, 'start', join(dir, '.next-rs'), '-H', hostname, '-p', '0', '--runtime', runtime, ...args];
   if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
   return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, 0);
 }

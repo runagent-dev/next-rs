@@ -56,7 +56,7 @@ export function unsupported({ outputs, config, routing }) {
     else found.add(`${o.pathname}: uses the Edge runtime`);
   }
   // Without it, a login check in middleware would be skipped.
-  if (outputs.middleware) found.add(`${outputs.middleware.sourcePage ?? 'middleware'}: is middleware (proxy.ts), planned for Phase 4`);
+  if (outputs.middleware?.runtime === 'go') found.add('proxy.go: is middleware in Go');
   for (const phase of ['beforeFiles', 'afterFiles', 'fallback']) {
     for (const route of routing[phase]) {
       if (/^https?:/.test(route.destination ?? '')) found.add(`next.config rewrite ${route.source}: goes to another server, planned for Phase 4`);
@@ -135,6 +135,9 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
   });
   return {
     ...routing,
+    // With middleware, `next start` knows the data of a page under the address of the page
+    // (`middleware_next_data` in resolve-routes.ts), also without a pages folder.
+    ...(routing.middlewareMatchers?.length > 0 && { shouldNormalizeNextData: true }),
     ...(caseSensitive && { caseSensitive }),
     beforeMiddleware: beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)),
     beforeFiles: withQuery('beforeFiles'),
@@ -144,6 +147,24 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     // knows which headers are those of the app, which win.
     ...(routing.onMatch && { onMatch: routing.onMatch.filter((route) => route.source || !/_next\/static/.test(route.sourceRegex)) }),
     dynamicRoutes,
+  };
+}
+
+/** Middleware: what the server and the worker need to run it (`runMiddleware` in server/next-server.ts). */
+function middlewareOf({ outputs, config, distDir }, { add }) {
+  const { middleware } = outputs;
+  if (!middleware) return undefined;
+  const isEdge = middleware.runtime === 'edge';
+  for (const file of Object.values({ ...middleware.assets, ...middleware.wasmAssets })) add(file);
+  if (isEdge) add(join(distDir, 'server/middleware-manifest.json'));
+  return {
+    run: add(middleware.filePath),
+    runtime: middleware.runtime,
+    // `DEFAULT_BODY_CLONE_SIZE_LIMIT` in server/body-streams.ts
+    bodyLimit: config.experimental?.proxyClientMaxBodySize ?? 10 * 1024 * 1024,
+    skipUrlNormalize: Boolean(config.skipProxyUrlNormalize),
+    nextConfig: { basePath: config.basePath, trailingSlash: config.trailingSlash, experimental: config.experimental },
+    assetToken: config.supportsImmutableAssets ? '' : config.deploymentId,
   };
 }
 
@@ -203,7 +224,14 @@ export function rootOf({ repoRoot, config }) {
   return root;
 }
 
-function write(ctx, out) {
+/** The files of Next.js that load when `entry` does, which the build does not name for an adapter. */
+async function traced(next, entry, base) {
+  const { nodeFileTrace } = next('next/dist/compiled/@vercel/nft');
+  const { fileList } = await nodeFileTrace([next.resolve(entry)], { base });
+  return [...fileList].map((file) => join(base, file));
+}
+
+async function write(ctx, out) {
   const { outputs, routing, config, projectDir, distDir } = ctx;
   const repoRoot = rootOf(ctx);
   const next = createRequire(join(projectDir, 'package.json'));
@@ -435,11 +463,17 @@ function write(ctx, out) {
   mkdirSync(join(out, 'env'), { recursive: true });
   cpSync(realpathSync(env), join(out, 'env/index.cjs'));
 
+  if (outputs.middleware) {
+    const entries = ['next/dist/server/web/utils.js', ...(outputs.middleware.runtime === 'edge' ? ['next/dist/server/web/sandbox/index.js'] : [])];
+    for (const entry of entries) for (const file of await traced(next, entry, repoRoot)) add(file);
+  }
+
   const manifest = {
     schemaVersion: SCHEMA_VERSION,
     nextVersion: ctx.nextVersion,
     buildId: ctx.buildId,
     basePath: config.basePath,
+    trailingSlash: Boolean(config.trailingSlash),
     projectDir: posix(relative(repoRoot, projectDir)),
     distDir: posix(relative(projectDir, distDir)),
     compress: config.compress !== false,
@@ -454,6 +488,7 @@ function write(ctx, out) {
     etags: config.generateEtags !== false,
     images: usesOptimizer(config) ? imageSettings(config, readJson(join(distDir, 'images-manifest.json')).images) : undefined,
     previewId,
+    middleware: middlewareOf(ctx, { add }),
     routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites, { basePath: config.basePath, caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes) }),
     outputs: result,
     data,
@@ -472,7 +507,7 @@ export default {
       throw new Error(`next-rs cannot run this app:\n${refused.map((r) => `  - ${r}`).join('\n')}`);
     }
     mkdirSync(out, { recursive: true });
-    write(ctx, out);
+    await write(ctx, out);
     if (usesOptimizer(ctx.config) && ctx.config.images.customCacheHandler && ctx.config.cacheHandler) {
       console.warn('next-rs: images.customCacheHandler has no effect: the server keeps optimized images on its own disk.');
     }

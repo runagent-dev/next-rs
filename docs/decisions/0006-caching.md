@@ -66,7 +66,8 @@ own keeps that one.
 - **Redis can go away.** One request waits up to a second for a Redis that hangs; the others do not wait until it is
   back. Each server then works alone. What the app revalidates meanwhile reaches the others when Redis is back.
   It then gets a new time. A server that did not know of it can have made a page meanwhile from the old data, and that
-  page would count as newer. So some pages are made once more after a break.
+  page would count as newer. So some pages are made once more after a break. This is so for tags, and for the pages of
+  `res.revalidate()` with their data.
 - **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
   have to run the same build: build once and copy it. A key ends 30 days after its version was made. A server that still
   has that version shares it again on the next visit.
@@ -82,7 +83,7 @@ When a server cannot make a new version of a page, it keeps the old one for some
 itself. The others do not get it.
 
 Limits: an entry of more than 64 MiB is not shared, and the names of all revalidated tags stay for as long as a server
-of the build runs, and so do those of what `res.revalidate()` made again while Redis was away. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
+of the build runs, and so do those of what `res.revalidate()` made again. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
 (NTP), as with every shared cache of Next.js: its entries and its tags have the times of the machines that made them.
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
 is not shared.

@@ -89,6 +89,16 @@ test("CAC-8 the same for a value of 'use cache'", { skip }, async () => {
   assert.deepEqual(puts, []);
 });
 
+test("CAC-8 a value of 'use cache' that this server made meanwhile is old when the app wanted a newer one", { skip }, async () => {
+  const { DefaultCache } = handlers;
+  isThere = false;
+  // Not known as the newest, so it asks.
+  await DefaultCache.set('d', value('old', Date.now() - 500));
+  isThere = true;
+  const found = await during(() => DefaultCache.get('d'), () => DefaultCache.set('d', value('newer', Date.now() - 200)), { status: BEHIND, replaced: Date.now() - 100 });
+  assert.equal(await read(found), undefined);
+});
+
 test('CAC-8 a 404 that stays because the app failed is not a new one', { skip }, async () => {
   answer = behind;
   // `retainPreviousCacheEntry` in server/response-cache/index.ts: 3 to 30 seconds.

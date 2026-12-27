@@ -312,7 +312,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       const { status, replaced, value: remote } = await store.get(name, own?.timestamp ?? 0);
       // What this server made while it asked can be newer.
       const latest = await local.get(key);
-      if (latest && latest.timestamp > Math.max(own?.timestamp ?? 0, remote?.value.timestamp ?? 0)) return latest;
+      if (latest && latest.timestamp > Math.max(own?.timestamp ?? 0, remote?.value.timestamp ?? 0) && latest.timestamp >= replaced) return latest;
       if (!remote) {
         // A tag of it can be old since we asked.
         if (own && (own.timestamp < replaced || areTagsExpired(own.tags, own.timestamp))) return undefined;

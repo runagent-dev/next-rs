@@ -113,6 +113,38 @@ const plain = (config) => ({
 const withRedis = ({ socket }) => ({ env: { NEXT_RS_REDIS: `unix://${socket}` } });
 const refreshMade = async (server) => assert.equal((await fetchRaw(server, '/api/made')).status, 200);
 
+/** A way to Redis for one server, which can be closed. */
+async function wayTo(t, store) {
+  const folder = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
+  const socket = join(folder, 'way.sock');
+  const ends = new Set();
+  let isClosed = false;
+  const between = createServer((from) => {
+    if (isClosed) return from.destroy();
+    const to = connect(store.socket);
+    for (const [one, other] of [[from, to], [to, from]]) {
+      ends.add(one);
+      one.on('error', () => {}).on('close', () => (ends.delete(one), other.destroy())).pipe(other);
+    }
+  });
+  await new Promise((resolve) => between.listen(socket, resolve));
+  const cut = () => ends.forEach((end) => end.destroy());
+  t.after(() => {
+    between.close();
+    cut();
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return {
+    socket,
+    async close(server) {
+      isClosed = true;
+      cut();
+      for (const end = Date.now() + 10_000; !/Redis does not work/.test(server.log); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, server.log);
+    },
+    open: () => (isClosed = false),
+  };
+}
+
 /** Each path with what refreshes it. */
 const ways = (paths) => [['/', 'tag=posts'], ['/data', 'tag=posts'], ['/timed', 'path=/timed'], ['/made']]
   .filter(([path]) => paths.includes(path))
@@ -273,22 +305,9 @@ describe('the extra redis', { concurrency: 3 }, () => {
       },
     });
     const store = await redis(t);
-    // The way of the first server to Redis. The other one never notices anything.
-    const way = join(mkdtempSync(join(tmpdir(), 'next-rs-test-')), 'way.sock');
-    t.after(() => rmSync(join(way, '..'), { recursive: true, force: true }));
-    const open = new Set();
-    let isBroken = false;
-    const between = createServer((socket) => {
-      if (isBroken) return socket.destroy();
-      const other = connect(store.socket);
-      for (const [from, to] of [[socket, other], [other, socket]]) {
-        open.add(from);
-        from.on('error', () => {}).on('close', () => (open.delete(from), to.destroy())).pipe(to);
-      }
-    });
-    await new Promise((resolve) => between.listen(way, resolve));
-    t.after(() => (between.close(), open.forEach((socket) => socket.destroy())));
-    const [a, b] = await Promise.all([way, store.socket].map((socket, n) => nextRs(copy(t, nextRs, app, n), withRedis({ socket }))));
+    // The other server never notices anything.
+    const way = await wayTo(t, store);
+    const [a, b] = await Promise.all([way, store].map((to, n) => nextRs(copy(t, nextRs, app, n), withRedis(to))));
     // One page of the build, and one that came later.
     const paths = all.map((path) => [path, `/api/late?path=${path}`]);
     const old = {};
@@ -298,9 +317,7 @@ describe('the extra redis', { concurrency: 3 }, () => {
       old[path] = await shown(a, path);
       for (const end = Date.now() + 10_000; (await shown(b, path)) !== old[path]; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, `${path}: not shared`);
     }
-    isBroken = true;
-    for (const socket of open) socket.destroy();
-    for (const end = Date.now() + 10_000; !/Redis does not work/.test(a.log); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, a.log);
+    await way.close(a);
     const now = {};
     for (const [path, renew] of paths) {
       assert.equal((await fetchRaw(a, renew)).status, 200);
@@ -308,7 +325,7 @@ describe('the extra redis', { concurrency: 3 }, () => {
       now[path] = await shown(a, path);
       assert.notEqual(now[path], old[path], path);
     }
-    isBroken = false;
+    way.open();
     const posts = (text) => Number(/posts=(\d+)/.exec(text)?.[1] ?? 0);
     for (const [path] of paths) {
       // Nobody visits the first server.
@@ -322,6 +339,40 @@ describe('the extra redis', { concurrency: 3 }, () => {
       }
     }
     assert.doesNotMatch(b.log, /Redis/);
+  });
+
+  for (const [name, isFirstAway] of [['that made it again', true], ['that did not hear of it', false]]) test(`CAC-8 a page that was made from old data does not win after a break of Redis for the server ${name}`, { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({}).prepare(dir);
+        // Two pages with the same data, which they keep.
+        mkdirSync(join(dir, 'pages/late'), { recursive: true });
+        writeFileSync(join(dir, 'pages/late/[id].jsx'), "import { unstable_cache } from 'next/cache';\nconst read = unstable_cache(async () => Date.now(), ['read'], { revalidate: 3600 });\nexport const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = async () => ({ props: { posts: await read(), made: Date.now() } });\nexport default ({ made, posts }) => <p>{`page=${made} posts=${posts};`}</p>;\n");
+        writeFileSync(join(dir, 'pages/api/late.js'), "export default async (req, res) => {\n  await res.revalidate('/late/2');\n  res.end('done');\n};\n");
+      },
+    });
+    const store = await redis(t);
+    const way = await wayTo(t, store);
+    const [a, b] = await Promise.all((isFirstAway ? [way, store] : [store, way]).map((to, n) => nextRs(copy(t, nextRs, app, n), withRedis(to))));
+    const posts = async (server, path) => Number(/posts=(\d+)/.exec(await shown(server, path))[1]);
+    const old = await posts(a, '/late/1');
+    for (const end = Date.now() + 10_000; (await posts(b, '/late/1')) !== old; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'not shared');
+    // So it has the data too, not only a page.
+    assert.equal(await posts(b, '/late/3'), old);
+    await way.close(isFirstAway ? a : b);
+    assert.equal((await fetchRaw(a, '/api/late')).status, 200);
+    const now = await posts(a, '/late/2');
+    assert.ok(now > old);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The newer page of the two, with the older data.
+    assert.equal(await posts(b, '/late/2'), old);
+    way.open();
+    for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      const [one, two] = [await shown(b, '/late/2'), await shown(a, '/late/2')];
+      assert.ok((await posts(a, '/late/2')) >= now, 'the old data came to the server that was right');
+      if (one === two && Number(/posts=(\d+)/.exec(one)[1]) >= now) break;
+      assert.ok(Date.now() < end, 'the old data stays');
+    }
   });
 
   test('CAC-8 the 404 of the build does not replace a page that somebody published', { skip }, async (t) => {
@@ -696,7 +747,7 @@ test('CAC-5 nobody gets the answer of another user, also with a shared cache', {
   let count = 0;
   await Promise.all(Array.from({ length: 24 }, async (_, i) => {
     const user = `u${i}`;
-    for (let n = i; Date.now() < end; n++) {
+    for (let n = i; Date.now() < end || (count <= 48 && Date.now() < end + 60_000); n++) {
       const server = servers[n % 2];
       const path = ['/me', '/api/me', '/old-me'][n % 3];
       const own = await fetchRaw(server, `${path}?q=${n}`, { headers: { cookie: `user=${user}` } });

@@ -221,11 +221,27 @@ pub enum Output {
     },
 }
 
+impl Prerender {
+    /// The file that tells whether there is a newer version. No other page has the same.
+    #[must_use]
+    pub fn own_file(&self) -> &Path {
+        self.newer.as_deref().unwrap_or(&self.file)
+    }
+}
+
+fn is_plain(file: &Path) -> bool {
+    file.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// A complete prerender that no timer revalidates.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prerender {
     pub file: PathBuf,
+    /// Where a worker writes a newer version, when that is not `file`: a page that said "not found" during the build has
+    /// the file of the 404 page.
+    #[serde(default)]
+    pub newer: Option<PathBuf>,
     pub status: u16,
     pub headers: BTreeMap<String, Vec<String>>,
     pub etag: Option<String>,
@@ -299,9 +315,11 @@ impl Manifest {
         all.chain(not_found)
             .chain([&self.not_found])
             .filter_map(|output| match output {
-                Output::Prerender { page, .. } => Some(page.as_ref()?.file.clone()),
+                Output::Prerender { page, .. } => page.as_ref(),
                 _ => None,
             })
+            .flat_map(|page| [Some(page.file.clone()), page.newer.clone()])
+            .flatten()
             .chain(values)
             .collect()
     }
@@ -342,7 +360,7 @@ impl Manifest {
             .canonicalize()
             .map_err(|e| ManifestError::Read(files.clone(), e))?;
         let absolute = |output: &str, file: &mut PathBuf| {
-            let inside = file.components().all(|c| matches!(c, Component::Normal(_)));
+            let inside = is_plain(file);
             let real = root.join(&*file).canonicalize().ok();
             if inside && real.is_some_and(|real| real.starts_with(&root)) {
                 // The path as named, not `real`: Next.js may replace the file.
@@ -394,6 +412,16 @@ impl Manifest {
                     }
                     if let Some(page) = page {
                         absolute(name, &mut page.file)?;
+                        if let Some(newer) = &mut page.newer {
+                            // It is not there yet.
+                            if !is_plain(newer) {
+                                return Err(ManifestError::BadFile {
+                                    output: name.clone(),
+                                    file: newer.clone(),
+                                });
+                            }
+                            *newer = root.join(&*newer);
+                        }
                     }
                 }
             }

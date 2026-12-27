@@ -1,0 +1,101 @@
+// What the caches of `shareCache` do while an answer of the server is on its way. The store here is ours; the rest is Next.js.
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, beforeEach, test } from 'node:test';
+import { shareCache } from './next-internals.mjs';
+import { BEHIND } from './store.mjs';
+
+const oracle = join(import.meta.dirname, '../../compat/oracle');
+const skip = !existsSync(join(oracle, 'node_modules/next')) && 'the oracle is not installed: scripts/oracle.sh install';
+const require = createRequire(join(oracle, 'package.json'));
+const folder = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
+after(() => rmSync(folder, { recursive: true, force: true }));
+
+const puts = [];
+let answer;
+/** Whether Redis takes what we share. */
+let isThere = true;
+let handlers;
+let fetchCache;
+let tagsManifest;
+before(() => {
+  if (skip) return;
+  require('next/dist/build/adapter/setup-node-env.external.js');
+  ({ tagsManifest } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js'));
+  const store = { get: () => answer(), put: async (key) => isThere && Boolean(puts.push(key)) };
+  shareCache(require, { builtAt: 0, maxMemoryCacheSize: 5e7 }, folder, () => store);
+  handlers = globalThis[Symbol.for('@next/cache-handlers')];
+  fetchCache = new handlers.FetchCache({ fs: require('next/dist/server/lib/node-fs-methods.js').nodeFs, flushToDisk: false, serverDistDir: folder, revalidatedTags: [], maxMemoryCacheSize: 5e7 });
+});
+beforeEach(() => puts.splice(0));
+
+const page = (html, tag) => ({ kind: 'PAGES', html, pageData: {}, headers: tag ? { 'x-next-cache-tags': tag } : {}, status: 200 });
+const context = { kind: 'PAGES', cacheControl: { revalidate: false } };
+const behind = async () => ({ status: BEHIND, replaced: 0 });
+/** The handler asks, then `meanwhile` happens, and then the answer comes. */
+async function during(ask, meanwhile, result) {
+  let go;
+  const wait = new Promise((resolve) => (go = resolve));
+  answer = async () => {
+    await wait;
+    return result;
+  };
+  const asked = ask();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await meanwhile();
+  go();
+  const found = await asked;
+  answer = behind;
+  return found;
+}
+
+test('CAC-8 an older answer does not replace what this server made meanwhile', { skip }, async () => {
+  const old = { lastModified: Date.now() - 500, value: page('old'), cacheControl: { revalidate: false } };
+  const found = await during(() => fetchCache.get('/a', context), () => fetchCache.set('/a', page('new'), context), { status: 1, replaced: 0, value: old });
+  assert.equal(found.value.html, 'new');
+  assert.equal((await fetchCache.get('/a', context)).value.html, 'new');
+});
+
+test('CAC-8 a page whose tag expires while we ask is not shared', { skip }, async () => {
+  answer = behind;
+  await fetchCache.set('/b', page('old', 'posts'), context);
+  // As after a message that anything can be new.
+  const { default: FileSystemCache } = require('next/dist/server/lib/incremental-cache/file-system-cache.js');
+  FileSystemCache.memoryCache.set('/b', { ...FileSystemCache.memoryCache.get('/b'), lastModified: Date.now() - 100 });
+  puts.splice(0);
+  await during(() => fetchCache.get('/b', context), () => tagsManifest.set('posts', { expired: Date.now() - 10 }), { status: BEHIND, replaced: 0 });
+  assert.deepEqual(puts, []);
+});
+
+const value = (text, timestamp, tags = []) => Promise.resolve({ value: new Response(text).body, tags, stale: 300, timestamp, expire: 3600, revalidate: 900 });
+const read = async (entry) => entry && new Response(entry.value).text();
+
+test("CAC-8 the same for a value of 'use cache'", { skip }, async () => {
+  const { DefaultCache } = handlers;
+  const old = { value: { bytes: Buffer.from('old'), tags: [], stale: 300, timestamp: Date.now() - 500, expire: 3600, revalidate: 900 } };
+  assert.equal(await read(await during(() => DefaultCache.get('a'), () => DefaultCache.set('a', value('new', Date.now())), { status: 1, replaced: 0, value: old })), 'new');
+  assert.equal(await read(await DefaultCache.get('a')), 'new');
+
+  // Not known as the newest: Redis was away when it was made.
+  isThere = false;
+  await DefaultCache.set('b', value('old', Date.now() - 100, ['news']));
+  isThere = true;
+  puts.splice(0);
+  const found = await during(() => DefaultCache.get('b'), () => tagsManifest.set('news', { expired: Date.now() - 10 }), { status: BEHIND, replaced: 0 });
+  assert.equal(found, undefined);
+  assert.deepEqual(puts, []);
+});
+
+test('CAC-8 a 404 that stays because the app failed is not a new one', { skip }, async () => {
+  answer = behind;
+  // `retainPreviousCacheEntry` in server/response-cache/index.ts: 3 to 30 seconds.
+  const retained = { kind: 'PAGES', cacheControl: { revalidate: 3, expire: undefined } };
+  await fetchCache.set('/c', null, context);
+  assert.equal(puts.length, 1, 'a new one is for all');
+  assert.equal((await fetchCache.get('/c', context)).value, null);
+  await fetchCache.set('/c', null, retained);
+  assert.equal(puts.length, 1);
+});

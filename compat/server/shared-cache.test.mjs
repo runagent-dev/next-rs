@@ -2,7 +2,7 @@
 // with the extra `redis` of next-rs (CAC-8). And `next-rs purge` (CAC-9). Next.js has nothing like that one, so there the tests say what is right.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -116,6 +116,21 @@ const refreshMade = async (server) => assert.equal((await fetchRaw(server, '/api
 const ways = (paths) => [['/', 'tag=posts'], ['/data', 'tag=posts'], ['/timed', 'path=/timed'], ['/made']]
   .filter(([path]) => paths.includes(path))
   .map(([path, query]) => [path, (server) => (query ? refresh(server, query) : refreshMade(server))]);
+
+/** A post that was a draft during the build, so its page is one of `notFoundRoutes`. It is there with the file `POST`. */
+const draft = {
+  prepare(dir) {
+    plain({}).prepare(dir);
+    mkdirSync(join(dir, 'pages/post'), { recursive: true });
+    writeFileSync(join(dir, 'pages/post/[id].jsx'), "import { existsSync } from 'node:fs';\n\nexport const getStaticPaths = () => ({ paths: ['/post/1', '/post/2'], fallback: 'blocking' });\nexport const getStaticProps = () => (process.env.POST && existsSync(process.env.POST) ? { props: { made: Date.now() } } : { notFound: true });\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n");
+    writeFileSync(join(dir, 'pages/api/post.js'), "export default async (req, res) => {\n  await res.revalidate('/post/1');\n  res.end('done');\n};\n");
+  },
+};
+/** The status of a page and what it shows. */
+const post = async (server, path = '/post/1') => {
+  const { status, body } = await fetchRaw(server, path);
+  return `${status} ${/page=\d+/.exec(body.replaceAll('<!-- -->', ''))?.[0] ?? /"made":\d+/.exec(body)?.[0] ?? ''}`;
+};
 
 describe('the extra redis', { concurrency: 3 }, () => {
   for (const [name, config, paths] of [
@@ -233,6 +248,32 @@ describe('the extra redis', { concurrency: 3 }, () => {
       assert.ok((await posts(a, '/item/1')) >= now, 'the old data came to the server that was right');
     });
   }
+
+  test('CAC-8 the 404 of the build does not replace a page that somebody published', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', draft);
+    const store = await redis(t);
+    const file = join(app, 'post.txt');
+    const options = { env: { ...withRedis(store).env, POST: file } };
+    const a = await nextRs(copy(t, nextRs, app, 1), options);
+    assert.equal(await post(a), '404 ');
+    writeFileSync(file, '');
+    const publish = async (server) => assert.equal((await fetchRaw(server, '/api/post')).status, 200);
+    await publish(a);
+    assert.match(await post(a), /^200 page/);
+    // As a full Redis does.
+    const own = await client(t, store);
+    await own.del((await own.keys('*')).filter((key) => !key.endsWith(':news')));
+    const b = await nextRs(copy(t, nextRs, app, 2), options);
+    assert.match(await post(b), /^200 page/);
+    for (const end = Date.now() + 10_000; (await post(a)) !== (await post(b)); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'two versions');
+    assert.match(await post(a), /^200 page/);
+    // The other post is still a draft for the build, and nobody made it again.
+    assert.equal(await post(b, '/post/2'), '404 ');
+    // One that is really gone now is gone everywhere.
+    rmSync(file);
+    await publish(b);
+    for (const server of [b, a]) for (const end = Date.now() + 10_000; (await post(server)) !== '404 '; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'the old page is still there');
+  });
 
   test('CAC-8 CAC-3 an old copy of Redis does not undo what the server kept on disk', { skip }, async (t) => {
     const app = copy(t, nextRs, await build('fixtures/apps/cache-redis', plain({})), 1);
@@ -688,6 +729,26 @@ test('CAC-2 a route handler with a timer keeps its own cache-control', { skip },
     assert.deepEqual([ours.headers.vary].flat().join(', '), [next.headers.vary].flat().join(', '), path);
   }
   assert.deepEqual((await fetchRaw(servers[1], '/own')).headers['cache-control'], ['private, no-store']);
+});
+
+test('CAC-2 a page that was not found during the build stays after a restart', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', draft);
+  const file = join(app, 'post.txt');
+  writeFileSync(file, '');
+  const env = { POST: file };
+  const { buildId } = JSON.parse(readFileSync(join(app, '.next-rs/next-rs-manifest.json'), 'utf8'));
+  const paths = ['/post/1', `/_next/data/${buildId}/post/1.json`, '/post/2'];
+  for (const start of [nextStart, nextRs]) {
+    const own = copy(t, start, app, 'draft');
+    const first = await start(own, { env });
+    const seen = async (server) => Promise.all(paths.map((path) => post(server, path)));
+    assert.deepEqual((await seen(first)).map((text) => text.slice(0, 4)), ['404 ', '404 ', '404 '], start.name);
+    assert.equal((await fetchRaw(first, '/api/post')).status, 200);
+    const now = await seen(first);
+    assert.deepEqual(now.map((text) => text.slice(0, 4)), ['200 ', '200 ', '404 '], start.name);
+    await first.stop();
+    assert.deepEqual(await seen(await start(own, { env })), now, `${start.name} after a restart`);
+  }
 });
 
 test('CAC-2 a new version with the same body has its own status and headers, also after a restart', { skip }, async (t) => {

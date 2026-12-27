@@ -58,6 +58,8 @@ own keeps that one.
   for a host. They use `FileSystemCache` and the default handler of `'use cache'`, and ask Redis only for what they do
   not have or what another server changed. Every change goes to all servers, so a hit in memory costs nothing more.
 - **The newest version wins,** on every server, also when two of them make a page at the same time.
+- **A 404 of the build has the time of the build.** Next.js gives it the time of its first visit, and then it would
+  replace the page that somebody published meanwhile (`notFoundRoutes` in `IncrementalCache.get`).
 - **Tags and replaced pages stay in Redis,** for servers that start later. If Redis loses them, because it is full or
   empty after a restart, the servers that run put them back. If it comes back with an old copy, a page from before the
   last change is not used, and a server with a newer version of any page shares that one again.
@@ -126,7 +128,8 @@ with many paths can fill it. `[cache]` in `next-rs.toml`, or `--cache-disk-limit
 
 - `disk_limit` is for all apps together. The oldest entries go first, as a whole, and are made again on the next visit.
   What the build made is not counted and stays, and so does a folder that a link leads to outside of the build. The server looks every five seconds while a worker runs, so the cache
-  can be over the limit for that time;
+  can be over the limit for that time. Each file counts as whole blocks of 4 KiB, as it takes them on the disk. Empty
+  folders of pages that are gone go after a minute;
 - `memory_limit` is for each worker and lowers `cacheMaxMemorySize`, never raises it. As there, the pages and the values
   of `'use cache'` have it separately.
 

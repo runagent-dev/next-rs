@@ -94,7 +94,7 @@ Object.assign(process.env, given);
 const require = createRequire(join(projectDir, 'package.json'));
 prepare(require);
 if (memoryLimit) manifest.maxMemoryCacheSize = limitMemory(require, Math.min(memoryLimit, manifest.maxMemoryCacheSize));
-if (storeSocket) shareCache(require, manifest, (onForget) => openStore(storeSocket, onForget));
+if (storeSocket) shareCache(require, manifest, join(projectDir, manifest.distDir), (onForget) => openStore(storeSocket, onForget));
 const control = connect(controlSocket);
 const send = (message) => {
   const body = Buffer.from(JSON.stringify(message));

@@ -1,5 +1,6 @@
 // The one place where the worker uses internals of Next.js (docs/prd.md, rule 3).
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'node:querystring';
 import { BEHIND } from './store.mjs';
@@ -150,7 +151,7 @@ const MONTH = 30 * 24 * 60 * 60;
  * `@next/cache-handlers` is where a host can put them (`IncrementalCache` in server/lib/incremental-cache/index.ts,
  * `initializeCacheHandlers` in server/use-cache/handlers.ts).
  */
-export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
+export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, open) {
   const FileSystemCache = require('next/dist/server/lib/incremental-cache/file-system-cache.js').default;
   const { areTagsExpired } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js');
   const { createDefaultCacheHandler } = require('next/dist/server/lib/cache-handlers/default.js');
@@ -194,8 +195,12 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     return areTagsExpired(tags, lastModified);
   };
 
+  const drafts = notFoundKeys(require, distDir);
+
   class FetchCache {
     #local;
+    /** The page that was not found when this request asked, and whether another server has a page there. */
+    #missing;
     constructor(ctx) {
       // A page of the build has no time but that of its file, and that can be when somebody copied the build.
       const stat = async (file) => ({ mtime: new Date(Math.min((await ctx.fs.stat(file)).mtime.getTime(), builtAt)) });
@@ -208,19 +213,37 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     revalidateTag(...args) {
       return this.#local.revalidateTag(...args);
     }
+    /**
+     * No entry. For a page of `notFoundRoutes` Next.js then makes one with the time of now (`IncrementalCache.get`), and
+     * the 404 of the build would be newer than the page that somebody published. So it gets the entry from us.
+     */
+    #nothing(key, since, replaced) {
+      if (!drafts.has(key)) return null;
+      const isWrong = since < replaced;
+      this.#missing = { key, isWrong };
+      // With -1 the visit waits for a new version.
+      return { value: null, lastModified: isWrong ? -1 : builtAt };
+    }
     async get(key, ctx) {
       const local = await this.#local.get(key, ctx);
+      if (local && local.value === null) this.#missing = { key, isWrong: false };
       if (local && pages.has(local)) return give(local);
       const since = retained.get(local) ?? local?.lastModified ?? 0;
       const before = changes;
       const { status, replaced, value: remote } = await store.get(nameOf(ctx.kind, key), since);
+      // What this server made while it asked can be newer.
+      const own = FileSystemCache.memoryCache?.get(key);
+      if (own && own !== local && (retained.get(own) ?? own.lastModified) >= Math.max(remote?.lastModified ?? 0, replaced)) return give(own);
       if (remote && !isExpired(remote, ctx)) {
+        if (remote.value === null) this.#missing = { key, isWrong: false };
         FileSystemCache.memoryCache?.set(key, remote);
         if (changes === before) pages.add(remote);
         return give(remote);
       }
       // Another server made a newer version, which is lost.
-      if (!local || since < replaced) return null;
+      if (!local || since < replaced) return this.#nothing(key, since, replaced);
+      // A tag of it can be old since we asked. Next.js looks at that itself, and the others must not get it.
+      if (isExpired(local, ctx)) return give(local);
       if (status === BEHIND && !onlyAsking.has(this)) {
         // Redis was away when we made it, or lost it. What the build made, everybody has.
         if (since > builtAt && !retained.has(local)) await share(key, ctx.kind === 'FETCH', local);
@@ -236,6 +259,17 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
         // would look new after a restart.
         const entry = { value: data, lastModified: Date.now(), cacheControl: ctx.cacheControl };
         retained.set(entry, given.get(data));
+        FileSystemCache.memoryCache?.set(key, entry);
+        if (changes === before) pages.add(entry);
+        return;
+      }
+      // The same for a 404, which has no value to know it by. A page with such a short timer looks the same, and then
+      // each server finds out itself that it is still not there.
+      const { revalidate } = ctx.cacheControl ?? {};
+      if (data === null && this.#missing?.key === key && revalidate >= 3 && revalidate <= 30) {
+        if (this.#missing.isWrong) return;
+        const entry = { value: null, lastModified: Date.now(), cacheControl: ctx.cacheControl };
+        retained.set(entry, builtAt);
         FileSystemCache.memoryCache?.set(key, entry);
         if (changes === before) pages.add(entry);
         return;
@@ -269,7 +303,12 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       if (own && values.has(short(name))) return own;
       const before = changes;
       const { status, value: remote } = await store.get(name, own?.timestamp ?? 0);
+      // What this server made while it asked can be newer.
+      const latest = await local.get(key);
+      if (latest && latest.timestamp > Math.max(own?.timestamp ?? 0, remote?.value.timestamp ?? 0)) return latest;
       if (!remote) {
+        // A tag of it can be old since we asked.
+        if (own && areTagsExpired(own.tags, own.timestamp)) return undefined;
         if (!own || status !== BEHIND) return own;
         // As for a page: Redis was away when we made it, or lost it. With an old tag it is nothing for the others.
         const [mine, other] = own.value.tee();
@@ -314,6 +353,22 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     updateTags: (names, durations) => tags.updateTags(names, durations),
   };
   globalThis[Symbol.for('@next/cache-handlers')] = { FetchCache, DefaultCache };
+}
+
+/** The keys of the pages that said "not found" during the build: `isRouteCacheOwner` in server/lib/route-cache-key.ts. */
+function notFoundKeys(require, distDir) {
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8'));
+  } catch {
+    return new Set(); // An app with only files has none.
+  }
+  if (!manifest.notFoundRoutes?.length) return new Set();
+  const { getRouteCacheKey } = require('next/dist/server/lib/route-cache-key.js');
+  const { normalizeLocalePath } = require('next/dist/shared/lib/i18n/normalize-locale-path.js');
+  const { i18n } = JSON.parse(readFileSync(join(distDir, 'required-server-files.json'), 'utf8')).config;
+  const known = manifest.notFoundRoutes.filter((path) => manifest.routes[path]);
+  return new Set(known.map((path) => getRouteCacheKey(path, { kind: 'PAGES', sourceRoute: manifest.routes[path].srcRoute ?? normalizeLocalePath(path, i18n?.locales).pathname })));
 }
 
 /** The newest time of a tag that makes an entry of `timestamp` old: `areTagsExpired` and `areTagsStale`. */

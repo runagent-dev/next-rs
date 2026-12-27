@@ -1144,7 +1144,7 @@ impl Service {
         let errors = errors.into_iter().flatten().chain(not_found);
         let all = own.into_iter().map(|page| (page, true));
         for (page, is_own) in all.chain(errors.map(|page| (page, false))) {
-            if held.files.iter().any(|(file, _)| *file == page.file) {
+            if held.files.iter().any(|(file, _)| file == page.own_file()) {
                 continue;
             }
             // The worker writes only what a function makes. It could not answer for the others.
@@ -1153,14 +1153,14 @@ impl Service {
             }
             let content = tokio::fs::read(&page.file).await?;
             let mut files = self.lock();
-            match files.get_mut(&page.file) {
+            match files.get_mut(page.own_file()) {
                 Some(Version::Held(_, count)) => *count += 1,
                 Some(Version::Newer) => continue,
                 Some(Version::Build(_)) | None => {
-                    files.insert(page.file.clone(), Version::Held(content.into(), 1));
+                    files.insert(page.own_file().to_owned(), Version::Held(content.into(), 1));
                 }
             }
-            held.files.push((page.file.clone(), is_own));
+            held.files.push((page.own_file().to_owned(), is_own));
         }
         let response = self.invoke(request, invoke).await?;
         held.status = Some(response.status());
@@ -1206,7 +1206,7 @@ impl Service {
         let Some(hash) = &page.hash else {
             return true;
         };
-        if let Some(version) = self.lock().get(&page.file) {
+        if let Some(version) = self.lock().get(page.own_file()) {
             return version.answers();
         }
         let hash_of = async |file: &Path| {
@@ -1214,7 +1214,12 @@ impl Service {
             content.map(|content| etag::generate(&content))
         };
         // A redirect has no body, so all of the news can be in its headers.
-        let same = hash_of(&page.file).await.is_ok_and(|now| now == *hash)
+        let is_replaced = match &page.newer {
+            Some(newer) => tokio::fs::try_exists(newer).await.unwrap_or(true),
+            None => false,
+        };
+        let same = !is_replaced
+            && hash_of(&page.file).await.is_ok_and(|now| now == *hash)
             && hash_of(&page.file.with_extension("meta")).await.ok() == page.meta_hash;
         let made = tokio::fs::metadata(&page.file).await;
         let made = made.and_then(|meta| meta.modified());
@@ -1228,7 +1233,7 @@ impl Service {
         };
         // `replace` may have been here meanwhile, and it knows better.
         let mut files = self.lock();
-        let version = files.entry(page.file.clone()).or_insert(version);
+        let version = files.entry(page.own_file().to_owned()).or_insert(version);
         version.answers()
     }
 
@@ -1251,8 +1256,8 @@ impl Service {
         let mut files = self.lock();
         for page in pages {
             // `replace` says itself what comes after it.
-            if !matches!(files.get(&page.file), Some(Version::Held(..))) {
-                files.insert(page.file.clone(), Version::Newer);
+            if !matches!(files.get(page.own_file()), Some(Version::Held(..))) {
+                files.insert(page.own_file().to_owned(), Version::Newer);
             }
         }
     }
@@ -1261,7 +1266,7 @@ impl Service {
     async fn content(&self, page: &Prerender) -> io::Result<Option<Bytes>> {
         let content = tokio::fs::read(&page.file).await;
         // `replace` comes before the worker writes. So without it, what we read is whole.
-        match self.lock().get(&page.file) {
+        match self.lock().get(page.own_file()) {
             Some(Version::Held(copy, _)) => Ok(Some(copy.clone())),
             Some(Version::Newer) => Ok(None),
             Some(Version::Build(_)) | None => content.map(|content| Some(content.into())),

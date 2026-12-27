@@ -17,6 +17,9 @@ use tokio::time::sleep;
 const LOOK: Duration = Duration::from_secs(5);
 /// A look at many files takes this part of the time at most.
 const SHARE: u32 = 50;
+/// How long an empty folder stays.
+const UNUSED: Duration = Duration::from_secs(60);
+const BLOCK: u64 = 4096;
 const PAGES: &str = "server/route-cache";
 const VALUES: &str = "cache/fetch-cache";
 
@@ -49,6 +52,41 @@ fn page_of(file: &Path) -> PathBuf {
     match file.extension().and_then(|end| end.to_str()) {
         Some("html" | "rsc" | "json" | "body" | "meta") => file.with_extension(""),
         _ => file.to_owned(),
+    }
+}
+
+/// What a file or a folder takes on most disks, which give whole blocks.
+fn size_of(meta: &fs::Metadata) -> u64 {
+    meta.len().max(1).div_ceil(BLOCK) * BLOCK
+}
+
+/// Deletes the folders of pages that are gone. Each page has one or more, so without this they fill the disk too.
+fn remove_empty(dist: &Path) {
+    let folder = dist.join(PAGES);
+    if !is_inside(dist, &folder) {
+        return;
+    }
+    let (mut folders, mut found) = (vec![folder], vec![]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            // Not through links.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+                found.push(entry.path());
+            }
+        }
+    }
+    // From the inside to the outside. Each look leaves the folder around a folder that it just removed.
+    for folder in found.iter().rev() {
+        let changed = fs::metadata(folder).and_then(|meta| meta.modified()).ok();
+        // Next.js makes a folder first and then writes into it.
+        if changed
+            .and_then(|changed| changed.elapsed().ok())
+            .is_some_and(|age| age > UNUSED)
+        {
+            // An error means that something is in it. Then it stays.
+            let _ = fs::remove_dir(folder);
+        }
     }
 }
 
@@ -111,7 +149,7 @@ fn clean(dists: &[PathBuf], made: &HashSet<PathBuf>, limit: u64) {
             .filter(|(name, ..)| !made.contains(name))
         {
             let entry = entries.entry(name).or_default();
-            entry.size += meta.len();
+            entry.size += size_of(&meta);
             entry.time = entry.time.max(meta.modified().ok());
             entry.files.push(path);
         }
@@ -177,10 +215,11 @@ pub async fn watch(apps: Vec<Folders>, limit: u64) {
         if was_running || is_first {
             let begin = Instant::now();
             let (dists, made) = (Arc::clone(&dists), Arc::clone(&made));
-            if spawn_blocking(move || clean(&dists, &made, limit))
-                .await
-                .is_err()
-            {
+            let look = move || {
+                clean(&dists, &made, limit);
+                dists.iter().for_each(|dist| remove_empty(dist));
+            };
+            if spawn_blocking(look).await.is_err() {
                 return;
             }
             pause = LOOK.max(begin.elapsed() * SHARE);
@@ -238,9 +277,10 @@ mod tests {
             names
         };
         let all = left();
-        clean(std::slice::from_ref(&dist), &made, 2000);
+        // Six files, each with a block of its own.
+        clean(std::slice::from_ref(&dist), &made, 6 * BLOCK);
         assert_eq!(left(), all);
-        clean(std::slice::from_ref(&dist), &made, 1000);
+        clean(std::slice::from_ref(&dist), &made, 4 * BLOCK);
         assert_eq!(
             left(),
             [
@@ -260,5 +300,36 @@ mod tests {
         std::os::unix::fs::symlink(other.path(), dist.join(VALUES)).expect("links");
         clean(std::slice::from_ref(&dist), &made, 0);
         assert!(other.path().join("00aa").exists());
+    }
+
+    #[test]
+    fn cac_6_the_folders_of_pages_that_are_gone_go_too() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let dist = folder.path().to_owned();
+        let pages = dist.join(PAGES);
+        let is_old = |name: &str| {
+            let old = fs::File::open(pages.join(name)).expect("opens");
+            let time = SystemTime::now() - UNUSED * 2;
+            old.set_modified(time).expect("a time");
+        };
+        for name in ["old/a.segments/x", "used", "new"] {
+            fs::create_dir_all(pages.join(name)).expect("makes");
+        }
+        fs::write(pages.join("used/a.html"), "a").expect("writes");
+        let other = tempfile::tempdir().expect("a folder");
+        fs::create_dir(other.path().join("empty")).expect("makes");
+        std::os::unix::fs::symlink(other.path(), pages.join("link")).expect("links");
+        // One at a time: a folder is new when something in it went.
+        for name in ["old/a.segments/x", "old/a.segments", "old", "used"] {
+            is_old(name);
+            remove_empty(&dist);
+        }
+        let mut left: Vec<_> = fs::read_dir(&pages)
+            .expect("reads")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["link", "new", "used"]);
+        assert!(other.path().join("empty").exists());
     }
 }

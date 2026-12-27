@@ -303,6 +303,7 @@ async function write(ctx, out) {
   // Next.js's own content types and ETags, so that the responses equal those of `next start`.
   const { mime } = next('next/dist/compiled/send');
   const { generateETag } = next('next/dist/server/lib/etag');
+  const { getRouteCacheKey } = next('next/dist/server/lib/route-cache-key');
   const contentType = (file) => {
     const type = mime.lookup(file);
     const charset = mime.charsets.lookup(type);
@@ -379,12 +380,22 @@ async function write(ctx, out) {
   for (const [path, file] of publicFiles) {
     result[encodePath(config.basePath + file)] = { type: 'static', file: add(path, { follow: true }), contentType: contentType(path), immutable: false };
   }
-  const previewId = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8')).preview.previewModeId;
+  const prerenders = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8'));
+  const previewId = prerenders.preview.previewModeId;
   const etagOf = (file) => generateETag(readFileSync(file, 'utf8'));
   /** What the server compares after a restart: a worker can write both again. */
   const hashesOf = (file) => {
     const meta = file.replace(/\.[^./]+$/, '.meta');
     return { hash: etagOf(file), ...(existsSync(meta) && { metaHash: etagOf(meta) }) };
+  };
+  /** Where `next start` looks first for a page that said "not found" during the build: the build gives it the file of the 404 page. */
+  const newerOf = (o, parent) => {
+    const isPageData = o.pathname.startsWith(`${config.basePath}/_next/data/`);
+    const path = isPageData ? o.pathname.slice(`${config.basePath}/_next/data/${ctx.buildId}`.length).replace(/\.json$/, '') : o.pathname.slice(config.basePath.length);
+    const route = path === '/index' || path === '' ? '/' : path;
+    if (parent.kind !== 'pages' || !prerenders.notFoundRoutes.includes(route)) return {};
+    const key = getRouteCacheKey(route, { kind: 'PAGES', sourceRoute: withoutLocale(parent.pathname).slice(config.basePath.length) || '/' });
+    return { newer: posix(relative(repoRoot, join(distDir, 'server', `${key}${isPageData ? '.json' : '.html'}`))) };
   };
   const pageEtag = (file) => (config.generateEtags === false ? undefined : etagOf(file));
   const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
@@ -527,6 +538,7 @@ async function write(ctx, out) {
           // Next.js sends no ETag with RSC data and with the answer of a route handler.
           ...(parent.kind !== 'appRoute' && /^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: pageEtag(file) }),
           ...hashesOf(file),
+          ...newerOf(o, parent),
           revalidate,
           bypassToken: o.config.bypassToken,
         },
@@ -535,7 +547,7 @@ async function write(ctx, out) {
   }
   // The output for "not found". An App Router app has a function for it, and `/404` is its prerender
   // only when the build could make one.
-  const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
+  const prerendered = prerenders.routes;
   const ofDefault = (path) => withLocale(config.basePath + path, config.i18n?.defaultLocale);
   const [appNotFound, page404, error] = [`${config.basePath}/_not-found`, ofDefault('/404'), ofDefault('/_error')];
   // A path `/404` of a dynamic page is not the page for it.
@@ -595,7 +607,7 @@ async function write(ctx, out) {
   cpSync(realpathSync(env), join(out, 'env/index.cjs'));
 
   // For the extra `redis`, which somebody can turn on later (`shareCache` in packages/worker/next-internals.mjs).
-  for (const entry of ['next/dist/server/lib/incremental-cache/file-system-cache.js', 'next/dist/server/lib/cache-handlers/default.js']) {
+  for (const entry of ['next/dist/server/lib/incremental-cache/file-system-cache.js', 'next/dist/server/lib/cache-handlers/default.js', 'next/dist/server/lib/route-cache-key.js', 'next/dist/shared/lib/i18n/normalize-locale-path.js']) {
     for (const file of await traced(next, entry, repoRoot)) add(file);
   }
   if (outputs.middleware) {

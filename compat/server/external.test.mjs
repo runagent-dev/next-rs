@@ -1,6 +1,6 @@
 // Rewrites to another server, of next.config and of middleware, against `next start`.
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -82,6 +82,13 @@ const queries = [
   ...['choose', 'chosen'].flatMap((rule) => ['', '?product-id=22', '?product-id=22&productid=own'].map((query) => `/named/${rule}${query}`)),
   ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
 ];
+
+/** How many milliseconds a process and its children had a core: `utime` and `stime` in proc_pid_stat(5). */
+function cpuTime(pid) {
+  const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
+  const children = readdirSync(`/proc/${pid}/task`).flatMap((id) => readFileSync(`/proc/${pid}/task/${id}/children`, 'utf8').split(' ').filter(Boolean));
+  return children.reduce((sum, child) => sum + cpuTime(child), (Number(fields[11]) + Number(fields[12])) * 10);
+}
 
 describe('rewrites to another server', { concurrency: 8 }, () => {
   test('RTE-6 the other server and the client see the same as with next start', { skip, concurrency: 8 }, async (t) => {
@@ -172,13 +179,15 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
     // A page of the app itself takes 1 to 2 s to render such a query, also with `next start`.
     for (const path of paths.filter((path) => !path.startsWith('/search-in'))) {
-      // It is about 50 ms. It was 8000 ms when each value looked through all others. A busy machine only adds time, so
-      // the fastest of some tries counts.
+      // It is about 50 ms. It was 8000 ms when each value looked through all others. On a busy machine most of the time
+      // is the wait for a free core, so there the time counts that the server and its worker had one. Other tests use
+      // them too, so the fastest of some tries counts.
       let took = Infinity;
       for (let i = 0; i < 5 && took >= 1000; i += 1) {
+        const cpu = cpuTime(servers[1].child.pid);
         const start = performance.now();
         await fetchRaw(servers[1], path);
-        took = Math.min(took, Math.round(performance.now() - start));
+        took = Math.min(took, Math.round(performance.now() - start), cpuTime(servers[1].child.pid) - cpu);
       }
       assert.ok(took < 1000, `${path.slice(0, 20)} took ${took} ms`);
     }

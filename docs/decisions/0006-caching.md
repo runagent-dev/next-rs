@@ -25,6 +25,11 @@ log says it once, and the app works as under `next start`.
 
 This is a difference from `next start` on purpose. The PRD asks for it.
 
+## What we add is off by default
+
+The default is the behavior of Next.js. Each feature on top of it has its own switch in the config, and one switch
+turns all of them on. Decided by the owner of the project on 2026-12-27.
+
 ## Proposed, not decided
 
 Each of these is more than the PRD has, and needs the yes of the owner:

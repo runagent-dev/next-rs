@@ -1,6 +1,7 @@
 // Many apps on one server: `next-rs serve`. Each test has a server of its own.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -209,17 +210,29 @@ describe('many apps', { concurrency: 4 }, () => {
     const apps = copies(t, 6);
     // More than a pipe holds, and just less: then an app ends before anybody has read its lines.
     for (const [count, lines] of [[2, 5000], [6, 1100]]) {
-      const server = await nextRsServe(apps.slice(0, count));
-      for (let i = 0; i < count; i++) await get(server, `app${i}`, `/api/on-signal?lines=${lines}`, { method: 'POST' });
-      // Also when the reader of the log is slow for a moment.
-      const { stdout } = server.child;
-      stdout.pause();
-      const stopped = server.stop();
-      await pause(2000);
-      stdout.resume();
-      await stopped;
-      await server.closed;
-      for (let i = 0; i < count; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, lines, `app${i}`);
+      let paused = Infinity;
+      let server;
+      // The server waits 5 s for a reader (SLOW_READER). On a busy computer our own pause can take longer
+      // than that, and then the server is right to give up: such a round says nothing.
+      for (let round = 0; round < 3 && paused >= 4500; round++) {
+        server = await nextRsServe(apps.slice(0, count));
+        for (let i = 0; i < count; i++) await get(server, `app${i}`, `/api/on-signal?lines=${lines}`, { method: 'POST' });
+        // Also when the reader of the log is slow for a moment.
+        const { stdout } = server.child;
+        stdout.pause();
+        const begin = performance.now();
+        const stopped = server.stop();
+        await pause(2000);
+        stdout.resume();
+        // The first text that arrives, or the end: only then does somebody read again.
+        await Promise.race([once(stdout, 'data'), server.closed]);
+        paused = performance.now() - begin;
+        await stopped;
+        await server.closed;
+      }
+      assert.ok(paused < 4500, `our pause took ${paused} ms`);
+      const seen = apps.slice(0, count).map((_, i) => server.log.split(`[app${i}] last line `).length - 1);
+      assert.deepEqual(seen, Array(count).fill(lines), `the lines of each app, after a pause of ${paused} ms`);
     }
   });
 

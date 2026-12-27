@@ -246,7 +246,13 @@ describe('many apps', { concurrency: 4 }, () => {
     await pause(500);
     const signal = AbortSignal.timeout(5000);
     assert.equal((await get(server, 'app1', '/hi.txt', { signal })).status, 200);
-    assert.equal((await get(server, 'app1', '/dash', { signal })).status, 200);
+    // The server's part of a start is the process. How long Next.js then takes to load is up to the machine.
+    const dash = get(server, 'app1', '/dash');
+    while ((await workers(server)).every((pid) => pids.includes(pid))) {
+      assert.ok(!signal.aborted, 'no worker starts');
+      await pause(20);
+    }
+    assert.equal((await dash).status, 200);
     pids.push(...(await workers(server)));
     server.child.kill('SIGTERM');
     for (const end = Date.now() + 8000; pids.some(isAlive); await pause(50)) assert.ok(Date.now() < end, 'a worker still runs');

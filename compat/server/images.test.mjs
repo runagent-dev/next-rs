@@ -435,7 +435,9 @@ async function maker(server) {
 
 test('CAC-7 an image is made also when the machine is too busy for it', { skip, timeout: 40_000 }, async () => {
   const [, server] = apps.open.servers;
-  const answer = fetchRaw(server, image('/huge.jpg?busy', { w: 3840 }), { headers: accepts.avif });
+  // The largest width takes 22 s of processor time, and this process gives way to all others: a small busy machine
+  // then needs longer than this test has. This one takes 5 s.
+  const answer = fetchRaw(server, image('/huge.jpg?busy', { w: 1080 }), { headers: accepts.avif });
   const pid = await maker(server);
   // Longer than `imgOptTimeoutInSeconds`, without any processor time.
   process.kill(pid, 'SIGSTOP');

@@ -66,7 +66,7 @@ as in `next start`. Files keep their address.
   then (with `skipProxyUrlNormalize` the address as it is). In `next start` it does not with a base path, or with languages and none in the address, so a check of the path
   misses the page.
 - The same for data behind the path of `assetPrefix`, such as `/cdn/_next/data/<build>/a.json`: middleware sees `/a`, and
-  in `next start` only the address in `/cdn`. Small and capital letters are the same there, as in the rule of the build.
+  in `next start` only the address in `/cdn`. We answer with the data, and `next start` can answer with the page. Small and capital letters are the same there, as in the rule of the build.
 - A cookie of middleware reaches the client also when a rule of next.config sends the request to another server that
   sets none. `next start` drops it then.
 - The certificate of another server must come from an authority. A server that uses the certificate of the authority
@@ -80,6 +80,8 @@ as in `next start`. Files keep their address.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
 - With `i18n` and `assetPrefix: '/cdn'`, the page for the 404 of `/cdn/fr/a` is in French, and in `next start` in the
   default language.
+- A rewrite to `/file.:path*` leads to `/file.a/b` for two segments, and in `next start` to `/file.a.b`. The build does not
+  say which parameter is a list.
 - The value of a header such as `https://x.test/:path*` has no `:path*` here when it is absent. `next start` sends that text.
 - With `i18n` and a base path, middleware that rewrites the data of a page in another language than the default one
   (`nextUrl.clone()` with a new `pathname`) leads to that data. `next start` answers 404.

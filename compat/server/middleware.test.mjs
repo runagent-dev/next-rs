@@ -56,7 +56,7 @@ const requests = [
   ...['bucket', 'unbucket', 'nothing'].flatMap((name) => [{}, { cookie: 'bucket=old; a=b' }].map((headers) => ['GET', '/by-cookie', as(name, headers)])),
   // As many parameters as the page gets.
   ['GET', `/dash?${'a=1&'.repeat(1000)}last=1`, as('see')], ['GET', `/api/echo?${'a=1&'.repeat(1000)}last=1`, as('nothing')],
-  ...['fresh', 'headers'].flatMap((name) => ['/old/1', '/old/2', '/legacy'].map((path) => ['GET', `/_next/data/BUILD${path}.json`, as(name)])),
+  ...['fresh', 'headers', 'status'].flatMap((name) => ['/old/1', '/old/2', '/legacy'].map((path) => ['GET', `/_next/data/BUILD${path}.json`, as(name)])),
   // Only what needs no run of the page is there before somebody clicks.
   ...['/', '/static', '/dash', '/blog/built', '/blog/new', '/legacy', '/old/1', '/old/2', '/hi.txt', '/nope', '/api/echo', '/_next/data/BUILD/old/1.json', '/_next/data/BUILD/legacy.json'].map((path) => ['GET', path, { 'x-middleware-prefetch': '1' }]),
   // What a client says for us.

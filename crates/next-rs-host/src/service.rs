@@ -523,7 +523,9 @@ impl Service {
                 if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
-                if is_data && !is_named {
+                // The build keeps the name with the page. Middleware can set another status.
+                let has_name = is_ok || response.status() == StatusCode::NOT_MODIFIED;
+                if is_data && !(is_named && has_name) {
                     response.headers_mut().remove("x-nextjs-matched-path");
                 }
                 return Ok(response);

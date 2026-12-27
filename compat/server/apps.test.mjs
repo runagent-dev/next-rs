@@ -166,10 +166,13 @@ describe('many apps', { concurrency: 4 }, () => {
     await open;
     await until(server, 'app0', (app) => app.state === 'asleep');
     assert.ok(!isAlive(first));
-    // Also after a crash and at a stop.
+    // Also after a crash and at a stop. On a busy machine the app could fall asleep before it crashes.
+    const cut = get(server, 'app0', '/api/hang').catch(() => {});
+    await until(server, 'app0', (app) => app.activeRequests === 1);
     const second = await child();
     await get(server, 'app0', '/api/crash', { method: 'POST' });
     await until(server, 'app0', (app) => app.crashes === 1);
+    await cut;
     const third = await child();
     for (const end = Date.now() + 5000; isAlive(second); await pause(20)) assert.ok(Date.now() < end);
     await server.stop();

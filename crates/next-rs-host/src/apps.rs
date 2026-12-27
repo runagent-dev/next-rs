@@ -230,9 +230,8 @@ impl Apps {
     /// Waits for what other servers did with these apps, unless their Redis does not answer. Then starts the
     /// apps that are always on.
     pub async fn start(&self) {
-        for (shared, _) in self.all.iter().filter_map(|site| site.shared.as_ref()) {
-            shared.ready().await;
-        }
+        let shared = self.all.iter().filter_map(|site| site.shared.as_ref());
+        Shared::all_ready(shared.map(|(shared, _)| &**shared)).await;
         for site in &self.all {
             site.supervisor.wake();
         }

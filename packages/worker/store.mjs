@@ -72,6 +72,9 @@ export function openStore(path, onForget) {
     waiting.clear();
   });
 
+  /** The time of what was too long to share. Redis never has it, so each visit would pack it again. */
+  const tooLong = new Map();
+
   return {
     /**
      * The value of a key if it is not older than `than`: `{ status, replaced, value }`. `replaced` is the time when a page
@@ -86,6 +89,7 @@ export function openStore(path, onForget) {
      * the others must not use what they have, also when Redis is away now.
      */
     async put(key, at, age, value, isAsked) {
+      if (!isAsked && tooLong.get(key) === at) return false;
       const name = Buffer.from(key);
       const head = (kind) => [Buffer.from([isAsked ? kind + 1 : kind]), time(at), number(Math.min(Math.max(Math.ceil(age) || 0, 1), 0xffffffff)), number(name.length), name];
       let body = [...head(1), ...pack(value)];
@@ -94,6 +98,8 @@ export function openStore(path, onForget) {
         console.error(`next-rs worker: a cache entry of ${size} bytes is too long to share`);
         // The others still have to know that theirs is old.
         body = head(3);
+        if (tooLong.size >= 1000) tooLong.clear();
+        tooLong.set(key, at);
       }
       const { status } = await ask(body);
       return status === YES;

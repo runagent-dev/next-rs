@@ -35,7 +35,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
 
 use crate::service::readable;
 
@@ -289,14 +289,15 @@ impl Shared {
     }
 
     /// Waits until the news of the others are here, or until it is clear that they do not come now.
-    pub async fn ready(&self) {
-        let mut tried = self.tried.subscribe();
+    pub async fn all_ready(all: impl IntoIterator<Item = &Self>) {
         // Not longer, also when Redis has very many news. The visits until then count as made without Redis.
-        if timeout(CONNECT, tried.wait_for(|tried| *tried))
-            .await
-            .is_err()
-        {
-            self.tried.send_replace(true);
+        let until = Instant::now() + CONNECT;
+        for shared in all {
+            let mut tried = shared.tried.subscribe();
+            let news = tried.wait_for(|tried| *tried);
+            if timeout_at(until, news).await.is_err() {
+                shared.tried.send_replace(true);
+            }
         }
     }
 
@@ -952,6 +953,28 @@ mod tests {
         assert!(connection.await.is_err());
         // The first byte of a TLS handshake. A password must not go out without it.
         assert_eq!(first.await.expect("no panic"), 0x16);
+    }
+
+    /// A server hears its own news too. One step too high, and what it just made counts as old.
+    #[test]
+    fn cac_8_a_time_comes_back_as_it_was() {
+        for step in 0..1000 {
+            let at = 1_798_412_247_664.0 + f64::from(step) / 997.0;
+            let text = serde_json::to_string(&News { at, what: tag("a") }).expect("a text");
+            let news: News = serde_json::from_str(&text).expect("news");
+            assert_eq!(news.at.to_bits(), at.to_bits(), "{text}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cac_8_many_apps_wait_for_redis_no_longer_than_one() {
+        let build = tempfile::tempdir().expect("a folder");
+        std::fs::write(build.path().join("next-rs-manifest.json"), "{}").expect("writes");
+        let all = ["a", "b", "c"].map(|name| shared(build.path(), name));
+        let start = tokio::time::Instant::now();
+        Shared::all_ready(&all).await;
+        assert_eq!(start.elapsed(), CONNECT);
+        assert!(all.iter().all(|shared| *shared.tried.borrow()));
     }
 
     #[test]

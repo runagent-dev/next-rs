@@ -25,7 +25,8 @@ redis = { version = "1.8.6", default-features = false, features = ["script", "tl
 rustix = { version = "1", features = ["fs", "param", "process"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Without the feature a time can come back one step higher, and what is as new as its news counts as old.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }

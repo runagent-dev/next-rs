@@ -59,3 +59,33 @@ test('CAC-8 answers in any order and in any parts, and none after the end', asyn
   assert.equal(await store.put('e', 1, 1, { value: {} }), false);
   assert.deepEqual(forgotten, ['c', undefined, undefined]);
 });
+
+test('CAC-8 a value that is too long to share is packed and reported once', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'next-rs-store-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, 's');
+  const kinds = [];
+  const server = createServer((socket) => {
+    socket.on('data', (data) => {
+      kinds.push(data[8]);
+      const answer = Buffer.alloc(17);
+      answer.writeUInt32BE(9);
+      data.copy(answer, 4, 4, 8);
+      socket.write(answer);
+    });
+    t.after(() => socket.destroy());
+  }).listen(path);
+  t.after(() => server.close());
+  const errors = t.mock.method(console, 'error', () => {});
+  const store = openStore(path, () => {});
+  let reads = 0;
+  const large = Buffer.alloc(65 * 1024 * 1024);
+  const entry = { get value() { reads++; return { html: '', body: large }; } };
+  // Each visit asks to share what Redis does not have.
+  for (let visit = 0; visit < 3; visit++) assert.equal(await store.put('page:/large', 1, 60, entry), false);
+  assert.deepEqual([kinds, reads, errors.mock.callCount()], [[3], 1, 1]);
+  // A later version is another one, and so is the same one when the app wanted it to be new.
+  await store.put('page:/large', 2, 60, entry);
+  await store.put('page:/large', 2, 60, entry, true);
+  assert.deepEqual(kinds, [3, 3, 4]);
+});

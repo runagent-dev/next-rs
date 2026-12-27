@@ -82,10 +82,13 @@ When a server cannot make a new version of a page, it keeps the old one for some
 itself. The others do not get it.
 
 Limits: an entry of more than 64 MiB is not shared, and the names of all revalidated tags stay for as long as a server
-of the build runs. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
+of the build runs, and so do those of the Pages Router pages that a server made while Redis was away. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
 (NTP), as with every shared cache of Next.js: its entries and its tags have the times of the machines that made them.
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
 is not shared.
+
+A page that was not found during the build, was published, and is not found again with a timer of 3 to 30 seconds is made
+on each visit when Redis lost it: such a 404 looks like one that Next.js keeps because the app failed. The answer is right.
 
 A clock that jumps while the server runs, as in a virtual machine that was paused, has the same effect as clocks that do
 not agree: Next.js in the worker keeps the time of its start.

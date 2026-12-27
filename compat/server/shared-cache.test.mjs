@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -249,6 +250,54 @@ describe('the extra redis', { concurrency: 3 }, () => {
     });
   }
 
+  test('CAC-8 a break of Redis for one server only leaves no old page on the others', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({}).prepare(dir);
+        mkdirSync(join(dir, 'pages/late'), { recursive: true });
+        writeFileSync(join(dir, 'pages/late/[id].jsx'), "export const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = () => ({ props: { made: Date.now() } });\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n");
+        writeFileSync(join(dir, 'pages/api/late.js'), "export default async (req, res) => {\n  await res.revalidate('/late/1');\n  res.end('done');\n};\n");
+      },
+    });
+    const store = await redis(t);
+    // The way of the first server to Redis. The other one never notices anything.
+    const way = join(mkdtempSync(join(tmpdir(), 'next-rs-test-')), 'way.sock');
+    t.after(() => rmSync(join(way, '..'), { recursive: true, force: true }));
+    const open = new Set();
+    let isBroken = false;
+    const between = createServer((socket) => {
+      if (isBroken) return socket.destroy();
+      const other = connect(store.socket);
+      for (const [from, to] of [[socket, other], [other, socket]]) {
+        open.add(from);
+        from.on('error', () => {}).on('close', () => (open.delete(from), to.destroy())).pipe(to);
+      }
+    });
+    await new Promise((resolve) => between.listen(way, resolve));
+    t.after(() => (between.close(), open.forEach((socket) => socket.destroy())));
+    const [a, b] = await Promise.all([way, store.socket].map((socket, n) => nextRs(copy(t, nextRs, app, n), withRedis({ socket }))));
+    // One page of the build, and one that came later.
+    const paths = [['/made', '/api/made'], ['/late/1', '/api/late']];
+    const old = {};
+    for (const [path, renew] of paths) {
+      // So the worker of each server has a copy, also of the page that Rust sends.
+      assert.equal((await fetchRaw(a, renew)).status, 200);
+      old[path] = await shown(a, path);
+      for (const end = Date.now() + 10_000; (await shown(b, path)) !== old[path]; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, `${path}: not shared`);
+    }
+    isBroken = true;
+    for (const socket of open) socket.destroy();
+    for (const end = Date.now() + 10_000; !/Redis does not work/.test(a.log); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, a.log);
+    for (const [path, renew] of paths) {
+      assert.equal((await fetchRaw(a, renew)).status, 200);
+      assert.equal(await shown(b, path), old[path]);
+    }
+    isBroken = false;
+    // Nobody visits the first server.
+    for (const [path] of paths) await changed(b, path, old[path], `${path}: the old page stays`);
+    assert.doesNotMatch(b.log, /Redis/);
+  });
+
   test('CAC-8 the 404 of the build does not replace a page that somebody published', { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', draft);
     const store = await redis(t);
@@ -398,9 +447,12 @@ describe('the extra redis', { concurrency: 3 }, () => {
     const now = await shown(good, '/late/1');
     assert.notEqual(now, old);
     await store.start();
-    for (const end = Date.now() + 30_000; (await shown(broken, '/late/1')) !== now; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    // It hears that its version is old. Then it gets that of the other one or makes a newer one, which both show.
+    for (const end = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      const [one, two] = [await shown(broken, '/late/1'), await shown(good, '/late/1')];
+      assert.ok(time(two) >= time(now), 'an older page is back');
+      if (time(one) >= time(now) && one === two) break;
       assert.ok(Date.now() < end, 'the other server is still old');
-      await shown(good, '/late/1');
     }
   });
 
@@ -808,6 +860,72 @@ test('CAC-6 the memory of the worker keeps pages up to its limit', { skip }, asy
     return (await shown(server, '/big/0')) === first;
   }));
   assert.deepEqual([small, large], [false, true]);
+});
+
+test('CAC-3 `unstable_cache` works in an API route, also before any page and after a revalidation', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      writeFileSync(join(dir, 'pages/api/cached.js'), "import { unstable_cache } from 'next/cache';\nconst read = unstable_cache(async (id) => Date.now(), ['cached'], { revalidate: 3600 });\nexport default async (req, res) => res.end(`page=${await read(req.query.id)};`);\n");
+    },
+  });
+  await Promise.all([nextStart, nextRs].map(async (start) => {
+    const server = await start(copy(t, start, app, 'api'));
+    /** Next.js answers before it stores the value, so the second visit can be too early. */
+    const isKept = async (id) => {
+      for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+        const [one, two] = [await shown(server, `/api/cached?id=${id}`), await shown(server, `/api/cached?id=${id}`)];
+        if (one === two) return;
+        assert.ok(Date.now() < end, `${start.name} ${id}: each request makes the value again`);
+      }
+    };
+    await isKept('first');
+    await refreshMade(server);
+    await isKept('second');
+  }));
+});
+
+test('OBS-2 the app caches as before after `cache explain`', { skip }, async (t) => {
+  // `unstable_cache` in an API route uses the cache of the last page (`globalThis.__incrementalCache`).
+  const cached = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      writeFileSync(join(dir, 'pages/api/cached.js'), "import { unstable_cache } from 'next/cache';\nconst read = unstable_cache(async (id) => Date.now(), ['cached'], { revalidate: 3600 });\nexport default async (req, res) => res.end(`page=${await read(req.query.id)};`);\n");
+    },
+  });
+  // A handler can be the same object for all requests.
+  const single = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      writeFileSync(join(dir, 'next.config.mjs'), "import { fileURLToPath } from 'node:url';\nexport default { cacheMaxMemorySize: 0, cacheHandler: fileURLToPath(new URL('./single.mjs', import.meta.url)) };\n");
+      writeFileSync(join(dir, 'single.mjs'), 'const entries = new Map();\nconst handler = {\n  get: async (key) => entries.get(key) ?? null,\n  set: async (key, value) => void entries.set(key, { value, lastModified: Date.now() }),\n  revalidateTag: async () => {},\n  resetRequestCache() {},\n};\nexport default class {\n  constructor() {\n    return handler;\n  }\n}\n');
+      writeFileSync(join(dir, 'app/timed/page.jsx'), 'export const revalidate = 1;\nexport default () => <p>{`page=${Date.now()};`}</p>;\n');
+    },
+  });
+  const server = await nextRsServe([
+    { name: 'cached', build: join(copy(t, nextRs, cached, 'ask'), '.next-rs'), hosts: ['cached.test'] },
+    { name: 'single', build: join(copy(t, nextRs, single, 'ask'), '.next-rs'), hosts: ['single.test'] },
+  ]);
+  const explain = async (url) => JSON.parse((await promisify(execFile)(binary, ['cache', 'explain', url, '--json', '-c', join(server.folder, 'next-rs.toml')])).stdout);
+  const see = async (host, path) => /page=\d+/.exec((await fetchRaw(server, path, { headers: { host } })).body.replaceAll('<!-- -->', ''))?.[0];
+
+  await fetchRaw(server, '/api/made', { headers: { host: 'cached.test' } });
+  assert.match((await see('cached.test', '/api/cached?id=1')) ?? server.log, /^page=/);
+  await explain('http://cached.test/made');
+  // Next.js answers before it stores the value.
+  for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    const [one, two] = [await see('cached.test', '/api/cached?id=2'), await see('cached.test', '/api/cached?id=2')];
+    if (one === two) break;
+    assert.ok(Date.now() < end, 'each request makes the value again');
+  }
+
+  const old = await see('single.test', '/timed');
+  await explain('http://single.test/timed');
+  for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 100))) {
+    const now = await see('single.test', '/timed');
+    if (now !== old) break;
+    assert.ok(Date.now() < end, 'the page stays old');
+  }
 });
 
 test('OBS-2 `cache explain` says what the next visit gets, and why, and changes nothing', { skip }, async (t) => {

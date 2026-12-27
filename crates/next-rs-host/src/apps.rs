@@ -25,7 +25,7 @@ use crate::limit::{self, Folders};
 use crate::proxy::Proxy;
 use crate::server::{App, Options};
 use crate::service::{self, Revalidated, Service, Settings, closing, plain};
-use crate::shared::{Shared, What};
+use crate::shared::{Shared, What, path_of};
 
 /// One app, with everything that is only its own.
 pub struct Site {
@@ -138,8 +138,10 @@ impl Site {
                     supervisor.hear(&change);
                     note(&tag.tag);
                 }
-                What::Page(path) => {
-                    if let Some(name) = pages.get(&*service::readable(path)) {
+                What::Page(_) => {
+                    let key = what.field();
+                    let path = path_of(&key).map(service::readable);
+                    if let Some(name) = path.and_then(|path| pages.get(&*path)) {
                         service.replaced(name);
                     }
                 }

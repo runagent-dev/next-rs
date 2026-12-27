@@ -25,7 +25,7 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, earlierMeta, etagOf, explainCache, limitMemory, prepare, properError, purgeTags, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
+import { addTags, apiCache, earlierMeta, etagOf, explainCache, limitMemory, prepare, properError, purgeTags, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
 import { openStore } from './store.mjs';
 
 const PROTOCOL = 5;
@@ -300,8 +300,12 @@ async function answerMiddleware(path, req, res, { initProtocol, initURL }, autho
 /** What the server says about each request. A second handler, for an error page, needs it too. */
 const metas = new WeakMap();
 
+const apiRoutes = new Set(Object.values(manifest.outputs).filter(({ kind }) => kind === 'pagesApi').map(({ run }) => run));
+let prepareApi;
+
 async function invoke(file, req, res, meta) {
   const handler = await load(file);
+  if (apiRoutes.has(file)) await (prepareApi ??= apiCache(require, projectDir, manifest.distDir))(req);
   await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
 }
 

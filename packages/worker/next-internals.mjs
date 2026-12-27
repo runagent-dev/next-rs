@@ -422,6 +422,22 @@ export function explainCache(require, routeModule, req, tell) {
     return new Promise(() => {});
   };
 }
+/**
+ * Makes the cache that `unstable_cache` uses in an API route. `next start` makes one for each request
+ * (`handleRequestImpl` in server/base-server.ts); pages and routes of the app folder make their own. With that of an
+ * earlier request, one of `res.revalidate()` would find nothing (`isOnDemandRevalidate`).
+ */
+export function apiCache(require, projectDir, distDir) {
+  const { RouteModule } = require('next/dist/server/route-modules/route-module.js');
+  const { config } = require(join(projectDir, distDir, 'required-server-files.json'));
+  const prerenderManifest = require(join(projectDir, distDir, 'prerender-manifest.json'));
+  const routeModule = new RouteModule({ definition: { kind: 'PAGES_API', page: '/api', pathname: '/api' }, userland: {}, distDir, relativeProjectDir: '.' });
+  return async ({ headers }) => {
+    const cache = await routeModule.getIncrementalCache({ headers: { ...headers } }, config, prerenderManifest.preview, prerenderManifest, false);
+    cache.resetRequestCache();
+  };
+}
+
 /** `revalidateTags` in server/revalidation-utils.ts, for the cache handlers of the app. */
 export async function purgeTags(require, routeModule, distDir, tags) {
   const { config } = require(join(distDir, 'required-server-files.json'));
@@ -439,20 +455,25 @@ const questions = new WeakMap();
 async function lookUp(require, routeModule, { req, nextConfig, cacheKey, isFallback, previewProps, prerenderManifest, isRoutePPREnabled, isMinimalMode }) {
   if (!cacheKey) return { result: 'none' };
   const { tagsManifest } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js');
+  // `unstable_cache` in an API route uses the last one that this makes, so it must not get ours.
+  const last = globalThis.__incrementalCache;
   const cache = await routeModule.getIncrementalCache(req, nextConfig, previewProps, prerenderManifest, isMinimalMode);
-  // Both are only of this request. The entry has the time that `IncrementalCache.get` keeps to itself.
+  if (globalThis.__incrementalCache === cache) globalThis.__incrementalCache = last;
   const handler = cache.cacheHandler;
   let raw, key;
   if (handler) {
-    onlyAsking.add(handler);
-    const { get } = handler;
-    handler.get = async function (...args) {
-      key = args[0];
-      raw = await get.apply(this, args);
-      return raw;
+    // One of the app can be the same object for all requests, so it stays as it is.
+    if (locals.has(handler)) onlyAsking.add(handler);
+    cache.cacheHandler = {
+      // The entry has the time that `IncrementalCache.get` keeps to itself.
+      async get(...args) {
+        key = args[0];
+        raw = await handler.get(...args);
+        return raw;
+      },
+      // `IncrementalCache.get` stores what it finds in `notFoundRoutes`.
+      async set() {},
     };
-    // `IncrementalCache.get` stores what it finds in `notFoundRoutes`.
-    handler.set = async () => {};
   }
   const context = routeModule.getResponseCache(req).getCacheContext(isRoutePPREnabled, isFallback);
   const entry = await cache.get(cacheKey, context);

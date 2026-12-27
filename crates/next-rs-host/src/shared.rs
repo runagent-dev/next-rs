@@ -92,13 +92,13 @@ pub struct News {
 pub enum What {
     /// The app revalidated it.
     Tag(Tag),
-    /// A page that the build made has a newer version. As Next.js calls it: `/index`.
+    /// A page has a newer version, and those that the others have are old: its key, without `page:`.
     Page(String),
 }
 
 impl What {
     /// Its name in `news`.
-    fn field(&self) -> String {
+    pub fn field(&self) -> String {
         match self {
             Self::Tag(tag) => format!("tag:{}", tag.tag),
             Self::Page(path) => format!("page:{path}"),
@@ -162,6 +162,8 @@ struct Known {
 /// Another one for each change of what is in Redis (`pack` in packages/worker/store.mjs, and `News`). A server of
 /// another version must not read it.
 const FORMAT: &[u8] = b"1 ";
+/// How the key of a page of the Pages Router begins. See `path_of`.
+const PAGES_ROUTER: &str = "page:/route-cache/PAGES/";
 
 /// Milliseconds on the way to the other servers, after which a tag is late.
 const LATE: f64 = 1000.0;
@@ -518,9 +520,15 @@ impl Shared {
         if let (What::Tag(tag), true) = (&mut what, is_late) {
             renew(tag, now());
         }
-        known.all.insert(field, news);
+        known.all.insert(field.clone(), news);
         drop(known);
         heard(&what, at);
+        if let What::Page(_) = what {
+            // The one who made it may not have reached Redis, and then no `Message::Entry` came. An error means that
+            // there is no worker.
+            let by = String::new();
+            let _ = self.forget.send(Forget::Key { by, key: field });
+        }
     }
 
     /// Answers one worker at a time, until the task is dropped. `pages` has the pages of the build.
@@ -625,9 +633,9 @@ impl Asker {
     async fn answer(&self, question: &[u8]) -> (Status, f64, Vec<u8>) {
         match Question::read(question) {
             Some(Question::Get { key, than }) => {
-                let replaced = path_of(key).map_or(0.0, |path| {
+                let replaced = key.strip_prefix("page:").map_or(0.0, |page| {
                     let known = self.shared.known();
-                    let news = known.all.get(&What::Page(path.to_owned()).field());
+                    let news = known.all.get(&What::Page(page.to_owned()).field());
                     news.map_or(0.0, |news| news.at)
                 });
                 let (status, value) = self.get(key, than, replaced).await;
@@ -641,9 +649,13 @@ impl Asker {
             }) => {
                 let status = self.put(key, at, age, value).await;
                 // Also when it is not in Redis: the others must not show that of the build any more.
-                let path = path_of(key);
-                if let Some(path) = path.filter(|p| self.pages.contains_key(&*readable(p))) {
-                    self.shared.tell(What::Page(path.to_owned()), at);
+                let is_built =
+                    path_of(key).is_some_and(|path| self.pages.contains_key(&*readable(path)));
+                // Of the others that Redis did not get, only these can be new without a tag that says so
+                // (`res.revalidate()`).
+                let is_lost = status == Status::NoRedis && key.starts_with(PAGES_ROUTER);
+                if let Some(page) = key.strip_prefix("page:").filter(|_| is_built || is_lost) {
+                    self.shared.tell(What::Page(page.to_owned()), at);
                 }
                 (status, 0.0, vec![])
             }
@@ -714,7 +726,7 @@ impl Asker {
 
 /// The path of a page in its key: `page:/route-cache/<kind>/<hash>/$/index` (`getRouteCacheKey` in
 /// `server/lib/route-cache-key.ts`).
-fn path_of(key: &str) -> Option<&str> {
+pub fn path_of(key: &str) -> Option<&str> {
     let (_, path) = key.strip_prefix("page:")?.split_once("/$/")?;
     // With its slash.
     key.get(key.len() - path.len() - 1..)

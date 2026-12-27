@@ -610,6 +610,8 @@ async function write(ctx, out) {
   for (const entry of ['next/dist/server/lib/incremental-cache/file-system-cache.js', 'next/dist/server/lib/cache-handlers/default.js', 'next/dist/server/lib/route-cache-key.js', 'next/dist/shared/lib/i18n/normalize-locale-path.js']) {
     for (const file of await traced(next, entry, repoRoot)) add(file);
   }
+  // For the cache of API routes, whose files do not give their module (`apiCache` there).
+  if (outputs.pagesApi?.length) for (const file of await traced(next, 'next/dist/server/route-modules/route-module.js', repoRoot)) add(file);
   if (outputs.middleware) {
     const entries = ['next/dist/server/web/utils.js', ...(outputs.middleware.runtime === 'edge' ? ['next/dist/server/web/sandbox/index.js'] : [])];
     for (const entry of entries) for (const file of await traced(next, entry, repoRoot)) add(file);

@@ -56,7 +56,10 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
       '/isr/%5Bslug%5D', '/_next/data/BUILD/isr/%5Bslug%5D.json',
       '/index/made', '/_next/data/BUILD/index/made.json', '/_next/data/BUILD/index/index/made.json'];
     const servers = await Promise.all([nextStart(app), nextRs(app)]);
-    await compare(t, app, servers, paths.map((path) => ['GET', path]));
+    // The page first, which its data then finds. At the same time, each server would have its own first one.
+    const isData = (path) => path.startsWith('/_next/data/');
+    await compare(t, app, servers, paths.filter((path) => !isData(path)).map((path) => ['GET', path]));
+    await compare(t, app, servers, paths.filter(isData).map((path) => ['GET', path]));
     // Nothing is left to show. `next start` adds an ETag to the text.
     const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, '/boom?report=1')));
     assert.deepEqual([b.status, b.body, b.headers['content-type'], b.headers['cache-control']], [a.status, a.body, a.headers['content-type'], a.headers['cache-control']]);
@@ -87,9 +90,11 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
       const paths = ['/_next/data/OLD/foo.json', '/_next/data/OLD/a/b.json?x=1', '/_next/data/OLD/index.json', '/_next/data/OLD', '/_next/data/BUILD/foo', '/_next/data/BUILD', '/_next/data/OLD/foo',
         // Reviewed difference: a page of the app folder gets other parameters for data of this build (decision 0005).
         ...(files['app/[...slug]/page.jsx'] ? [] : ['/_next/data/BUILD/foo.json', '/foo'])];
-      await compare(t, app, servers, paths.flatMap((path) => [
-        ['GET', base + path], ['GET', base + path, { 'x-nextjs-data': '1' }], ['POST', base + path],
-      ]));
+      // The first request for a path makes its page (MISS), and the next ones find it (HIT). At the same time,
+      // each server would have its own first one.
+      if (paths.includes('/foo')) await compare(t, app, servers, [['GET', `${base}/foo`]]);
+      await compare(t, app, servers, paths.map((path) => ['GET', base + path]));
+      await compare(t, app, servers, paths.flatMap((path) => [['GET', base + path, { 'x-nextjs-data': '1' }], ['POST', base + path]]));
     });
   }
 

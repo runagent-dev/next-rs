@@ -5,5 +5,6 @@ pub mod control;
 mod manifest;
 
 pub use manifest::{
-    ImagePattern, ImageSettings, Kind, Manifest, ManifestError, Output, Prerender, SCHEMA_VERSION,
+    ErrorPage, ImagePattern, ImageSettings, Kind, Manifest, ManifestError, Middleware, Output,
+    Prerender, SCHEMA_VERSION,
 };

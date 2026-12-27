@@ -435,6 +435,8 @@ Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 
 **Stop rule:** if PERF-1 misses 50% of baseline after one focused optimization pass, stop feature work and ask for a decision.
 
+**Decided on 2026-12-26:** the public demo and the five users wait until the features of version 1.0 are there ([decision](decisions/0005-middleware.md)).
+
 ### Phase 3: Speed and scale
 
 **Decided on 2026-12-25:** images (CAC-7, SEC-7) move ahead of Phase 2 ([decision](decisions/0003-image-optimizer.md)).
@@ -446,6 +448,8 @@ Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 - [ ] PERF-4, PERF-5, PERF-10 and PERF-11 meet their required values.
 
 ### Phase 4: Full compatibility
+
+**Decided on 2026-12-26:** RTE-6 moves ahead of Phase 3, because 17 of 24 real apps have middleware ([decision](decisions/0005-middleware.md)).
 
 **Build:** middleware, Partial Prerendering, Cache Components, Edge outputs and the remaining routing features.
 

@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 /** Increase it when an older server cannot read the manifest (BLD-4). */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /** As `handleNextImageRequest`: only with the default loader. */
 const usesOptimizer = ({ images }) => !images.unoptimized && images.loader === 'default';
@@ -47,7 +47,7 @@ export function imageSettings({ images, experimental = {} }, manifest) {
 }
 
 /** What next-rs cannot run yet, as "<name>: <reason>". Refused by name, never skipped (BLD-3). */
-export function unsupported({ outputs, config, routing }) {
+export function unsupported({ outputs, config = {} }) {
   const found = new Set();
   const functions = [...outputs.pages, ...outputs.pagesApi, ...outputs.appPages, ...outputs.appRoutes];
   for (const o of functions) {
@@ -56,15 +56,27 @@ export function unsupported({ outputs, config, routing }) {
     else found.add(`${o.pathname}: uses the Edge runtime`);
   }
   // Without it, a login check in middleware would be skipped.
-  if (outputs.middleware) found.add(`${outputs.middleware.sourcePage ?? 'middleware'}: is middleware (proxy.ts), planned for Phase 4`);
-  for (const phase of ['beforeFiles', 'afterFiles', 'fallback']) {
-    for (const route of routing[phase]) {
-      if (/^https?:/.test(route.destination ?? '')) found.add(`next.config rewrite ${route.source}: goes to another server, planned for Phase 4`);
-    }
+  if (outputs.middleware?.runtime === 'go') found.add('proxy.go: is middleware in Go');
+  // With `i18n`, a page of the Pages Router has an address in each language, and the app folder can have a page
+  // there too. `next start` chooses by how the client wrote the address. We know one page for each.
+  const { locales = [], defaultLocale, domains = [] } = config.i18n ?? {};
+  const defaults = new Set([defaultLocale, ...(domains ?? []).map((domain) => domain.defaultLocale)]);
+  const appIds = new Set([...outputs.appPages, ...outputs.appRoutes].map((o) => o.id));
+  const [ofApp, ofPages] = [true, false].map((isApp) => (outputs.prerenders ?? []).filter((o) => appIds.has(o.parentOutputId) === isApp));
+  const pages = [...outputs.pages, ...outputs.pagesApi, ...ofPages, ...(outputs.staticFiles ?? []).filter((o) => o.filePath.endsWith('.html'))].map((o) => o.pathname);
+  const base = config.basePath ?? '';
+  const inside = (path) => path.slice(base.length);
+  // What the build made in a language has it in the address already. The default one can be left out.
+  const localized = new Set(pages.flatMap((path) => {
+    const [, first, rest] = /^\/([^/]*)(.*)$/.exec(inside(path)) ?? [];
+    if (locales.includes(first)) return defaults.has(first) ? [path, `${base}${rest || '/'}`] : [path];
+    return [path, ...locales.map((locale) => `${base}/${locale}${inside(path) === '/' ? '' : inside(path)}`)];
+  }));
+  const appPaths = [...outputs.appPages, ...outputs.appRoutes, ...ofApp].map((o) => o.pathname);
+  for (const path of appPaths) {
+    const isError = /^\/(404|500|_error|_not-found)$/.test(inside(path).replace(/^\/([^/]+)(?=\/)/, (first, name) => (locales.includes(name) ? '' : first)));
+    if (locales.length > 0 && !isError && localized.has(path)) found.add(`${path}: is a page of the app folder and, with i18n, of the pages folder`);
   }
-  // Its pages have no address of their own, only rewrites lead to them.
-  if (config.useFileSystemPublicRoutes === false) found.add('next.config useFileSystemPublicRoutes: false: hides pages from their own address, not supported yet');
-  if (config.i18n) found.add('next.config i18n: planned for Phase 4');
   return [...found].sort();
 }
 
@@ -80,40 +92,42 @@ function assetPath(prefix = '') {
 /**
  * `next start` names what a condition without a value finds after the letters of its key
  * (`getSafeParamName`). The build uses the whole key, which then is no name for a parameter.
+ * The rule for the build with those names, or `undefined` when it has none.
  */
-function safeNames(route) {
-  if (route.destination === undefined || !route.has) return route;
-  const [path, query = ''] = route.destination.split('?');
-  const names = new Set();
-  const pairs = query.split('&').filter(Boolean).flatMap((pair) => {
-    // The key as the app wrote it. The condition has the name of a header in small letters.
-    const [, key] = /^([^=]+)=(?:\$|%24)\1$/.exec(pair) ?? [];
-    const found = key && route.has.find((c) => !c.value && c.key && encodeURIComponent(c.key) === (c.type === 'header' ? key.toLowerCase() : key));
-    const name = found && found.key.replace(/[^a-zA-Z]/g, '');
-    if (!found || name === key) {
-      names.add(pair.split('=')[0]);
-      return [pair];
-    }
-    if (!name || names.has(name)) return [];
-    names.add(name);
-    return [`${name}=$${name}`];
+function withNames(rule) {
+  if (!rule.has?.some((c) => !c.value && c.key)) return undefined;
+  const has = rule.has.flatMap((c) => {
+    if (c.value || !c.key) return [c];
+    const key = (c.type === 'header' ? c.key.toLowerCase() : c.key).replace(/[^a-zA-Z]/g, '');
+    return key ? [{ ...c, key }] : [];
   });
-  return { ...route, destination: pairs.length > 0 ? `${path}?${pairs.join('&')}` : path };
+  return { ...rule, has };
 }
 
 /**
  * The rules as `next start` applies them.
  *
- * - Its own rules, such as the one for a trailing slash, come before those of the app.
+ * - Its own redirects, such as the one for a trailing slash, come before those of the app, and after all headers.
  * - The build lets dynamic routes end in `.rsc`, for hosts that ask for RSC data by name. In
  *   `next start` that is part of the parameter.
  * - Of a rewrite, the build keeps no difference between the query of the author and the parameters
  *   that it adds from the source (`convertRewrites`).
+ * - The build adds them when the path of the destination has no parameter, and `next start` when it has none
+ *   that the request has (`prepareDestination`). So `/a/:id/:path*` to `/b/:path*` adds `id` for `/a/1`.
+ * - The build keeps one header of a name, so only the last cookie of a rule. `next start` sends them all.
  * - Redirects do not apply to `/_next` (`buildCustomRoute` in server/lib/router-utils/filesystem.ts).
+ * - With `i18n`, the build puts a locale before every dynamic route, whatever it is, and before those of
+ *   the app folder (`appRoutes`), which have none.
  */
-export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false } = {}) {
+export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [], convert, redirects = [], headers = [] } = {}) {
   const suffix = /\((\\\.rsc\|\\\.segments\/\.\+\\\.segment\\\.rsc)(\|?)\)/;
-  const dynamicRoutes = routing.dynamicRoutes.flatMap((route) => {
+  const anyLocale = '(?<nextLocale>[^/]{1,})';
+  const withLocale = (route) => {
+    if (!i18n) return route;
+    if (appRoutes.includes(route.source)) return { ...route, sourceRegex: route.sourceRegex.replace(`[/]?${anyLocale}`, ''), destination: route.destination.replace('/$nextLocale', '') };
+    return { ...route, sourceRegex: route.sourceRegex.replace(anyLocale, `(?<nextLocale>${i18n.locales.map((l) => l.replace(/[^\w-]/g, '\\$&')).join('|')})`) };
+  };
+  const dynamicRoutes = routing.dynamicRoutes.map(withLocale).flatMap((route) => {
     const found = suffix.exec(route.sourceRegex);
     if (!found) return /\.segment\.rsc/.test(route.destination ?? '') ? [] : [route];
     // Only for RSC data.
@@ -121,22 +135,76 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     return [{ ...route, sourceRegex: route.sourceRegex.replace(found[0], ''), destination: route.destination.replace(/\$\d+(?=\?|$)/, '') }];
   });
   const assets = `${basePath}/_next`.replaceAll('/', '\\/');
+  const orderOf = ({ status, priority }) => (status === undefined ? 0 : priority ? 1 : 2);
   const isRedirect = (route) => route.status >= 300 && route.status < 400 && !route.priority;
-  const beforeMiddleware = routing.beforeMiddleware.map(safeNames).map((route) => (
+  /** The parameters that a text of next.config has as one value: `:tag`, and not `:tag*` or `:tag+`. */
+  const singleIn = (text) => [...text.matchAll(/:([a-z_]\w*)(?:\([^)]*\))?(?![\w*+(])/gi)].map(([, name]) => name);
+  /** Only a condition on the query can find several values for a parameter. */
+  const withSingle = (route, text) => {
+    const found = (route.has ?? []).filter((c) => c.type === 'query' && !c.value).map((c) => c.key.replace(/[^a-zA-Z]/g, ''));
+    const single = [...new Set(singleIn(text))].filter((name) => found.includes(name));
+    return single.length > 0 ? { ...route, single } : route;
+  };
+  const isCookie = ({ key }) => key.toLowerCase() === 'set-cookie';
+  // The build converts them one by one, first the headers (`onBuildComplete` in build/adapter/build-complete.ts).
+  const written = [...headers, ...redirects];
+  const asWritten = (route, at) => {
+    const rule = written[at];
+    if (rule?.source !== route.source || rule.internal) return route;
+    const named = withNames(rule) ?? rule;
+    if (rule.destination !== undefined) return withSingle({ ...route, headers: convert.convertRedirects([named], 307)[0].headers }, rule.destination);
+    const headersOf = (all) => convert.convertHeaders([{ ...named, headers: all }])[0].headers;
+    const cookies = rule.headers.filter(isCookie);
+    const several = cookies.length > 1 && { cookies: cookies.flatMap((cookie) => Object.values(headersOf([cookie]))) };
+    const own = { ...route, headers: headersOf(several ? rule.headers.filter((header) => !isCookie(header)) : rule.headers), ...several };
+    return withSingle(own, rule.headers.map(({ key, value }) => `${key} ${value}`).join(' '));
+  };
+  const beforeMiddleware = routing.beforeMiddleware.map(asWritten).map((route) => (
     isRedirect(route) ? { ...route, sourceRegex: route.sourceRegex.replace('^', `^(?!${assets})`) } : route
   ));
-  const withQuery = (phase) => routing[phase].map(safeNames).map((route) => {
-    const written = rewrites[phase]?.find((r) => r.source === route.source && !r.internal)?.destination;
-    if (written === undefined) return route;
+  // A rule for all locales. The locale is no parameter of the app (`prepareDestination`).
+  const keepsLocale = (route) => {
+    if (!i18n || !route.source?.includes('/:nextInternalLocale(') || !route.destination) return route;
+    const destination = route.destination.replace(/([?&])nextInternalLocale=(\$|%24)\w+(&|$)/, (_, before, __, after) => (after ? before : ''));
+    return { ...route, destination, ...(new RegExp(`^${basePath}/\\$1(?=[/?]|$)`).test(destination) && { keepsLocale: true }) };
+  };
+  const namesOf = (pairs) => pairs.map((pair) => decodeURIComponent(pair.split('=')[0]));
+  const destinationOf = (rule) => convert.convertRewrites([rule], ['nextInternalLocale'])[0].dest;
+  /** What goes into the query when the request has none of the parameters in the path (`groups`). */
+  const whenAbsent = (route, rule, isList) => {
+    const locale = route.source.includes('/:nextInternalLocale(') ? '1' : undefined;
+    const groups = [...route.destination.split('?')[0].matchAll(/\$(\w+)/g)].map(([, name]) => name).filter((name) => name !== locale);
+    // The value of a condition is always there.
+    if (!/[*?]/.test(route.source) || groups.length === 0 || groups.some((name) => !/^\d+$/.test(name))) return undefined;
+    const dest = destinationOf({ ...(withNames(rule) ?? rule), destination: '/' });
+    const own = new Set(new URLSearchParams(rule.destination.split('?')[1]).keys());
+    const pairs = (dest.split('?')[1] ?? '').split('&').filter(Boolean);
+    // The locale is no parameter of the app.
+    own.add('nextInternalLocale');
+    const more = pairs.filter((pair) => !own.has(namesOf([pair])[0]) && !groups.includes(/^[^=]*=(?:\$|%24)(\d+)$/.exec(pair)?.[1]));
+    if (more.length === 0) return undefined;
+    return { groups, query: more.join('&'), added: namesOf(more), lists: namesOf(more).filter(isList) };
+  };
+  const withQuery = (phase) => routing[phase].map((built, at) => {
+    // The build converts them one by one (`buildRewriteItem`), and two can have the same source.
+    const rule = rewrites[phase]?.[at];
+    if (rule?.source !== built.source || rule.internal) return keepsLocale(built);
+    const named = withNames(rule);
+    const route = keepsLocale(named ? { ...built, destination: destinationOf(named) } : built);
+    const written = rule.destination;
     const ownQuery = [...new URLSearchParams(written.split('?')[1])].length;
-    const added = (route.destination.split('?')[1] ?? '').split('&').slice(ownQuery).map((pair) => decodeURIComponent(pair.split('=')[0]));
+    const added = namesOf((route.destination.split('?')[1] ?? '').split('&').slice(ownQuery));
     const isList = (name) => new RegExp(`:${name}(\\(.*\\))?[*+]`).test(route.source);
-    return { ...route, ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)) };
+    return { ...withSingle(route, written), ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)), whenAbsent: whenAbsent(route, rule, isList) };
   });
   return {
     ...routing,
+    // With middleware, `next start` knows the data of a page under the address of the page
+    // (`middleware_next_data` in resolve-routes.ts), also without a pages folder.
+    // Without it, a page has no data under an address without a locale (`handleNextDataRequest`).
+    ...((routing.middlewareMatchers?.length > 0 || i18n) && { shouldNormalizeNextData: routing.middlewareMatchers?.length > 0 }),
     ...(caseSensitive && { caseSensitive }),
-    beforeMiddleware: beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)),
+    beforeMiddleware: beforeMiddleware.toSorted((a, b) => orderOf(a) - orderOf(b)),
     beforeFiles: withQuery('beforeFiles'),
     afterFiles: withQuery('afterFiles'),
     fallback: withQuery('fallback'),
@@ -144,6 +212,24 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     // knows which headers are those of the app, which win.
     ...(routing.onMatch && { onMatch: routing.onMatch.filter((route) => route.source || !/_next\/static/.test(route.sourceRegex)) }),
     dynamicRoutes,
+  };
+}
+
+/** Middleware: what the server and the worker need to run it (`runMiddleware` in server/next-server.ts). */
+function middlewareOf({ outputs, config, distDir }, { add }) {
+  const { middleware } = outputs;
+  if (!middleware) return undefined;
+  const isEdge = middleware.runtime === 'edge';
+  for (const file of Object.values({ ...middleware.assets, ...middleware.wasmAssets })) add(file);
+  if (isEdge) add(join(distDir, 'server/middleware-manifest.json'));
+  return {
+    run: add(middleware.filePath),
+    runtime: middleware.runtime,
+    // `DEFAULT_BODY_CLONE_SIZE_LIMIT` in server/body-streams.ts
+    bodyLimit: config.experimental?.proxyClientMaxBodySize ?? 10 * 1024 * 1024,
+    skipUrlNormalize: Boolean(config.skipProxyUrlNormalize),
+    nextConfig: { basePath: config.basePath, i18n: config.i18n ?? undefined, trailingSlash: config.trailingSlash, experimental: config.experimental },
+    assetToken: config.supportsImmutableAssets ? '' : config.deploymentId,
   };
 }
 
@@ -203,7 +289,14 @@ export function rootOf({ repoRoot, config }) {
   return root;
 }
 
-function write(ctx, out) {
+/** The files of Next.js that load when `entry` does, which the build does not name for an adapter. */
+async function traced(next, entry, base) {
+  const { nodeFileTrace } = next('next/dist/compiled/@vercel/nft');
+  const { fileList } = await nodeFileTrace([next.resolve(entry)], { base });
+  return [...fileList].map((file) => join(base, file));
+}
+
+async function write(ctx, out) {
   const { outputs, routing, config, projectDir, distDir } = ctx;
   const repoRoot = rootOf(ctx);
   const next = createRequire(join(projectDir, 'package.json'));
@@ -255,6 +348,19 @@ function write(ctx, out) {
     if (page === '/index') return config.basePath || '/';
     return page.startsWith('/index/') && !isDynamic(page) ? config.basePath + page.slice('/index'.length) : pathname;
   };
+  // `i18n` of next.config: the build names a page of the Pages Router for each locale.
+  const locales = config.i18n?.locales ?? [];
+  const pageOfData = (pathname) => {
+    const [, page] = pathname.startsWith(dataPrefix) ? /^[^/]+(\/.*)\.json$/.exec(pathname.slice(dataPrefix.length)) ?? [] : [];
+    return page ?? pathname.slice(config.basePath.length);
+  };
+  const localeOf = (pathname) => locales.find((locale) => locale === pageOfData(pathname).split('/')[1]);
+  const withLocale = (pathname, locale) => {
+    if (!locale) return pathname;
+    const page = pathname.slice(config.basePath.length);
+    return `${config.basePath}/${locale}${page === '/' ? '' : page}`;
+  };
+  const withoutLocale = (pathname) => (localeOf(pathname) ? `${config.basePath}${pathname.slice(config.basePath.length).replace(/^\/[^/]+/, '')}` : pathname);
   const kinds = { pages: 'pages', pagesApi: 'pagesApi', appPages: 'appPage', appRoutes: 'appRoute' };
   for (const [kind, o] of Object.keys(kinds).flatMap((list) => outputs[list].map((o) => [kinds[list], o]))) {
     for (const file of Object.values(o.assets)) add(file);
@@ -262,7 +368,11 @@ function write(ctx, out) {
     const pathname = kind === 'pages' ? pagePath(o.pathname) : o.pathname;
     byId.set(o.id, { ...output, pathname });
     // The worker knows from its headers that a request wants RSC data.
-    if (!isData(o)) result[pathname] = output;
+    if (isData(o)) continue;
+    // Every address of the Pages Router has a locale, also when the client gave none. The build gives API
+    // routes none, and names every page once more without.
+    if (kind === 'pagesApi' && locales.length > 0) for (const locale of locales) result[withLocale(pathname, locale)] = output;
+    else if (kind !== 'pages' || locales.length === 0 || localeOf(pathname)) result[pathname] = output;
   }
   // The old `static` folder still works, and its files come first (`filesystem.ts`).
   const publicFiles = [['public', ''], ['static', '/static']].flatMap(([dir, at]) => walk(join(projectDir, dir)).map((file) => [join(projectDir, dir, file), `${at}/${file}`]));
@@ -278,7 +388,7 @@ function write(ctx, out) {
   const pagesManifest = existsSync(join(distDir, 'server/pages-manifest.json')) ? readJson(join(distDir, 'server/pages-manifest.json')) : {};
   // An app without a pages folder has only error pages in it, which are not its own.
   const hasPages = '/_error' in pagesManifest || '/_app' in pagesManifest;
-  const ownErrorPage = hasPages && '/500' in pagesManifest;
+  const ownErrorPage = hasPages && ('/500' in pagesManifest || locales.some((locale) => `/${locale}/500` in pagesManifest));
   const errorPath = `${config.basePath}/500`;
   // The app folder can have a page or a handler at `/404` or `/500`. Without a pages folder, everything
   // else there is the page for "not found", also when a dynamic route has such a path. With one, the
@@ -289,14 +399,22 @@ function write(ctx, out) {
   const isHidden = (pathname) => statusPaths.some((path, i) => !ownStatus.includes(path) && (!hasPages || (i === 0 && file404)) && (pathname === path || pathname === `${path}.rsc` || pathname.startsWith(`${path}.segments/`)));
   // A page without data: `next start` sends it as a page, not as a file.
   const pageOf = (file, status) => ({ type: 'prerender', kind: 'pages', readOnly: true, bypassFor: [], page: { file: add(file), status, headers: { 'content-type': ['text/html; charset=utf-8'] }, etag: pageEtag(file) } });
-  // The build does not name it when a dynamic route has the path too.
-  if (hasPages && file404 && !ownStatus.includes(statusPaths[0])) result[statusPaths[0]] = pageOf(file404, 404);
+  // The page for 404 as a file, one for each language. The build does not name it when a dynamic route has
+  // the path too. Next to an app folder it is a copy of the page there, also when the app has `pages/404`.
+  const files404 = new Set();
+  for (const locale of locales.length > 0 ? locales : [undefined]) {
+    const file = pagesManifest[locale ? `/${locale}/404` : '/404'];
+    const at = withLocale(statusPaths[0], locale);
+    if (!hasPages || !file?.endsWith('.html') || ownStatus.includes(at)) continue;
+    result[at] = pageOf(join(distDir, 'server', file), 404);
+    files404.add(at);
+  }
   for (const o of outputs.staticFiles) {
     if (isData(o)) continue; // Says to a host that a page of the Pages Router has no RSC data.
     if (ownStatus.includes(o.pathname)) continue;
     if (o.pathname === errorPath && !ownErrorPage) continue;
     if (/\.html$/.test(o.filePath) && !o.pathname.startsWith(`${config.basePath}/_next/`)) {
-      const status = { [`${config.basePath}/404`]: 404, [errorPath]: 500 }[o.pathname] ?? 200;
+      const status = { [`${config.basePath}/404`]: 404, [errorPath]: 500 }[withoutLocale(o.pathname)] ?? 200;
       result[pagePath(o.pathname)] = pageOf(o.filePath, status);
     } else if (o.filePath.endsWith('.body') && existsSync(o.filePath.replace(/body$/, 'meta'))) {
       // A file of the app folder, such as favicon.ico: `next start` sends it from its cache, as the
@@ -330,8 +448,17 @@ function write(ctx, out) {
   };
   for (const o of outputs.prerenders) {
     const f = o.fallback;
-    const parent = byId.get(o.parentOutputId);
+    const known = byId.get(o.parentOutputId);
+    // The build names the function of all locales.
+    const parent = known?.kind === 'pages' ? { ...known, pathname: withLocale(known.pathname, localeOf(o.pathname)) } : known;
     if (parent === undefined) throw new Error(`next-rs: the prerender ${o.pathname} has no function ${o.parentOutputId}`);
+    if (files404.has(o.pathname)) continue;
+    if (files404.has(parent.pathname)) {
+      // Its data: `next start` has only the file, and sends it with 200 when there are no languages.
+      const page = result[parent.pathname];
+      result[o.pathname] = locales.length > 0 ? page : { ...page, page: { ...page.page, status: 200 } };
+      continue;
+    }
     if ((isDynamic(parent.pathname) || (hasPages && outputs.appPages.length > 0)) && isHidden(o.pathname)) continue;
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
     // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
@@ -353,8 +480,12 @@ function write(ctx, out) {
     if (isStatic && parent.kind === 'appPage' && o.pathname.endsWith('.rsc')) delete headers['cache-control'];
     // Next.js does not send it with a part of a page.
     if (o.pathname.endsWith('.segment.rsc')) delete headers['x-nextjs-stale-time'];
+    // The client router compares it with its own, and loads the page again after a deploy (`pages-handler`,
+    // `app-page-runtime`).
+    const isPageData = o.pathname.startsWith(dataPrefix) && !/^\/(_error|500)$/.test(withoutLocale(parent.pathname).slice(config.basePath.length));
+    if (config.deploymentId && (isPageData || (parent.kind === 'appPage' && o.pathname.endsWith('.rsc')))) headers['x-nextjs-deployment-id'] = [config.deploymentId];
     // No cache keeps a page for errors (`pages-handler`).
-    if (parent.kind === 'pages' && ['/404', '/500'].includes(parent.pathname.slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
+    if (parent.kind === 'pages' && ['/404', '/500'].includes(withoutLocale(parent.pathname).slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
     // The data of a page that says "not found" has its status; a redirect is part of the data
     // (`app-page-runtime`). With Cache Components the data always has 200.
     const status = f?.initialStatus ?? (parent.kind === 'appPage' && !config.cacheComponents && o.config.renderingMode !== 'PARTIALLY_STATIC' && errorStatus(o.pathname));
@@ -390,7 +521,8 @@ function write(ctx, out) {
   // The output for "not found". An App Router app has a function for it, and `/404` is its prerender
   // only when the build could make one.
   const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
-  const [appNotFound, page404, error] = ['/_not-found', '/404', '/_error'].map((p) => config.basePath + p);
+  const ofDefault = (path) => withLocale(config.basePath + path, config.i18n?.defaultLocale);
+  const [appNotFound, page404, error] = [`${config.basePath}/_not-found`, ofDefault('/404'), ofDefault('/_error')];
   // A path `/404` of a dynamic page is not the page for it.
   let notFound = result[appNotFound] ?? (result[page404]?.route ? undefined : result[page404]) ?? result[error];
   // With a timer, or a cache handler of the app, the handler has to look at it.
@@ -410,10 +542,20 @@ function write(ctx, out) {
   }
   // Only the Pages Router has a page for thrown errors. One of the app folder is a page as any other,
   // which a cache may keep.
-  const ownError = result[errorPath]?.kind === 'pages' && ownErrorPage ? result[errorPath] : undefined;
-  // `next start` has no data for this page: it sends the page.
-  const errorData = `${dataPrefix}${ctx.buildId}/500.json`;
-  if (ownError && result[errorData]) result[errorData] = { ...ownError, ...(ownError.page && { page: { ...ownError.page, status: 500 } }) };
+  const ownErrorOf = (locale) => {
+    const page = result[withLocale(errorPath, locale)];
+    if (page?.kind !== 'pages' || !ownErrorPage) return undefined;
+    // `next start` has no data for this page: it sends the page.
+    const errorData = `${dataPrefix}${ctx.buildId}${locale ? `/${locale}` : ''}/500.json`;
+    if (result[errorData]) result[errorData] = { ...page, ...(page.page && { page: { ...page.page, status: 500 } }) };
+    return page;
+  };
+  const ownError = ownErrorOf(config.i18n?.defaultLocale);
+  // The pages for errors in each language. The one for "not found" of the app folder has none.
+  const byLocale = Object.fromEntries(locales.map((locale) => [locale, {
+    notFound: result[appNotFound] ? undefined : result[withLocale(statusPaths[0], locale)] ?? result[withLocale(`${config.basePath}/_error`, locale)],
+    ownError: ownErrorOf(locale),
+  }]));
   // Without a pages folder both addresses show it.
   if (result[appNotFound] && !hasPages) for (const at of [page404, errorPath]) if (!ownStatus.includes(at)) result[at] = notFound;
   if (!notFound) throw new Error('next-rs: the app has no routes');
@@ -435,13 +577,25 @@ function write(ctx, out) {
   mkdirSync(join(out, 'env'), { recursive: true });
   cpSync(realpathSync(env), join(out, 'env/index.cjs'));
 
+  if (outputs.middleware) {
+    const entries = ['next/dist/server/web/utils.js', ...(outputs.middleware.runtime === 'edge' ? ['next/dist/server/web/sandbox/index.js'] : [])];
+    for (const entry of entries) for (const file of await traced(next, entry, repoRoot)) add(file);
+  }
+
+  const written = readJson(join(distDir, 'routes-manifest.json'));
   const manifest = {
     schemaVersion: SCHEMA_VERSION,
     nextVersion: ctx.nextVersion,
     buildId: ctx.buildId,
     basePath: config.basePath,
+    trailingSlash: Boolean(config.trailingSlash),
+    skipsUrlNormalize: Boolean(config.skipProxyUrlNormalize),
+    paramOrigins: config.experimental?.clientParamParsingOrigins ?? [],
+    hidesPages: config.useFileSystemPublicRoutes === false,
     projectDir: posix(relative(repoRoot, projectDir)),
     distDir: posix(relative(projectDir, distDir)),
+    i18n: config.i18n ? { locales, defaultLocale: config.i18n.defaultLocale, detection: config.i18n.localeDetection !== false, assetPrefix: config.assetPrefix?.startsWith('/') ? assetPath(config.assetPrefix) : '', domains: config.i18n.domains ?? [] } : undefined,
+    byLocale: config.i18n ? byLocale : undefined,
     compress: config.compress !== false,
     poweredByHeader: config.poweredByHeader !== false,
     // experimental.validateRSCRequestHeaders, on by default.
@@ -454,7 +608,18 @@ function write(ctx, out) {
     etags: config.generateEtags !== false,
     images: usesOptimizer(config) ? imageSettings(config, readJson(join(distDir, 'images-manifest.json')).images) : undefined,
     previewId,
-    routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites, { basePath: config.basePath, caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes) }),
+    // `proxyRequest` in server/lib/router-utils/proxy-request.ts: with `null` there is no limit.
+    proxyTimeout: config.experimental?.proxyTimeout === null ? undefined : config.experimental?.proxyTimeout || 30_000,
+    middleware: middlewareOf(ctx, { add }),
+    routing: routingRules(routing, written.rewrites, {
+      redirects: written.redirects,
+      headers: written.headers,
+      basePath: config.basePath,
+      caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes),
+      i18n: config.i18n,
+      convert: next('next/dist/compiled/@vercel/routing-utils/superstatic'),
+      appRoutes: [...outputs.appPages, ...outputs.appRoutes].map((o) => o.pathname.slice(config.basePath.length)),
+    }),
     outputs: result,
     data,
   };
@@ -472,7 +637,7 @@ export default {
       throw new Error(`next-rs cannot run this app:\n${refused.map((r) => `  - ${r}`).join('\n')}`);
     }
     mkdirSync(out, { recursive: true });
-    write(ctx, out);
+    await write(ctx, out);
     if (usesOptimizer(ctx.config) && ctx.config.images.customCacheHandler && ctx.config.cacheHandler) {
       console.warn('next-rs: images.customCacheHandler has no effect: the server keeps optimized images on its own disk.');
     }

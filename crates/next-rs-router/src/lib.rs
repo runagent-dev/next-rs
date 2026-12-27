@@ -2,14 +2,20 @@
 //! Next.js publishes for adapters. Each function names the one it follows. The tests compare every
 //! result with the original (`fixtures/router`).
 //!
-//! Not supported yet, and refused by [`Router::new`]: middleware and i18n (RTE-6, Phase 4).
+//! Middleware is not code that a router can run: [`Router::start`] stops where its turn is, and
+//! [`Router::resume`] goes on with its answer. Locales (`locale.rs`) are those of `next start`.
 
 mod conditions;
 mod destination;
+mod locale;
+mod middleware;
 mod next_data;
 mod resolve;
 
-pub use destination::without_repeated_slashes;
+pub use destination::{encode_query, without_repeated_slashes};
+pub use locale::{DomainLocale, I18n, Locale, Owner};
+pub use middleware::Paused;
+pub use resolve::{REWRITTEN_PATH, REWRITTEN_QUERY};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -49,12 +55,21 @@ pub struct Route {
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+    /// The cookies of a rule that sets several. They are not in `headers`, which has one for a name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub has: Vec<Condition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<Condition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// A rule of Next.js itself, such as the one for a slash at the end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority: bool,
+    /// Of a rewrite for all locales: its destination starts with the locale, which is the first group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_locale: bool,
     /// Of a rewrite: how many parameters its author wrote in the destination. The build adds those of
     /// the source behind them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +79,24 @@ pub struct Route {
     pub added: Vec<String>,
     /// Those of them that are lists (`:path*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
+    /// Of a rewrite with parameters in its path: what changes when the request has none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_absent: Option<WhenAbsent>,
+    /// The parameters that the app wrote as one value (`:tag`, not `:tag*`). With several, the request fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single: Vec<String>,
+}
+
+/// The parameters that go into the query of a rewrite when the request has none of those in its path
+/// (`appendParamsToQuery` in `prepareDestination`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WhenAbsent {
+    /// The numbers of the groups in the path.
+    pub groups: Vec<String>,
+    pub query: String,
+    pub added: Vec<String>,
     pub lists: Vec<String>,
 }
 
@@ -103,25 +136,50 @@ pub struct RouterConfig {
     /// - Conditions follow `matchHas` (`shared/lib/router/utils/prepare-destination.ts`).
     #[serde(default)]
     pub like_next_start: bool,
+    /// Addresses of pages end in a slash (`trailingSlash` of next.config).
+    #[serde(default)]
+    pub trailing_slash: bool,
+    /// `skipProxyUrlNormalize` of next.config.
+    #[serde(default)]
+    pub skips_url_normalize: bool,
+    /// `experimental.clientParamParsingOrigins`: patterns of other sites that hear of rewrites.
+    #[serde(default)]
+    pub param_origins: Vec<String>,
     /// The pathnames that are files, by their decoded form.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     /// The prerendered paths of dynamic routes, each with the pathname of its route.
     #[serde(default)]
     pub prerendered: BTreeMap<String, String>,
+    /// The pathnames that only rewrites lead to (`useFileSystemPublicRoutes: false`).
+    #[serde(default)]
+    pub hidden: BTreeSet<String>,
+    /// `i18n` of next.config. Only with `like_next_start`.
+    #[serde(default)]
+    pub i18n: Option<I18n>,
+    /// With `i18n`: the part of the app that each output belongs to. Files have none.
+    #[serde(default)]
+    pub owners: BTreeMap<String, Owner>,
+    /// The path of `assetPrefix`.
+    #[serde(default)]
+    pub asset_prefix: String,
 }
 
 /// Why a build's routing cannot be used.
 #[derive(Debug)]
 pub enum RouterError {
+    /// Without `like_next_start`, nothing asks for the turn of middleware.
     Middleware,
-    BadRegex { source: String, error: String },
+    BadRegex {
+        source: String,
+        error: String,
+    },
 }
 
 impl fmt::Display for RouterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Middleware => f.write_str("middleware and proxy.ts are not supported yet"),
+            Self::Middleware => f.write_str("only a server can run middleware"),
             Self::BadRegex { source, error } => {
                 write!(f, "cannot compile the route pattern {source}: {error}")
             }
@@ -144,6 +202,8 @@ pub struct Target {
     pub route_matches: Option<BTreeMap<String, String>>,
     /// The parameters of the query that are lists, whatever their number of values.
     pub lists: BTreeSet<String>,
+    /// Nothing answers: the page has no such path, and routing ends there. It does not leave this crate.
+    pub(crate) is_unknown: bool,
 }
 
 /// `ResolveRoutesResult`. With no target, redirect, rewrite or status, nothing matched (404).
@@ -156,6 +216,22 @@ pub struct Resolution {
     pub status: Option<u16>,
     /// To add to the response.
     pub headers: HeaderMap,
+    /// The path that no output has, after the rewrites.
+    pub missing: Option<String>,
+    /// The dynamic route of that path, which has pages only for others (`fallback: false`).
+    pub no_fallback: Option<String>,
+    /// The locale of the page, or of the page for "not found".
+    pub locale: Option<Locale>,
+    /// A rule has a place for one value, and the request has several (`safeCompile` throws). It must fail.
+    pub is_refused: bool,
+}
+
+/// Where [`Router::start`] stops.
+#[derive(Debug)]
+pub enum Step {
+    Done(Resolution),
+    /// Middleware must see the request now. Then call [`Router::resume`].
+    Middleware(Paused),
 }
 
 /// The requests that must reach the handler of a prerendered page (`bypassFor` of the build).
@@ -198,15 +274,55 @@ pub struct Router {
     base_path: String,
     pathnames: BTreeSet<String>,
     like_next_start: bool,
+    /// What the address of a home page in another language ends in (`getLocaleRedirect`).
+    home_slash: &'static str,
+    /// `maybeAddTrailingSlash`
+    adds_slash: bool,
     files: BTreeMap<String, String>,
+    hidden: BTreeSet<String>,
     prerendered: BTreeMap<String, String>,
+    i18n: Option<I18n>,
+    owners: BTreeMap<String, Owner>,
+    /// Data behind `assetPrefix`: what the rule of the build for it matches (`load-custom-routes.ts`).
+    asset_data: Option<Regex>,
+    param_origins: Vec<Regex>,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
+    middleware: Vec<Compiled>,
     before_files: Vec<Compiled>,
     after_files: Vec<Compiled>,
     dynamic_routes: Vec<Compiled>,
     on_match: Vec<Compiled>,
     fallback: Vec<Compiled>,
+}
+
+fn compile_all(sources: &[String]) -> Result<Vec<Regex>, RouterError> {
+    let one = |source: &String| {
+        Regex::new(source).map_err(|e| RouterError::BadRegex {
+            source: source.clone(),
+            error: e.to_string(),
+        })
+    };
+    sources.iter().map(one).collect()
+}
+
+fn asset_data(prefix: &str, flags: &str) -> Result<Option<Regex>, RouterError> {
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    let mut source = "^".to_owned();
+    for c in prefix.chars() {
+        if r"\^$.*+?()[]{}|/".contains(c) {
+            source.push('\\');
+        }
+        source.push(c);
+    }
+    source.push_str(r"\/_next\/(data\/.*)$");
+    let regex = Regex::with_flags(&source, flags);
+    regex.map(Some).map_err(|e| RouterError::BadRegex {
+        source,
+        error: e.to_string(),
+    })
 }
 
 impl Router {
@@ -232,7 +348,7 @@ impl Router {
     /// not compile. A route is never dropped in silence.
     pub fn new(config: RouterConfig) -> Result<Self, RouterError> {
         let routes = config.routes;
-        if !routes.middleware_matchers.is_empty() {
+        if !routes.middleware_matchers.is_empty() && !config.like_next_start {
             return Err(RouterError::Middleware);
         }
         let flags = if routes.case_sensitive { "" } else { "i" };
@@ -268,16 +384,37 @@ impl Router {
                 })
                 .collect()
         };
+        let mut middleware = compile(routes.middleware_matchers, "")?;
+        for matcher in &mut middleware {
+            let of = |list: &[Condition]| {
+                let list = list.iter().cloned();
+                list.map(conditions::Compiled::of_middleware).collect()
+            };
+            matcher.has = of(&matcher.route.has);
+            matcher.missing = of(&matcher.route.missing);
+        }
         Ok(Self {
+            middleware,
             build_id: config.build_id,
             base_path: config.base_path,
             pathnames: config.pathnames,
             like_next_start: config.like_next_start,
+            home_slash: if config.trailing_slash { "/" } else { "" },
+            adds_slash: config.trailing_slash && !config.skips_url_normalize,
+            param_origins: compile_all(&config.param_origins)?,
             files: config.files,
+            hidden: config.hidden,
             prerendered: config.prerendered,
+            i18n: config.i18n.filter(|_| config.like_next_start),
+            owners: config.owners,
+            asset_data: asset_data(&config.asset_prefix, flags)?,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware, flags)?,
-            before_files: compile(routes.before_files, flags)?,
+            // `next start` never looks at the case there (`before_files_rewrite` in `filesystem.ts`).
+            before_files: compile(
+                routes.before_files,
+                if config.like_next_start { "i" } else { flags },
+            )?,
             after_files: compile(routes.after_files, flags)?,
             dynamic_routes: compile(routes.dynamic_routes, dynamic_flags)?,
             on_match: compile(routes.on_match, flags)?,

@@ -7,6 +7,9 @@ use serde_json::{Map, Value};
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotText;
 
+/// `INTERCEPTION_ROUTE_MARKERS` in `shared/lib/router/utils/interception-routes.ts`
+const MARKERS: [&str; 4] = ["(..)(..)", "(.)", "(..)", "(...)"];
+
 /// The parameters of `path` for `route`, for example `/shop/[id]`. `None` when the route has none, or
 /// when the path does not fit: then the handler decides.
 pub fn of(route: &str, path: &str) -> Option<Result<Value, NotText>> {
@@ -14,8 +17,16 @@ pub fn of(route: &str, path: &str) -> Option<Result<Value, NotText>> {
         return None;
     }
     let mut out = Map::new();
-    let mut rest = segments(path);
+    let mut rest = segments(path).peekable();
     for segment in segments(route) {
+        // An interception route: the marker is in the path too, and not part of the value.
+        let marker = MARKERS.iter().find(|marker| segment.starts_with(**marker));
+        let marker = marker.filter(|marker| segment[marker.len()..].starts_with('['));
+        let segment = &segment[marker.map_or(0, |marker| marker.len())..];
+        if let Some(marker) = marker {
+            let given = rest.peek_mut()?;
+            *given = given.strip_prefix(marker)?;
+        }
         let optional = segment
             .strip_prefix("[[...")
             .and_then(|s| s.strip_suffix("]]"));
@@ -43,7 +54,6 @@ pub fn of(route: &str, path: &str) -> Option<Result<Value, NotText>> {
                 Err(e) => return Some(Err(e)),
             };
         } else if segment.contains('[') || !same(segment, given) {
-            // An interception route, for example `(.)[id]`.
             return None;
         }
     }
@@ -54,7 +64,15 @@ fn segments(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|s| !s.is_empty())
 }
 
+/// `decodeURIComponent`, which wants two digits after each `%`.
 fn decode(segment: &str) -> Result<String, NotText> {
+    let is_hex = |code: &str| {
+        let code = code.as_bytes().get(..2);
+        code.is_some_and(|code| code.iter().all(u8::is_ascii_hexdigit))
+    };
+    if !segment.split('%').skip(1).all(is_hex) {
+        return Err(NotText);
+    }
     let text = percent_decode_str(segment).decode_utf8();
     text.map(Into::into).map_err(|_| NotText)
 }
@@ -76,6 +94,17 @@ mod tests {
             ("/p/[...id]", "/p/a/b%20c", json!({"id": ["a", "b c"]})),
             ("/p/[[...id]]", "/p/a", json!({"id": ["a"]})),
             ("/p/[[...id]]", "/p", json!({})),
+            (
+                "/[a]/(.)[b]/p/[c]",
+                "/en/(.)foo/p/1",
+                json!({"a": "en", "b": "foo", "c": "1"}),
+            ),
+            (
+                "/x/(..)(..)[...a]",
+                "/x/(..)(..)b/c",
+                json!({"a": ["b", "c"]}),
+            ),
+            ("/x/(...)y/[a]", "/x/(...)y/1", json!({"a": "1"})),
         ] {
             assert_eq!(of(route, path), Some(Ok(params)), "{route} {path}");
         }
@@ -90,6 +119,8 @@ mod tests {
         ] {
             assert_eq!(of(route, path), None, "{route} {path}");
         }
-        assert_eq!(of("/shop/[id]", "/shop/%ff"), Some(Err(NotText)));
+        for path in ["/shop/%ff", "/shop/%2", "/shop/%", "/shop/%zz", "/shop/a%é"] {
+            assert_eq!(of("/shop/[id]", path), Some(Err(NotText)), "{path}");
+        }
     }
 }

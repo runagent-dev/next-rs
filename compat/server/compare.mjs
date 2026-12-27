@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { fetchRaw, isBun } from './harness.mjs';
 
 /** Reviewed differences. Each has a reason; anything else must be equal. */
@@ -69,8 +70,6 @@ const IGNORED_FOR = {
   // `next start` finds a page under such a spelling and then has no route for it. We send the answer for
   // any missing page, which no cache may keep.
   ...Object.fromEntries(['/priv%61te', '/d%61sh', '/pl%61in', '/ap%69/echo', '/favicon%2Eico', '/robots%2Etxt', '/_next/data/BUILD/leg%61cy.json', '/base/%61bout/', '/_not-found'].map((path) => [`GET ${path}`, ['cache-control']])),
-  // The client router loads the page again after a 404, whatever it says.
-  'GET /_next/data/BUILD/isr/none.json': ['x-nextjs-matched-path'],
 };
 
 /** What the client router sends with `next-url: /`. */
@@ -84,8 +83,10 @@ export async function compare(t, app, [a, b], requests) {
     return t.test(name, async () => {
       const target = path.replace('BUILD', buildId).replace('NEXT_URL_HASH', NEXT_URL_HASH);
       const [wanted, got] = await Promise.all([a, b].map((s) => fetchRaw(s, target, { method, headers, body })));
-      // The echo shows the port of each server.
-      got.body = got.body.replaceAll(String(b.port), String(a.port));
+      // zlib of Node and ours make other bytes of the same text.
+      for (const r of [wanted, got]) if (r.headers['content-encoding']?.[0] === 'gzip') r.body = gunzipSync(r.raw).toString();
+      // The echo shows the port of each server. The number of a module, as in `I[37457,`, can be the same.
+      got.body = got.body.replace(new RegExp(`(?<![\\[\\d])${b.port}(?!\\d)`, 'g'), a.port);
       // Our connection to the worker is another one.
       wanted.body = wanted.body.replace('"connection":"close",', '');
       assertSame(got, wanted, `${method} ${path}`);

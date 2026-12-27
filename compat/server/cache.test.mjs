@@ -101,7 +101,7 @@ describe('caches', { concurrency: 4 }, () => {
 
   test('RTE-2 the page for 404 of an app with both folders', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/both-own-404');
-    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), [...['/404', '/nope', '/500', '/old'].map((path) => ['GET', path]), ...methods(['/404'])]);
+    await compare(t, app, await Promise.all([nextStart(app), nextRs(app)]), [...['/404', '/nope', '/500', '/old', '/_next/data/BUILD/404.json', '/_next/data/BUILD/nope.json'].map((path) => ['GET', path]), ...methods(['/404'])]);
   });
 
   test('CAC-1 a page of an app with its own cache handler is new after a revalidation', { skip }, async () => {

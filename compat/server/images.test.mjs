@@ -265,7 +265,18 @@ test('CAC-7 sizes and qualities', { skip }, async () => {
   await sameImage('open', image('/text.png', { q: 50 }), { headers: accepts.avif }, { source: files['text.png'], behind: 3.5, size: 1.45 });
   // An encoder that is too slow for this size would leave the original.
   // Reviewed difference: such a smooth picture gets 2 dB more from ours, and half as many bytes again.
-  await sameImage('open', image('/huge.jpg', { w: 3840, q: 50 }), { headers: accepts.avif }, { size: 1.6 });
+  // On a machine without processor time for it, ours sends the original and says to ask again after 10 seconds
+  // (`is_busy`). An encoder that had the time and was too slow says 60, and fails here.
+  for (let n = 1; ; n++) {
+    const path = image(`/huge.jpg?${n}`, { w: 3840, q: 50 });
+    try {
+      await sameImage('open', path, { headers: accepts.avif }, { size: 1.6 });
+      break;
+    } catch (error) {
+      const { headers } = await fetchRaw(apps.open.servers[1], path, { headers: accepts.avif });
+      if (n === 4 || !/max-age=10\b/.test(headers['cache-control'][0])) throw error;
+    }
+  }
 });
 
 test('CAC-7 what is not optimized comes as it is', { skip }, async (t) => {
@@ -301,8 +312,8 @@ test('CAC-7 methods, and conditional requests', { skip }, async (t) => {
       const { ours } = await same('open', path, { method }, { optimized: true });
       assert.deepEqual([ours.status, ours.headers['x-nextjs-cache']], [200, ['HIT']]);
       const refused = await Promise.all(apps.open.servers.map((s) => fetchRaw(s, image(`/photo.jpg?${method}`), { method })));
-      // Reviewed difference: the file says 405, also in `next start`. For the image `next start` makes that 500.
-      assert.deepEqual(refused.map((r) => [r.status, r.body]), [500, 405].map((status) => [status, '"url" parameter is valid but internal response is invalid']));
+      // Reviewed difference: the file says 405 (400 to OPTIONS), also in `next start`. For the image `next start` makes that 500.
+      assert.deepEqual(refused.map((r) => [r.status, r.body]), [500, method === 'OPTIONS' ? 400 : 405].map((status) => [status, '"url" parameter is valid but internal response is invalid']));
     });
   }
   for (const server of apps.open.servers) {
@@ -424,7 +435,9 @@ async function maker(server) {
 
 test('CAC-7 an image is made also when the machine is too busy for it', { skip, timeout: 40_000 }, async () => {
   const [, server] = apps.open.servers;
-  const answer = fetchRaw(server, image('/huge.jpg?busy', { w: 3840 }), { headers: accepts.avif });
+  // The largest width takes 22 s of processor time, and this process gives way to all others: a small busy machine
+  // then needs longer than this test has. This one takes 5 s.
+  const answer = fetchRaw(server, image('/huge.jpg?busy', { w: 1080 }), { headers: accepts.avif });
   const pid = await maker(server);
   // Longer than `imgOptTimeoutInSeconds`, without any processor time.
   process.kill(pid, 'SIGSTOP');

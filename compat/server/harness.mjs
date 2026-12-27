@@ -1,5 +1,6 @@
 // Builds a fixture and serves it with `next start` and with `next-rs start`.
 import { execFile, spawn } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
@@ -72,12 +73,16 @@ async function start(command, args, options, port) {
   return server;
 }
 
-export async function nextStart(dir, { env: more = {} } = {}) {
+/** Where both servers listen. For `localhost` that is ::1 on some computers. */
+const firstAddress = async (hostname) => (await lookup(hostname, { order: 'verbatim' })).address;
+
+export async function nextStart(dir, { env: more = {}, hostname = '127.0.0.1' } = {}) {
   // Next.js does not say which port it got for 0. Another test can take a free one before it does.
   for (let tries = 1; ; tries++) {
     const port = await freePort();
     try {
-      return await start(process.execPath, [next, 'start', '-H', '127.0.0.1', '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+      const server = await start(process.execPath, ['--dns-result-order=verbatim', next, 'start', '-H', hostname, '-p', String(port)], { cwd: dir, env: { ...env, ...more } }, port);
+      return Object.assign(server, { host: await firstAddress(hostname) });
     } catch (error) {
       if (tries === 5 || !/EADDRINUSE/.test(error.message)) throw error;
     }
@@ -85,10 +90,11 @@ export async function nextStart(dir, { env: more = {} } = {}) {
 }
 
 /** `files` is the limit of open files that the server starts with. */
-export async function nextRs(dir, { args = [], env: more = {}, files } = {}) {
-  const command = [binary, 'start', join(dir, '.next-rs'), '-H', '127.0.0.1', '-p', '0', '--runtime', runtime, ...args];
+export async function nextRs(dir, { args = [], env: more = {}, files, hostname = '127.0.0.1' } = {}) {
+  const command = [binary, 'start', join(dir, '.next-rs'), '-H', hostname, '-p', '0', '--runtime', runtime, ...args];
   if (files) command.unshift('sh', '-c', `ulimit -Sn ${files}; exec "$@"`, 'sh');
-  return start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, 0);
+  const server = await start(command[0], command.slice(1), { cwd: root, env: { ...env, ...more } }, 0);
+  return Object.assign(server, { host: await firstAddress(hostname) });
 }
 
 /** The text of a `next-rs.toml`: every value here is a text, a list, a number or a boolean, which JSON writes as TOML does. */
@@ -129,7 +135,7 @@ const MAX_WAIT = 120_000;
 /** One request, with the path exactly as given. Resolves with the whole response. */
 export function fetchRaw(server, path, { method = 'GET', headers = {}, body, onChunk, signal, localAddress } = {}) {
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ host: '127.0.0.1', port: server.port, path, method, agent: false, signal, localAddress, headers: { host: 'app.test', ...headers } });
+    const req = httpRequest({ host: server.host ?? '127.0.0.1', port: server.port, path, method, agent: false, signal, localAddress, headers: { host: 'app.test', ...headers } });
     const limit = setTimeout(() => req.destroy(new Error(`${method} ${path}: no whole answer in ${MAX_WAIT} ms\n${server.log?.slice(-2000)}`)), MAX_WAIT);
     req.once('close', () => clearTimeout(limit));
     req.once('error', reject);

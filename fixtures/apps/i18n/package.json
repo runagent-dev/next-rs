@@ -1,0 +1,1 @@
+{ "name": "i18n", "private": true, "scripts": { "build": "next build" } }

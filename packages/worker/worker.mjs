@@ -8,8 +8,10 @@
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
-// lists, params }. `headers` and `query` are lists of [name, value]; `lists` names the parameters of the
-// query that are lists. The server removes any copy a client sent. Messages for the server go over <control-socket>:
+// lists, params, refused, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
+// of the query that are lists; with `keepCookies`, those in `headers` stay when the handler sets others.
+// Or { middleware: <path and query>, authority } runs the middleware. Its answer is in x-next-rs too:
+// { status, headers, inferred }, with the body as it is; `inferred` says that Next.js added the locale to a rewrite. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -18,7 +20,8 @@ import { createRequire } from 'node:module';
 import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
-import { addTags, prepare, properError, watchRevalidation } from './next-internals.mjs';
+import { pipeline } from 'node:stream/promises';
+import { addTags, earlierMeta, etagOf, prepare, properError, runMiddleware, watchRevalidation } from './next-internals.mjs';
 
 const PROTOCOL = 5;
 /** `DRAINED` in the same file: says that the server, not the app, ended this process. */
@@ -133,17 +136,24 @@ function sendPage(res, { run, page }) {
   res.end(readFileSync(join(files, page.file)));
 }
 
+/** The pages for errors in the language of the request. */
+const ofLocale = (req) => manifest.byLocale?.[metas.get(req).locale];
+
 /** The page for "not found", for handlers that ask for it (`notFound: true`). */
 async function render404(req, res) {
-  const { run, page } = manifest.notFound;
+  const notFound = ofLocale(req)?.notFound ?? manifest.notFound;
+  const { run, page } = notFound;
   res.statusCode = 404;
   // The handler knows whether the version of the build is still the current one.
   if (run) return invoke(run, req, res, {});
   if (!page) return sendText(res, 'This page could not be found');
-  sendPage(res, manifest.notFound);
+  sendPage(res, notFound);
 }
 
 const NO_STORE = 'private, no-cache, no-store, max-age=0, must-revalidate';
+
+/** As `DecodeError` of Next.js: a rewrite led to a path that nobody can decode. */
+class NotDecodable extends Error {}
 
 function isReadable(url) {
   try {
@@ -155,11 +165,12 @@ function isReadable(url) {
 }
 
 /** The page for an error that a handler threw (`renderToResponseImpl` in server/base-server.ts). */
-async function renderError(thrown, req, res) {
+async function renderError(thrown, req, res, isBeforePage) {
   const error = properError(require, thrown);
-  const { run, own } = manifest.error;
+  const { run } = manifest.error;
+  const own = ofLocale(req)?.ownError ?? manifest.error.own;
   // A path that is not UTF-8 is an error of the client (`DecodeError`), whatever page it names.
-  const isOurs = isReadable(req.url);
+  const isOurs = !(thrown instanceof NotDecodable) && isReadable(req.url);
   res.statusCode = isOurs ? 500 : 400;
   if (!isOurs) {
     res.removeHeader('vary');
@@ -177,10 +188,24 @@ async function renderError(thrown, req, res) {
     }
   }
   // With a function the page can be made again, and only the function knows the current version.
-  if (useOwn && own.page && !own.run) return sendPage(res, own);
+  if (useOwn && own.page && !own.run) {
+    // `renderError` in server/base-server.ts. The error of a page does not get there.
+    if (isBeforePage) res.setHeader('cache-control', NO_STORE);
+    return sendPage(res, own);
+  }
   const handler = (useOwn && own.run) || run;
-  if (!handler) return sendText(res, 'Internal Server Error');
+  if (!handler) return sendFailure(res, isBeforePage);
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });
+}
+
+/** What is left when no page can show the error. */
+function sendFailure(res, isBeforePage) {
+  if (isBeforePage) {
+    // `renderErrorToResponseImpl` in server/base-server.ts. The error of a page does not get there.
+    res.setHeader('cache-control', NO_STORE);
+    res.setHeader('etag', etagOf(require, 'Internal Server Error'));
+  }
+  sendText(res, 'Internal Server Error');
 }
 
 function sendText(res, text) {
@@ -197,7 +222,8 @@ function toQuery(pairs, lists) {
   for (const [name, value] of pairs) {
     if (lists.includes(name)) {
       if (value !== '') query[name] = value.split('/');
-    } else query[name] = name in query ? [query[name], value].flat() : value;
+    } else if (Array.isArray(query[name])) query[name].push(value);
+    else query[name] = name in query ? [query[name], value] : value;
   }
   return query;
 }
@@ -229,50 +255,90 @@ function sendHeadFirst(res) {
   };
 }
 
+/** `patchSetHeaderWithCookieSupport` (server/lib/patch-set-header.ts) */
+function keepCookies(res, headers) {
+  const kept = headers.filter(([name]) => name === 'set-cookie').map(([, value]) => value);
+  const { setHeader } = res;
+  res.setHeader = function (name, value) {
+    return setHeader.call(this, name, name.toLowerCase() === 'set-cookie' ? [...new Set([...kept, value].flat())] : value);
+  };
+}
+
+/** Runs the middleware and sends its answer to the server, which knows what it means for the request. */
+async function answerMiddleware(path, req, res, { initProtocol, initURL }, authority) {
+  const { status, headers, body, inferred } = await runMiddleware(require, projectDir, manifest, {
+    req,
+    res,
+    url: manifest.middleware.skipUrlNormalize ? initURL : `${initProtocol}://${authority}${path}`,
+    waitUntil,
+  });
+  res.setHeader(INVOKE_HEADER, encodeURIComponent(JSON.stringify({ status, headers, inferred })));
+  if (!body) return res.end();
+  // The body can come later, or never.
+  res.flushHeaders();
+  await pipeline(body, res).catch((error) => {
+    if (!res.destroyed) console.error(error);
+    res.destroy();
+  });
+}
+
 /** What the server says about each request. A second handler, for an error page, needs it too. */
 const metas = new WeakMap();
 
 async function invoke(file, req, res, meta) {
   const handler = await load(file);
-  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...metas.get(req), ...meta } });
+  await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
+}
+
+/** Removes a header in each place where the app can see it. */
+function dropHeader(req, name) {
+  delete req.headers[name];
+  // Node makes this object from `rawHeaders` on first use, and expects the full list then.
+  delete req.headersDistinct[name];
+  // Names and values take turns, and a value of the client can be the same text.
+  const at = req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text.toLowerCase() === name);
+  if (at >= 0) req.rawHeaders.splice(at, 2);
 }
 
 /** Takes our message out of the request, so that the app never sees it. */
 function takeMessage(req) {
   const text = req.headers[INVOKE_HEADER];
-  delete req.headers[INVOKE_HEADER];
-  // Node makes this object from `rawHeaders` on first use, and expects the full list then.
-  delete req.headersDistinct[INVOKE_HEADER];
-  // Names and values take turns, and a value of the client can be the same text.
-  req.rawHeaders.splice(req.rawHeaders.findIndex((text, i) => i % 2 === 0 && text === INVOKE_HEADER), 2);
+  dropHeader(req, INVOKE_HEADER);
   return JSON.parse(decodeURIComponent(text));
 }
 
 // The server limits the headers of clients. Its own message comes on top, and has no such limit.
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
+  let isBeforePage = false;
   try {
-    const { run, authority, status, headers, query, lists, params } = takeMessage(req);
+    const { middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
+    if (hasHost === false) dropHeader(req, 'host');
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
     if (status) res.statusCode = status;
-    for (const [name, value] of headers) res.appendHeader(name, value);
+    // `false`: the server cannot decode them. `next start` finds that out before it sets any header.
+    const isDecoded = params !== false;
+    if (isDecoded) for (const [name, value] of headers) res.appendHeader(name, value);
+    if (keeps) keepCookies(res, headers);
     // What the server of Next.js passes to a handler (`handleRequest` in server/base-server.ts).
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
-    const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}` };
+    const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}`, ...(locale && { locale, defaultLocale }) };
     metas.set(req, meta);
-    // The server says that it cannot decode a parameter.
-    if (params === false) throw new Error('Failed to decode a parameter of the path');
+    isBeforePage = Boolean(middleware || refused);
+    if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
+    if (refused) throw new Error('To use a multi-match in the destination you must add `*` at the end of the param name to signify it should repeat. https://nextjs.org/docs/messages/invalid-multi-match');
+    if (!isDecoded) throw new NotDecodable('Failed to decode a parameter of the path');
     await invoke(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
   } catch (error) {
     console.error(error);
     if (res.headersSent) return res.destroy();
     try {
-      await renderError(error, req, res);
+      await renderError(error, req, res, isBeforePage);
     } catch (second) {
       console.error(second);
       if (res.headersSent) return res.destroy();
       res.statusCode = 500;
-      sendText(res, 'Internal Server Error');
+      sendFailure(res, isBeforePage);
     }
   }
 });

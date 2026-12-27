@@ -1,6 +1,7 @@
 // Many apps on one server: `next-rs serve`. Each test has a server of its own.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,7 +85,8 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('APP-2 an idle app sleeps, still serves its files, and wakes again', { skip }, async (t) => {
-    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '1s' } });
+    // Long enough that a busy machine can ask for the status before the app sleeps.
+    const server = await nextRsServe(copies(t, 1), { defaults: { idle_timeout: '4s' } });
     assert.equal((await server.status()).apps[0].state, 'asleep');
     for (let round = 1; round <= 2; round++) {
       assert.equal((await get(server, 'app0', '/dash')).status, 200);
@@ -165,10 +167,13 @@ describe('many apps', { concurrency: 4 }, () => {
     await open;
     await until(server, 'app0', (app) => app.state === 'asleep');
     assert.ok(!isAlive(first));
-    // Also after a crash and at a stop.
+    // Also after a crash and at a stop. On a busy machine the app could fall asleep before it crashes.
+    const cut = get(server, 'app0', '/api/hang').catch(() => {});
+    await until(server, 'app0', (app) => app.activeRequests === 1);
     const second = await child();
     await get(server, 'app0', '/api/crash', { method: 'POST' });
     await until(server, 'app0', (app) => app.crashes === 1);
+    await cut;
     const third = await child();
     for (const end = Date.now() + 5000; isAlive(second); await pause(20)) assert.ok(Date.now() < end);
     await server.stop();
@@ -205,17 +210,29 @@ describe('many apps', { concurrency: 4 }, () => {
     const apps = copies(t, 6);
     // More than a pipe holds, and just less: then an app ends before anybody has read its lines.
     for (const [count, lines] of [[2, 5000], [6, 1100]]) {
-      const server = await nextRsServe(apps.slice(0, count));
-      for (let i = 0; i < count; i++) await get(server, `app${i}`, `/api/on-signal?lines=${lines}`, { method: 'POST' });
-      // Also when the reader of the log is slow for a moment.
-      const { stdout } = server.child;
-      stdout.pause();
-      const stopped = server.stop();
-      await pause(2000);
-      stdout.resume();
-      await stopped;
-      await server.closed;
-      for (let i = 0; i < count; i++) assert.equal(server.log.split(`[app${i}] last line `).length - 1, lines, `app${i}`);
+      let paused = Infinity;
+      let server;
+      // The server waits 5 s for a reader (SLOW_READER). On a busy computer our own pause can take longer
+      // than that, and then the server is right to give up: such a round says nothing.
+      for (let round = 0; round < 3 && paused >= 4500; round++) {
+        server = await nextRsServe(apps.slice(0, count));
+        for (let i = 0; i < count; i++) await get(server, `app${i}`, `/api/on-signal?lines=${lines}`, { method: 'POST' });
+        // Also when the reader of the log is slow for a moment.
+        const { stdout } = server.child;
+        stdout.pause();
+        const begin = performance.now();
+        const stopped = server.stop();
+        await pause(2000);
+        stdout.resume();
+        // The first text that arrives, or the end: only then does somebody read again.
+        await Promise.race([once(stdout, 'data'), server.closed]);
+        paused = performance.now() - begin;
+        await stopped;
+        await server.closed;
+      }
+      assert.ok(paused < 4500, `our pause took ${paused} ms`);
+      const seen = apps.slice(0, count).map((_, i) => server.log.split(`[app${i}] last line `).length - 1);
+      assert.deepEqual(seen, Array(count).fill(lines), `the lines of each app, after a pause of ${paused} ms`);
     }
   });
 
@@ -229,7 +246,13 @@ describe('many apps', { concurrency: 4 }, () => {
     await pause(500);
     const signal = AbortSignal.timeout(5000);
     assert.equal((await get(server, 'app1', '/hi.txt', { signal })).status, 200);
-    assert.equal((await get(server, 'app1', '/dash', { signal })).status, 200);
+    // The server's part of a start is the process. How long Next.js then takes to load is up to the machine.
+    const dash = get(server, 'app1', '/dash');
+    while ((await workers(server)).every((pid) => pids.includes(pid))) {
+      assert.ok(!signal.aborted, 'no worker starts');
+      await pause(20);
+    }
+    assert.equal((await dash).status, 200);
     pids.push(...(await workers(server)));
     server.child.kill('SIGTERM');
     for (const end = Date.now() + 8000; pids.some(isAlive); await pause(50)) assert.ok(Date.now() < end, 'a worker still runs');
@@ -264,6 +287,7 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.match(server.log, /\[app0\] the app is clean/);
     // One app does not decide when the server stops, nor how.
     assert.equal(await server.stop(), 143);
+    await server.closed;
     assert.match(server.log, /\[app1\] the app is clean/);
   });
 
@@ -276,6 +300,8 @@ describe('many apps', { concurrency: 4 }, () => {
     const began = Date.now();
     await server.stop();
     assert.ok(Date.now() - began < 10_000, server.log);
+    // The last lines can come after the exit.
+    await server.closed;
     assert.match(server.log, /the app got 503\n.*the app is clean/);
   });
 

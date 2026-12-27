@@ -45,9 +45,16 @@ memory of 20 times `next start` ([measurements and limits](bench/results/many.md
 of its own ([decision](docs/decisions/0003-image-optimizer.md),
 [measurements](bench/results/images.md)).
 
-Not supported yet: middleware (`proxy.ts`), the Edge runtime, i18n routing and rewrites to other
-servers and `useFileSystemPublicRoutes: false`, which `next-rs build` refuses by name. Measurements
-of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
+Middleware runs in the worker (`proxy.ts` on Node or Bun, `middleware.ts` in the Edge sandbox of Next.js), and Rust
+applies its answer ([decision](docs/decisions/0005-middleware.md)). An app whose `matcher` covers files and
+prerendered pages needs its worker for those too.
+
+Rewrites to other servers go straight from Rust, without the worker unless middleware matches the request.
+
+The languages of `i18n` in next.config work: in the address, on their domains, and by the language of the browser.
+
+Not supported yet: pages and routes with the Edge runtime and middleware in Go, which
+`next-rs build` refuses by name, and WebSockets through rewrites to other servers. Measurements of memory, CPU and latency are in [bench/results/phase1.md](bench/results/phase1.md).
 
 The output has `.env` and `.env.production`, but not `.env.local` and `.env.production.local`, as with
 `output: 'standalone'`. `next start` reads those too, so set their variables where the server runs.

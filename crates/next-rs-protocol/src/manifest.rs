@@ -5,12 +5,12 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use next_rs_router::{Condition, RouterConfig, Routing};
+use next_rs_router::{Condition, I18n, Owner, RouterConfig, Routing};
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 /// The manifest version that this server reads (BLD-4).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +21,17 @@ pub struct Manifest {
     pub next_version: String,
     pub build_id: String,
     pub base_path: String,
+    #[serde(default)]
+    pub trailing_slash: bool,
+    /// `skipProxyUrlNormalize` of next.config.
+    #[serde(default)]
+    pub skips_url_normalize: bool,
+    /// `experimental.clientParamParsingOrigins`
+    #[serde(default)]
+    pub param_origins: Vec<String>,
+    /// Only rewrites lead to pages (`useFileSystemPublicRoutes: false`).
+    #[serde(default)]
+    pub hides_pages: bool,
     pub powered_by_header: bool,
     /// Compress responses (`compress` of next.config).
     pub compress: bool,
@@ -28,6 +39,14 @@ pub struct Manifest {
     pub validate_rsc: bool,
     /// The output for "not found".
     pub not_found: Output,
+    #[serde(default)]
+    pub error: ErrorPage,
+    /// `i18n` of next.config.
+    #[serde(default)]
+    pub i18n: Option<I18n>,
+    /// The pages for errors in each language. The worker reads more of it.
+    #[serde(default)]
+    pub by_locale: BTreeMap<String, ByLocale>,
     /// The path in front of `/_next` in the addresses of assets, when it is not the base path.
     #[serde(default)]
     pub asset_prefix: String,
@@ -43,9 +62,39 @@ pub struct Manifest {
     /// What `res.revalidate()` sends (`previewModeId`). A secret of the server and the app.
     #[serde(default)]
     pub preview_id: Option<String>,
+    /// How long another server that a rewrite leads to may be silent, in milliseconds. `None`: for ever.
+    #[serde(default)]
+    pub proxy_timeout: Option<u64>,
+    /// What runs before a request that one of `routing.middleware_matchers` matches.
+    #[serde(default)]
+    pub middleware: Option<Middleware>,
     /// The settings of `next/image`. `None` when the app does without our optimizer.
     #[serde(default)]
     pub images: Option<ImageSettings>,
+}
+
+/// `_error` of the Pages Router, for any status. The worker reads more of it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ErrorPage {
+    #[serde(default)]
+    pub run: Option<PathBuf>,
+}
+
+/// What differs in one language.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByLocale {
+    #[serde(default)]
+    pub not_found: Option<Output>,
+}
+
+/// `proxy.ts` or `middleware.ts`. The worker reads more of it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Middleware {
+    pub run: PathBuf,
+    /// How much of the body of a request it can read, in bytes (`experimental.proxyClientMaxBodySize`).
+    pub body_limit: usize,
 }
 
 /// `images` of next.config, with what `imageSettings` of the adapter adds.
@@ -215,6 +264,14 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 impl Manifest {
+    /// The output for "not found" in a language.
+    #[must_use]
+    pub fn not_found_in(&self, locale: Option<&str>) -> &Output {
+        let own = locale.and_then(|locale| self.by_locale.get(locale));
+        let own = own.and_then(|own| own.not_found.as_ref());
+        own.unwrap_or(&self.not_found)
+    }
+
     /// The output with this pathname, also when it has a slash at the end, and its own pathname.
     #[must_use]
     pub fn output(&self, pathname: &str) -> Option<(&str, &Output)> {
@@ -264,8 +321,11 @@ impl Manifest {
             })
         };
         let outputs = manifest.outputs.iter_mut().chain(&mut manifest.data);
-        let not_found = (&String::from("not found"), &mut manifest.not_found);
-        for (name, output) in outputs.chain([not_found]) {
+        let not_found = String::from("not found");
+        let by_locale = manifest.by_locale.values_mut();
+        let by_locale = by_locale.filter_map(|own| own.not_found.as_mut());
+        let errors = by_locale.chain([&mut manifest.not_found]);
+        for (name, output) in outputs.chain(errors.map(|output| (&not_found, output))) {
             match output {
                 Output::Static { file, .. } => absolute(name, file)?,
                 Output::Image => {}
@@ -281,7 +341,40 @@ impl Manifest {
                 }
             }
         }
+        let middleware = manifest.middleware.as_ref().map(|m| ("middleware", &m.run));
+        let error = manifest.error.run.as_ref().map(|run| ("error", run));
+        for (name, run) in middleware.into_iter().chain(error) {
+            absolute(name, &mut run.clone())?;
+        }
         Ok(manifest)
+    }
+
+    /// The outputs that are a page or a route, with their kind.
+    fn pages(&self) -> impl Iterator<Item = (&String, Kind)> {
+        self.outputs
+            .iter()
+            .filter_map(|(name, output)| match output {
+                Output::Function { kind, .. } | Output::Prerender { kind, .. } => {
+                    Some((name, *kind))
+                }
+                Output::Static { .. } | Output::Image => None,
+            })
+    }
+
+    fn owners(&self) -> BTreeMap<String, Owner> {
+        if self.i18n.is_none() {
+            return BTreeMap::new();
+        }
+        let owner = |kind: Kind| {
+            if kind.is_app() {
+                Owner::App
+            } else {
+                Owner::Pages
+            }
+        };
+        self.pages()
+            .map(|(name, kind)| (name.clone(), owner(kind)))
+            .collect()
     }
 
     /// What the router needs. Pages are also there with a slash at the end: with `trailingSlash`
@@ -318,8 +411,21 @@ impl Manifest {
                 })
                 .collect(),
             prerendered: prerendered.collect(),
+            owners: self.owners(),
+            i18n: self.i18n.clone(),
+            asset_prefix: self.asset_prefix.clone(),
             build_id: self.build_id.clone(),
             base_path: self.base_path.clone(),
+            trailing_slash: self.trailing_slash,
+            skips_url_normalize: self.skips_url_normalize,
+            param_origins: self.param_origins.clone(),
+            hidden: if self.hides_pages {
+                self.pages()
+                    .map(|(name, _)| name.trim_end_matches('/').to_owned())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            },
             pathnames,
             routes: self.routing.clone(),
             like_next_start: true,

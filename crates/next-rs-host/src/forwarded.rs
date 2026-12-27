@@ -82,9 +82,13 @@ const PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub fn distrust(headers: &mut HeaderMap, peer: SocketAddr, trusted: &[Network]) {
     let ip = peer.ip().to_canonical();
     if !trusted.iter().any(|network| network.contains(ip)) {
-        for name in [FOR, HOST, PORT, PROTO, header::FORWARDED] {
+        let names = headers.keys();
+        // All of them, also `x-forwarded-prefix` and those that only some proxies know.
+        let ours = names.filter(|name| name.as_str().starts_with("x-forwarded-"));
+        for name in ours.cloned().collect::<Vec<_>>() {
             headers.remove(name);
         }
+        headers.remove(header::FORWARDED);
     }
 }
 
@@ -103,10 +107,22 @@ pub fn set(headers: &mut HeaderMap, peer: SocketAddr, port: u16) {
     if let Ok(chain) = HeaderValue::from_bytes(&chain.join(&b", "[..])) {
         headers.insert(FOR, chain);
     }
-    if !headers.contains_key(HOST)
-        && let Some(host) = headers.get(header::HOST).cloned()
+    set_missing(headers, peer, port, "localhost");
+}
+
+/// Sets those that middleware took away, as `next start` does again before the page.
+/// `own` is the name of this server, for a request without a host.
+pub fn set_missing(headers: &mut HeaderMap, peer: SocketAddr, port: u16, own: &str) {
+    if !headers.contains_key(FOR)
+        && let Ok(ip) = HeaderValue::from_str(&peer.ip().to_canonical().to_string())
     {
-        headers.insert(HOST, host);
+        headers.insert(FOR, ip);
+    }
+    if !headers.contains_key(HOST) {
+        let host = headers.get(header::HOST).cloned();
+        if let Some(host) = host.or_else(|| HeaderValue::from_str(own).ok()) {
+            headers.insert(HOST, host);
+        }
     }
     if !headers.contains_key(PORT) {
         headers.insert(PORT, HeaderValue::from(port));

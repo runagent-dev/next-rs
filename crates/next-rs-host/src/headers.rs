@@ -7,6 +7,8 @@ pub const INVOKE: HeaderName = HeaderName::from_static("x-next-rs");
 
 pub const NO_STORE: &str = "private, no-cache, no-store, max-age=0, must-revalidate";
 
+pub const PREFETCH: &str = "x-middleware-prefetch";
+
 /// `INTERNAL_HEADERS` of `server/lib/server-ipc/utils.ts` (16.5.3), and those that switch the
 /// handlers into the mode of a hosting platform.
 const INTERNAL: [&str; 16] = [
@@ -32,7 +34,8 @@ const INTERNAL: [&str; 16] = [
 pub fn remove_internal(headers: &mut HeaderMap) {
     remove(headers, |name| {
         INTERNAL.contains(&name)
-            || name.starts_with("x-middleware-")
+            // The client router asks with it for data that a cache can have.
+            || (name.starts_with("x-middleware-") && name != PREFETCH)
             || name.starts_with("x-next-rs")
     });
 }

@@ -50,6 +50,8 @@ const same = [
     ['POST', path, { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }, 'a=1'],
   ]),
   ['POST', '/api/throws'], ['GET', '/throws'], ['GET', '/boom'], ['GET', '/_next/data/BUILD/boom.json'],
+  // A file has no other methods.
+  ['POST', '/hi.txt'], ['OPTIONS', '/hi.txt'], ['PUT', '/hi.txt', {}, 'x'],
   ['GET', '/api/item/7?a=b'], ['GET', '/api/echo'], ['POST', '/api/echo', { 'content-type': 'text/plain' }, 'héllo'], ['PUT', '/api/echo?q=1', {}, 'x'], ['DELETE', '/api/echo'],
   ['GET', '/api/env'],
   ['GET', '/api/empty'], ['GET', '/api/empty', { 'accept-encoding': 'gzip' }],

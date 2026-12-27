@@ -40,4 +40,5 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/oracle.sh install
+      - run: scripts/redis.sh install
       - run: scripts/verify.sh

@@ -265,6 +265,7 @@ describe('many apps', { concurrency: 4 }, () => {
     assert.match(server.log, /\[app0\] the app is clean/);
     // One app does not decide when the server stops, nor how.
     assert.equal(await server.stop(), 143);
+    await server.closed;
     assert.match(server.log, /\[app1\] the app is clean/);
   });
 
@@ -277,6 +278,8 @@ describe('many apps', { concurrency: 4 }, () => {
     const began = Date.now();
     await server.stop();
     assert.ok(Date.now() - began < 10_000, server.log);
+    // The last lines can come after the exit.
+    await server.closed;
     assert.match(server.log, /the app got 503\n.*the app is clean/);
   });
 

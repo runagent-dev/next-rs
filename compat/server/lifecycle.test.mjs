@@ -485,6 +485,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     await Promise.all([1, 2, 3].map(() => fetchRaw(server, '/dash')));
     await done;
     await server.stop();
+    await server.closed;
     assert.match(server.log, /lost its socket/);
     assert.match(server.log, /work ends/);
   });

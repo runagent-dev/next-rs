@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,12 +98,21 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const [pid] = await workers(server);
     const open = () => readdirSync(`/proc/${pid}/fd`).length;
     const before = open();
-    // The most at one time: on a busy machine, the first ones close before the last answer is here.
-    let most = 0;
-    const watch = setInterval(() => (most = Math.max(most, open())), 20);
-    await Promise.all(Array.from({ length: 200 }, () => fetchRaw(server, '/slow')));
-    clearInterval(watch);
-    assert.ok(Math.max(most, open()) > before + 100, `${most} files, ${before} before`);
+    // The app waits for the end of each body. So all are open at one time, also on a busy machine.
+    const burst = Array.from({ length: 200 }, () => {
+      const req = request({ host: server.host, port: server.port, path: '/api/echo', method: 'POST', agent: false, headers: { 'transfer-encoding': 'chunked' } });
+      req.write('x');
+      const answered = once(req, 'response').then(([res]) => once(res.resume(), 'end').then(() => res.statusCode));
+      return { req, answered };
+    });
+    const answers = Promise.all(burst.map(({ answered }) => answered));
+    const all = async () => {
+      // One uses the connection that `before` has.
+      for (const end = Date.now() + 20_000; open() < before + 199; await pause(20)) assert.ok(Date.now() < end, `${open()} files, ${before} before`);
+    };
+    await Promise.race([all(), answers.then(() => assert.fail('no request may end before its body'))]);
+    for (const { req } of burst) req.end();
+    assert.deepEqual(new Set(await answers), new Set([201]));
     // Some traffic goes on.
     for (let i = 0; i < 16; i++) {
       await fetchRaw(server, '/dash');

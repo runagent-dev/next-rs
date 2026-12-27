@@ -127,8 +127,10 @@ Next.js has a limit for its cache in memory (`cacheMaxMemorySize`) and none for 
 with many paths can fill it. `[cache]` in `next-rs.toml`, or `--cache-disk-limit` and `--cache-memory-limit` of `start`:
 
 - `disk_limit` is for all apps together. The oldest entries go first, as a whole, and are made again on the next visit.
-  What the build made is not counted and stays, and so does a folder that a link leads to outside of the build. The server looks every five seconds while a worker runs, so the cache
-  can be over the limit for that time. Each file counts as whole blocks of 4 KiB, as it takes them on the disk. Empty
+  What the build made is not counted and stays, and so does a folder that a link leads to outside of the build. The same
+  is true for the new version of a page that was not found during the build: without it, the page would be the 404 of the
+  build again. There is one version for each such page of the build, so they do not grow without end. The server looks
+  every five seconds while a worker runs, so the cache can be over the limit for that time. Each file counts as whole blocks of 4 KiB, as it takes them on the disk. Empty
   folders of pages that are gone go after a minute;
 - `memory_limit` is for each worker and lowers `cacheMaxMemorySize`, never raises it. As there, the pages and the values
   of `'use cache'` have it separately.

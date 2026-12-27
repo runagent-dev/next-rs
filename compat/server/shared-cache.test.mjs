@@ -2,7 +2,7 @@
 // with the extra `redis` of next-rs (CAC-8). And `next-rs purge` (CAC-9). Next.js has nothing like that one, so there the tests say what is right.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -749,6 +749,29 @@ test('CAC-2 a page that was not found during the build stays after a restart', {
     await first.stop();
     assert.deepEqual(await seen(await start(own, { env })), now, `${start.name} after a restart`);
   }
+});
+
+test('CAC-6 CAC-2 the limit does not turn a published page into the 404 of the build', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', draft);
+  const file = join(app, 'post.txt');
+  writeFileSync(file, '');
+  const own = copy(t, nextRs, app, 'limited');
+  const options = { env: { POST: file }, args: ['--cache-disk-limit', '1'] };
+  const first = await nextRs(own, options);
+  assert.match(await post(first, '/post/1'), /^404 /);
+  assert.equal((await fetchRaw(first, '/api/post')).status, 200);
+  const now = await post(first, '/post/1');
+  assert.match(now, /^200 /);
+  await first.stop();
+  // Far too much, and newer, so all that can go goes.
+  const files = join(own, '.next-rs/files');
+  const other = join(files, readdirSync(files, { recursive: true }).find((path) => path.endsWith('server/route-cache')), 'other.html');
+  writeFileSync(other, 'x'.repeat(3 * 1024 * 1024));
+  const second = await nextRs(own, options);
+  for (const end = Date.now() + 20_000; existsSync(other); await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, second.log);
+  assert.equal(await post(second, '/post/1'), now);
+  await second.stop();
+  assert.equal(await post(await nextRs(own, options), '/post/1'), now, 'after a restart');
 });
 
 test('CAC-2 a new version with the same body has its own status and headers, also after a restart', { skip }, async (t) => {

@@ -7,7 +7,8 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
 1. What the app revalidates survives a restart, when the config asks for it (CAC-3). Done.
 2. Timed revalidation: one refresh for each page, however many requests arrive (CAC-2). Done. Rust sends the build's
    version while it is new. What the worker makes later still comes from the worker.
-3. The app's own `cacheHandler` and `cacheHandlers`, tested with Redis (CAC-4).
+3. The app's own `cacheHandler` and `cacheHandlers`, tested with Redis (CAC-4). Done: they run in the worker, as they
+   are, and the build brings their packages.
 4. The extra `redis`: a shared cache in Redis from one line in the config, without a `cacheHandler` in the app.
    When Redis is down, the app works without it. Each app and each build has keys of its own.
 5. `next-rs purge <app> --tag/--path`, to refresh pages without code in the app.
@@ -24,6 +25,14 @@ does the rest: the old version for everybody, and one refresh. From then on the 
 Rust does not read what the worker wrote. `FileSystemCache.set` writes the HTML, the data and the headers of a page
 over the old files, at the same time and not in one step, so a reader can get a part of one or two versions.
 To send those from Rust too, the worker has to say when a version is whole.
+
+## Where a shared cache of Next.js stops
+
+A `cacheHandler` has all pages, so Rust sends none of them itself: only the handler knows what another server did.
+
+`cacheHandlers` have only the values of `'use cache'`. A static page that shows such a value stays old on every server
+except the one that ran `revalidateTag`, under `next start` too (`shared-cache.test.mjs`). The extra `redis` has to
+tell all servers.
 
 ## Revalidated tags are on disk
 

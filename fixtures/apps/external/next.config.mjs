@@ -13,12 +13,20 @@ export default {
   i18n: process.env.LANGS === '1' ? { locales: ['en', 'fr'], defaultLocale: 'en', localeDetection: false } : undefined,
   headers: async () => [
     { source: '/:path*', headers: [{ key: 'x-config', value: 'yes' }] },
+    // The parameter has the letters of the key.
+    { source: '/named/head', has: [{ type: 'header', key: 'x-tenant' }], headers: [{ key: 'x-own', value: 'https://:xtenant.test/:xtenant' }, { key: 'x-:xtenant', value: ':xtenant' }] },
+    { source: '/cookies/:id', headers: [{ key: 'Set-Cookie', value: 'a=1' }, { key: 'x-id', value: ':id' }, { key: 'Set-Cookie', value: 'b=:id' }, { key: 'set-cookie', value: 'c=3' }] },
+    // Two rules that differ only in what they set.
+    { source: '/one/heads', has: [{ type: 'query', key: 'tag' }], headers: [{ key: 'x-tags', value: ':tag*' }] },
+    { source: '/one/heads', has: [{ type: 'query', key: 'tag' }], headers: [{ key: 'x-tag', value: ':tag' }] },
     { source: '/one/head', has: [{ type: 'query', key: 'tag' }], headers: [{ key: 'x-tag', value: ':tag' }] },
   ],
   redirects: async () => [
     { source: '/docs/:path*', destination: '/guide/:path*', permanent: false },
     { source: '/docs-in/:path*', destination: '/guide/:path*/all', permanent: false },
     { source: '/one/go', has: [{ type: 'query', key: 'tag' }], destination: '/guide/:tag', permanent: false },
+    { source: '/named/go/:id', has: [{ type: 'header', key: 'x-tenant' }], destination: '/guide/:id?own=:xtenant', permanent: false },
+    { source: '/named/away', has: [{ type: 'header', key: 'x-tenant' }], destination: 'https://:xtenant.test/:xtenant', permanent: false },
     { source: '/top/:path*', destination: '/:path*', permanent: false },
     { source: '/away/:path*', destination: 'https://away.test/x/:path*', permanent: false },
     { source: '/away-top/:path*', destination: 'https://away.test/:path*', permanent: false },
@@ -45,6 +53,13 @@ export default {
       { source: '/by-host-only', has: [{ type: 'host', value: '(?<tenant>.*)\\.test' }], destination: `${page}` },
       { source: '/by-host-name', has: [{ type: 'host', value: 'acme.test' }], destination: `${page}` },
       { source: '/by-header/:path*', has: [{ type: 'header', key: 'x-tenant' }], destination: `${page}/:path*` },
+      // The parameter has the letters of the key. (The build refuses it in a path of this site.)
+      { source: '/named/up/:path*', has: [{ type: 'header', key: 'X-Tenant' }], destination: `${to}/t/:xtenant/:path*` },
+      { source: '/named/in/:path*', has: [{ type: 'header', key: 'x-tenant' }], destination: `${page}/:path*?own=:xtenant` },
+      { source: '/named/list/:id', has: [{ type: 'header', key: 'x-tenant' }], destination: `${to}/t/:xtenant*` },
+      { source: '/named/query/:id', has: [{ type: 'header', key: 'x-tenant' }], destination: `${to}/q?own=:xtenant` },
+      { source: '/named/choose', has: [{ type: 'query', key: 'product-id' }], destination: `${to}/t/:productid` },
+      { source: '/named/chosen', has: [{ type: 'query', key: 'product-id' }], destination: `${page}?chosen=:productid` },
       // Two rules with one source.
       { source: '/help/:path*', has: [{ type: 'cookie', key: 'beta', value: 'yes' }], destination: `${to}/support/:path*?mode=beta` },
       { source: '/help/:path*', destination: `${to}/docs` },
@@ -60,6 +75,9 @@ export default {
       { source: '/one/up', has: [{ type: 'query', key: 'tag' }], destination: `${to}/tags/:tag` },
       { source: '/one/in', has: [{ type: 'query', key: 'tag' }], destination: `${page}/:tag` },
       { source: '/one/query', has: [{ type: 'query', key: 'tag' }], destination: `${to}/tags?own=:tag` },
+      // A list stays one, also with one part.
+      { source: '/one/list/:tag*', destination: '/one/up' },
+      { source: '/one/lists/:tag*', destination: '/tags-in' },
       // A file, also with a slash at the end.
       { source: '/note-as', destination: '/note.txt' },
       { source: '/note-slash', destination: '/note.txt/' },

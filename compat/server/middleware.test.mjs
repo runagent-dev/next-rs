@@ -54,6 +54,9 @@ const requests = [
   ['POST', '/api/echo', as('hostless', text), 'x'],
   // Rules see the cookies of the client, and the page those of middleware.
   ...['bucket', 'unbucket', 'nothing'].flatMap((name) => [{}, { cookie: 'bucket=old; a=b' }].map((headers) => ['GET', '/by-cookie', as(name, headers)])),
+  // A rule that has a place for one value, and the request has two.
+  ...['/one', '/one-after'].flatMap((path) => [{}, as('nothing'), as('headers'), as('cookies'), as('status'), rsc].flatMap((headers) => ['?tag=a', '?tag=a&tag=b', '?tag=a&tag=b&_rsc'].map((query) => ['GET', path + query, headers]))),
+  ['GET', '/_next/data/BUILD/one.json?tag=a&tag=b'], ['POST', '/one?tag=a&tag=b', as('read', text), 'x'],
   // The status of a prerendered route is its own.
   ...['nothing', 'status', 'headers', 'cookies'].map((name) => ['GET', '/fixed', as(name)]),
   ...['/hi.txt', '/dash', '/static', '/legacy', '/nope', '/fixed'].map((to) => ['GET', `/any?a=1&to=${encodeURIComponent(to)}`, as('clone')]),
@@ -76,7 +79,7 @@ const requests = [
   ['POST', '/api/echo', as('body')], ['GET', '/api/echo', as('read')],
   // Answers of its own.
   ...['stream', 'empty', 'location', 'throw', 'elsewhere', 'permanent'].flatMap((name) => ['GET', 'HEAD', 'POST'].map((method) => [method, '/dash', as(name)])),
-  ['GET', '/legacy', as('throw')], ['GET', '/hi.txt', as('throw')], ['GET', '/dash?_rsc', as('throw', rsc)],
+  ['GET', '/legacy', as('throw')], ['GET', '/hi.txt', as('throw')], ['GET', '/dash?_rsc', as('throw', rsc)], ['GET', '/dash', as('throw', rsc)],
   ...['/static', '/static?a=b', 'https://example.com/x', '//example.com/x'].flatMap((to) => ['redirect'].map((name) => ['GET', `/dash?do=${name}&to=${encodeURIComponent(to)}`])),
   // Rewrites.
   ...['/static', '/dash?new=1', '/blog/built', '/blog/other', '/api/echo?z=1', '/legacy', '/legacy?y=2', '/old/1', '/old/3', '/hi.txt', '/nope', '/before', '/after', '/moved', '/?a=1&a=2', '/caf%C3%A9'].flatMap((to) => [
@@ -248,6 +251,45 @@ describe('middleware', { concurrency: 4 }, () => {
       ...['GET', 'POST'].map((method) => [method, `/_next/data/BUILD/any.json?to=${encodeURIComponent(path)}`, as('clone')]),
     ]));
   });
+
+  for (const base of ['', '/base']) {
+    test(`RTE-1 RTE-6 a path that a page does not have${base && ', with a base path'}`, { skip, concurrency: 8 }, async (t) => {
+      const heard = 'export const getServerSideProps = ({ params, req }) => ({ props: { params, heard: req.headers["next-url"] ?? null } });\nexport default (props) => <p>{JSON.stringify(props)}</p>;';
+      const only = (at) => `export const getStaticPaths = () => ({ paths: ['/${at}/a'], fallback: false });\nexport const getStaticProps = ({ params }) => ({ props: params });\nexport default ({ id }) => <p>{id}</p>;`;
+      const kept = "export const dynamicParams = false;\nexport const generateStaticParams = () => [{ id: 'a' }];\nexport default async ({ params }) => <p>{(await params).id}</p>;";
+      const files = {
+        'pages/only/[...rest].jsx': heard,
+        // Nothing else has their other paths.
+        'pages/single/[id].jsx': only('single'),
+        'app/alone/[id]/page.jsx': kept,
+        'pages/only/[id].jsx': only('only'),
+        'pages/api/heard.js': 'export default (req, res) => res.json({ heard: req.headers["next-url"] ?? null });',
+        'app/kept/[id]/page.jsx': kept,
+        'app/kept/[...rest]/page.jsx': 'export default async ({ params }) => <p>rest {JSON.stringify(await params)}</p>;',
+      };
+      const app = await build('fixtures/apps/middleware', {
+        prepare(dir) {
+          if (base) configure(dir, `basePath: '${base}'`);
+          const config = join(dir, 'next.config.mjs');
+          writeFileSync(config, readFileSync(config, 'utf8').replace('fallback: []', "fallback: [{ source: '/only/:id', destination: '/dash?from=fallback' }]"));
+          for (const [file, text] of Object.entries(files)) {
+            mkdirSync(dirname(join(dir, file)), { recursive: true });
+            writeFileSync(join(dir, file), text);
+          }
+        },
+      });
+      const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+      const paths = ['/only/a', '/only/c', '/only/a/b', '/kept/a', '/kept/c', '/kept/a/b', '/single/a', '/single/c', '/alone/a', '/alone/c'];
+      await compare(t, app, servers, paths.flatMap((path) => [
+        ...[{}, as('nothing'), rsc].map((headers) => ['GET', base + path, headers]), // Reviewed difference: here `next start` fails with 500 when a wider route has the path (decision 0005).
+        ...(base + path === '/kept/c' ? [] : [['GET', `${base}${path}?_rsc`, rsc]]),
+        // Known difference (decision 0005): `next start` refuses the method before it looks for the path.
+        ...(/^\/(only|single)\/c$/.test(path) ? [] : [['POST', base + path]]),
+        ['GET', `${base}/_next/data/BUILD${path}.json`], ['GET', `${base}/any?to=${encodeURIComponent(path)}`, as('clone')],
+      ]));
+      await compare(t, app, servers, ['/api/heard', '/only/a/b', '/legacy'].map((path) => ['GET', base + path, { 'next-url': '/from' }]));
+    });
+  }
 
   test('RTE-6 middleware of an app without a pages folder equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/app-only', { prepare: (dir) => cpSync(join(root, 'fixtures/apps/middleware/proxy.js'), join(dir, 'proxy.js')) });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { copy, rootOf, routingRules, unsupported, withoutBun } from './index.mjs';
@@ -126,33 +127,60 @@ test('BLD-3 RTE-6 an address with a page in both folders is refused by name, wit
   assert.deepEqual(found(['/live'], ['/en/live'], [], null), []);
 });
 
-test('RTE-1 a parameter from a condition has the name that next start gives it', () => {
-  // `getSafeParamName` in shared/lib/router/utils/prepare-destination.ts: only the letters of the key.
-  const rule = (has, destination) => {
-    const routing = { beforeMiddleware: [], beforeFiles: [{ source: '/a', has, destination }], afterFiles: [], fallback: [], dynamicRoutes: [] };
-    return routingRules(routing, {}).beforeFiles[0].destination;
+/** What the build makes of rules of next.config, and what we make of that. */
+function rulesOf({ beforeFiles = [], redirects = [], headers = [] }) {
+  const convert = createRequire(join(oracle, 'package.json'))('next/dist/compiled/@vercel/routing-utils/superstatic');
+  const as = (rules, name) => rules.map((rule) => {
+    const { dest, headers, status } = convert[name]([rule])[0];
+    return { source: rule.source, sourceRegex: '^/a$', has: rule.has, ...(dest && { destination: dest }), ...(headers && { headers }), ...(status && { status }) };
+  });
+  const routing = {
+    beforeMiddleware: [...as(headers, 'convertHeaders'), ...as(redirects, 'convertRedirects')],
+    beforeFiles: as(beforeFiles, 'convertRewrites'), afterFiles: [], fallback: [], dynamicRoutes: [],
   };
+  return routingRules(routing, { beforeFiles }, { redirects, headers, convert });
+}
+
+test('RTE-1 a parameter from a condition has the name that next start gives it', { skip }, () => {
+  // `getSafeParamName` in shared/lib/router/utils/prepare-destination.ts: only the letters of the key.
+  const rule = (has, destination) => rulesOf({ beforeFiles: [{ source: '/a', has, destination }] }).beforeFiles[0].destination;
   const user = [{ type: 'header', key: 'x-user' }];
-  assert.equal(rule(user, '/b?x-user=$x-user'), '/b?xuser=$xuser');
-  // The build keeps the letters of the app here, and not in the condition.
-  assert.equal(rule(user, '/b?X-User=$X-User'), '/b?xuser=$xuser');
+  assert.equal(rule(user, '/b'), '/b?xuser=$xuser');
+  // The name of a header is in small letters.
+  assert.equal(rule([{ type: 'header', key: 'X-User' }], '/b'), '/b?xuser=$xuser');
+  assert.equal(rule([{ type: 'query', key: 'productId' }], '/b'), '/b?productId=$productId');
   // The query of the app wins.
-  assert.equal(rule(user, '/b?xuser=me&x-user=$x-user'), '/b?xuser=me');
+  assert.equal(rule(user, '/b?xuser=me'), '/b?xuser=me');
   // No letters, no name.
-  assert.equal(rule([{ type: 'query', key: '1' }], '/b?1=$1'), '/b');
-  assert.equal(rule([{ type: 'query', key: 'id' }], '/b?id=$id'), '/b?id=$id');
+  assert.equal(rule([{ type: 'query', key: '1' }], '/b'), '/b');
+  assert.equal(rule([{ type: 'query', key: 'id' }], '/b'), '/b?id=$id');
   // A condition with a value names nothing by its key.
-  assert.equal(rule([{ type: 'query', key: 'a1', value: 'x' }], '/b?a1=$a1'), '/b?a1=$a1');
+  assert.equal(rule([{ type: 'query', key: 'a1', value: 'x' }], '/b?a1=1'), '/b?a1=1');
   assert.equal(rule(undefined, '/b?x-user=1'), '/b?x-user=1');
+  // The app can use it anywhere, and then the path has it and the query needs none.
+  assert.equal(rule(user, '/b/:xuser'), '/b/$xuser');
+  assert.equal(rule(user, '/b/:xuser*?own=:xuser'), '/b/$xuser?own=$xuser');
+  assert.equal(rule(user, 'https://:xuser.a.test/b'), 'https://$xuser.a.test/b');
 });
 
-test('RTE-1 the build says where a rule has a place for one value', () => {
+test('RTE-1 the values of redirects and headers have the parameters of conditions', { skip }, () => {
+  const has = [{ type: 'header', key: 'x-user' }];
+  const { beforeMiddleware: [first, second, go] } = rulesOf({
+    headers: [
+      { source: '/a', has, headers: [{ key: 'x-a', value: ':xuser' }] },
+      // The build keeps only the last cookie.
+      { source: '/a', has, headers: [{ key: 'Set-Cookie', value: 'a=1' }, { key: 'x-b', value: '2' }, { key: 'Set-Cookie', value: 'b=:xuser' }] },
+    ],
+    redirects: [{ source: '/a', has, destination: 'https://:xuser.a.test/:xuser?own=:xuser', permanent: false }],
+  });
+  assert.deepEqual(first.headers, { 'x-a': '$xuser' });
+  assert.deepEqual([second.headers, second.cookies], [{ 'x-b': '2' }, ['a=1', 'b=$xuser']]);
+  assert.deepEqual(go.headers, { Location: 'https://$xuser.a.test/$xuser?own=$xuser' });
+});
+
+test('RTE-1 the build says where a rule has a place for one value', { skip }, () => {
   // `safeCompile` in shared/lib/router/utils/prepare-destination.ts throws when such a parameter has several.
-  const single = (destination, key = 'tag', condition = {}) => {
-    const has = [{ type: 'query', key, ...condition }];
-    const routing = { beforeMiddleware: [], beforeFiles: [{ source: '/a', has, destination: '/b' }], afterFiles: [], fallback: [], dynamicRoutes: [] };
-    return routingRules(routing, { beforeFiles: [{ source: '/a', has, destination }] }).beforeFiles[0].single;
-  };
+  const single = (destination, key = 'tag', condition = {}) => rulesOf({ beforeFiles: [{ source: '/a', has: [{ type: 'query', key, ...condition }], destination }] }).beforeFiles[0].single;
   assert.deepEqual(single('https://a.test:80/b/:tag'), ['tag']);
   assert.deepEqual(single('/b/:tag*?x=:tag'), ['tag']);
   assert.deepEqual(single('https://:tag.a.test/b'), ['tag']);
@@ -160,6 +188,10 @@ test('RTE-1 the build says where a rule has a place for one value', () => {
   for (const other of ['/b', '/b/:tag*', '/b/:tag+', '/b/:tags', '/b/:other']) assert.equal(single(other), undefined, other);
   // A pattern takes one value.
   assert.equal(single('/b/:tag', 'tag', { value: '(?<tag>.*)' }), undefined);
+  // Of two rules that differ only in what they set, each has its own.
+  const has = [{ type: 'query', key: 'tag' }];
+  const { beforeMiddleware } = rulesOf({ headers: [':tag*', ':tag'].map((value) => ({ source: '/a', has, headers: [{ key: 'x-tag', value }] })) });
+  assert.deepEqual(beforeMiddleware.map((route) => route.single), [undefined, ['tag']]);
 });
 
 test('BLD-2 the files are copied from a folder that holds the app and what it traces', () => {

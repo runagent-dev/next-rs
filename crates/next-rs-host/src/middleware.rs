@@ -115,6 +115,9 @@ impl Service {
         own.headers_mut().insert(INVOKE, for_worker(&message)?);
         let mut response = self.proxy.send(own, address).await?;
         let Some(answer) = response.headers_mut().remove(INVOKE) else {
+            if let Some(redirect) = self.wrong_param_of_error(&init, &parts.headers) {
+                return Ok(Turn::Answer(redirect?));
+            }
             // The page for an error, which is not for next.config to change.
             // Without one, it is only a text.
             if is_rsc && self.manifest.error.run.is_some() {

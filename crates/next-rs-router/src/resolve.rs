@@ -91,8 +91,8 @@ impl State {
     }
 
     /// Routing ends here; the state is not used again.
-    fn finish(&mut self, change: impl FnOnce(&mut Resolution)) -> Flow {
-        let state = State {
+    fn take(&mut self) -> Self {
+        State {
             url: self.url.clone(),
             headers: std::mem::take(&mut self.headers),
             status: self.status,
@@ -100,8 +100,11 @@ impl State {
             locale: self.locale.clone(),
             is_rewritten: self.is_rewritten,
             told: HeaderMap::new(),
-        };
-        Flow::Done(Box::new(state.done(change)))
+        }
+    }
+
+    fn finish(&mut self, change: impl FnOnce(&mut Resolution)) -> Flow {
+        Flow::Done(Box::new(self.take().done(change)))
     }
 }
 
@@ -207,6 +210,8 @@ fn match_route(
     let lists: Vec<String> = lists.iter().filter(is_added).cloned().collect();
     let kept_locale = groups.numbered.first().cloned().flatten();
     // Only a repeated parameter has a `.0`.
+    let cookies = rule.route.cookies.iter();
+    let cookies = cookies.map(|value| ("set-cookie".to_owned(), fill(value)));
     let is_refused = rule
         .route
         .single
@@ -235,6 +240,7 @@ fn match_route(
                 }
                 (fill(k), fill(v))
             })
+            .chain(cookies)
             .collect(),
         lists,
         groups,
@@ -352,12 +358,8 @@ impl Router {
             (Some(i18n), Some(asked)) => self.exact_of(i18n, asked, url, request),
             _ => self.exact(url, request),
         };
-        // Without `useFileSystemPublicRoutes`, only a rewrite leads to a page.
-        let shows = |state: &State, name: &str| {
-            state.is_rewritten || !self.hidden.contains(name.strip_suffix('/').unwrap_or(name))
-        };
         let exact = self.data_first(&state.url, request, exact);
-        if let Some(target) = exact.filter(|target| shows(&state, &target.pathname)) {
+        if let Some(target) = exact.filter(|target| self.shows(&state, &target.pathname)) {
             let lists = std::mem::take(&mut state.lists);
             return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
         }
@@ -377,16 +379,33 @@ impl Router {
         } else {
             dynamic(&state.url)
         };
-        if let Some(target) = target.filter(|target| shows(&state, &target.pathname)) {
+        if let Some(target) = target.filter(|target| self.shows(&state, &target.pathname)) {
+            if target.is_unknown {
+                return self.nothing(state, request);
+            }
             let lists = std::mem::take(&mut state.lists);
             return state.done(|r| self.set_target(r, Target { lists, ..target }, request));
         }
         if let Flow::Done(done) = self.apply_rewrites(&self.fallback, &mut state, request) {
             return *done;
         }
-        let missing = state.url.path().to_owned();
+        self.nothing(state, request)
+    }
+
+    /// Without `useFileSystemPublicRoutes`, only a rewrite leads to a page.
+    fn shows(&self, state: &State, name: &str) -> bool {
+        state.is_rewritten || !self.hidden.contains(name.strip_suffix('/').unwrap_or(name))
+    }
+
+    /// No output has the address.
+    fn nothing(&self, state: State, request: &Request<'_>) -> Resolution {
         let no_fallback = self.without_fallback(&state, request);
-        let no_fallback = no_fallback.filter(|route| shows(&state, route));
+        let no_fallback = no_fallback.filter(|route| self.shows(&state, route));
+        let path = state.url.path();
+        // The page took the base path out of the address.
+        let own = path.strip_prefix(&self.base_path);
+        let missing = own.filter(|_| no_fallback.is_some()).unwrap_or(path);
+        let missing = missing.to_owned();
         let locale = state.locale.as_ref();
         let locale = locale.map(|asked| asked.at_first(no_fallback.is_some()));
         state.done(|r| {
@@ -459,6 +478,7 @@ impl Router {
                 url,
                 route_matches: None,
                 lists: BTreeSet::new(),
+                is_unknown: false,
             });
         }
         let request = Request {
@@ -472,7 +492,8 @@ impl Router {
                 keeps_query: false,
             },
         };
-        self.dynamic(&url, &request, None)
+        let found = self.dynamic(&url, &request, None);
+        found.filter(|target| !target.is_unknown)
     }
 
     /// `processRoutes`
@@ -610,6 +631,9 @@ impl Router {
                 return done;
             }
             if let Some(target) = self.rewritten(state, request) {
+                if target.is_unknown {
+                    return Flow::Done(Box::new(self.nothing(state.take(), request)));
+                }
                 let lists = std::mem::take(&mut state.lists);
                 return state.finish(|r| self.set_target(r, Target { lists, ..target }, request));
             }
@@ -639,6 +663,7 @@ impl Router {
                 url: checked.clone(),
                 route_matches: None,
                 lists: BTreeSet::new(),
+                is_unknown: false,
             })
         })
     }
@@ -698,9 +723,22 @@ impl Router {
                     url: url.clone(),
                     route_matches: None,
                     lists: BTreeSet::new(),
+                    is_unknown: false,
                 });
             }
-            let matched = match_route(rule, url, &NONE, request, true)?;
+            let Some(matched) = match_route(rule, url, &NONE, request, true) else {
+                // The page has no such path (`fallback: false`). `next start` then routes once more
+                // (`NoFallbackError` in `router-server.ts`). But the page took the base path out of the
+                // address (`handleBasePath`), so nothing else matches.
+                return (!self.base_path.is_empty()).then(|| Target {
+                    pathname: route.to_owned(),
+                    url_pathname: path.to_owned(),
+                    url: url.clone(),
+                    route_matches: None,
+                    lists: BTreeSet::new(),
+                    is_unknown: true,
+                });
+            };
             Some(target(url, &matched, route.to_owned()))
         })
     }
@@ -755,6 +793,7 @@ impl Router {
             url: url.clone(),
             route_matches: None,
             lists: BTreeSet::new(),
+            is_unknown: false,
         }))
     }
 
@@ -830,6 +869,7 @@ fn target(url: &Url, matched: &Matched, pathname: String) -> Target {
         url: resolved,
         route_matches: Some(numbered.chain(named).collect::<BTreeMap<_, _>>()),
         lists: BTreeSet::new(),
+        is_unknown: false,
     }
 }
 

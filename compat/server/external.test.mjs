@@ -78,6 +78,8 @@ const queries = [
   ...['', '/a', '/sale', '/men/sale', '/sale/men', '/men/sale?path=x'].map((rest) => `/pick${rest}`), '/note-as', '/note-slash', '/note.txt',
   ...['/sort', '/sort-as'].flatMap((path) => ['', '/a', '/a/b', '/a/b?path=c'].map((rest) => path + rest)),
   '/shop-two/end', '/shop-two/a/end', '/shop-two/a/b/end', '/shop-two/a/end/x', '/by-host', '/by-host?tenant=other', '/by-host/x', '/by-host-only', '/by-host-name', '/by-header', '/by-header/x',
+  '/named/head', '/named/go/7', '/named/away', '/named/up', '/named/up/a/b?x=1', '/named/in', '/named/in/a?x=1', '/named/list/7?x=1', '/named/query/7?x=1', '/cookies/7',
+  ...['choose', 'chosen'].flatMap((rule) => ['', '?product-id=22', '?product-id=22&productid=own'].map((query) => `/named/${rule}${query}`)),
   ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
 ];
 
@@ -143,7 +145,10 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
   }
 
   test('RTE-1 RTE-6 a repeated parameter does not fill the place of one value', { skip, concurrency: 8 }, async (t) => {
-    const paths = ['up', 'in', 'query', 'go', 'head'].flatMap((rule) => ['?tag=one', '?tag=one&tag=two', '?tag=&tag=', '?other=1'].map((query) => `/one/${rule}${query}`));
+    const paths = [
+      ...['up', 'in', 'query', 'go', 'head', 'heads'].flatMap((rule) => ['?tag=one', '?tag=one&tag=two', '?tag=&tag=', '?other=1'].map((query) => `/one/${rule}${query}`)),
+      ...['list', 'lists'].flatMap((rule) => ['', '/a', '/a/b', '?tag=a'].map((rest) => `/one/${rule}${rest}`)),
+    ];
     await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ['POST', path, text, 'x'], ['GET', path, { rsc: '1' }]]));
   });
 

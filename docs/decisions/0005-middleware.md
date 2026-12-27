@@ -50,6 +50,8 @@ as in `next start`. Files keep their address.
 
 ## Not done
 
+- A `POST` for an unknown path of a page with `getStaticProps` and `fallback: false` gets the page for 404, or what a `fallback`
+  rewrite or a wider route gives. `next start` refuses it with 405 first.
 - Middleware in Go: `next-rs build` refuses it by name.
 - The bodies that wait for middleware have a limit each, but not together, as in `next start`. A limit for all of them
   comes with the other limits of Phase 5.
@@ -60,6 +62,8 @@ as in `next start`. Files keep their address.
 - For an unknown path of a `fallback: false` page, `next start` with languages begins again without the language in the
   address. So `/fr/only/a` gets the rules and middleware of the default language, and with a base path its data even
   redirects to an address outside of the app. We keep the language: the `fallback` rewrites apply, then the answer is 404.
+- Where a page with `dynamicParams = false` does not have a path, and a wider route of the app folder does, `next start`
+  answers the client router with 500. We send it the data of the wider route.
 - Of a body longer than `proxyClientMaxBodySize`, `next start` sends only the start to another server, also when no
   middleware reads it. We send all of it, as it streams through and takes no memory. After middleware the limit applies.
 - With `skipTrailingSlashRedirect`, `/_next/data/<build>/a.json/` leads to the data of `/a`. Middleware sees `/a`
@@ -100,8 +104,8 @@ as in `next start`. Files keep their address.
   a request for each rewrite, and middleware runs again. We rewrite in place.
 - When middleware rewrites to a path that nobody can decode, and an intercepting route could match it, `next start`
   answers 500. We answer 400, as both do for other routes.
-- Middleware and the app see `x-forwarded-*` of a client, whatever the end of the name, and `forwarded` only when the
-  client is a trusted proxy (`--trusted-proxy`, SEC-3).
+- Only a trusted proxy (`--trusted-proxy`, SEC-3) can send `forwarded` and headers that begin with `x-forwarded-`. We
+  remove those of all others before middleware and the app see them.
   `next start` believes everybody.
 - The app does not see `x-invoke-path`, `x-invoke-query` and `x-invoke-output` of a client. Older versions of Next.js
   took orders from them.

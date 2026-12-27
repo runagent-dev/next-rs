@@ -92,25 +92,16 @@ function assetPath(prefix = '') {
 /**
  * `next start` names what a condition without a value finds after the letters of its key
  * (`getSafeParamName`). The build uses the whole key, which then is no name for a parameter.
+ * The rule for the build with those names, or `undefined` when it has none.
  */
-function safeNames(route) {
-  if (route.destination === undefined || !route.has) return route;
-  const [path, query = ''] = route.destination.split('?');
-  const names = new Set();
-  const pairs = query.split('&').filter(Boolean).flatMap((pair) => {
-    // The key as the app wrote it. The condition has the name of a header in small letters.
-    const [, key] = /^([^=]+)=(?:\$|%24)\1$/.exec(pair) ?? [];
-    const found = key && route.has.find((c) => !c.value && c.key && encodeURIComponent(c.key) === (c.type === 'header' ? key.toLowerCase() : key));
-    const name = found && found.key.replace(/[^a-zA-Z]/g, '');
-    if (!found || name === key) {
-      names.add(pair.split('=')[0]);
-      return [pair];
-    }
-    if (!name || names.has(name)) return [];
-    names.add(name);
-    return [`${name}=$${name}`];
+function withNames(rule) {
+  if (!rule.has?.some((c) => !c.value && c.key)) return undefined;
+  const has = rule.has.flatMap((c) => {
+    if (c.value || !c.key) return [c];
+    const key = (c.type === 'header' ? c.key.toLowerCase() : c.key).replace(/[^a-zA-Z]/g, '');
+    return key ? [{ ...c, key }] : [];
   });
-  return { ...route, destination: pairs.length > 0 ? `${path}?${pairs.join('&')}` : path };
+  return { ...rule, has };
 }
 
 /**
@@ -123,11 +114,12 @@ function safeNames(route) {
  *   that it adds from the source (`convertRewrites`).
  * - The build adds them when the path of the destination has no parameter, and `next start` when it has none
  *   that the request has (`prepareDestination`). So `/a/:id/:path*` to `/b/:path*` adds `id` for `/a/1`.
+ * - The build keeps one header of a name, so only the last cookie of a rule. `next start` sends them all.
  * - Redirects do not apply to `/_next` (`buildCustomRoute` in server/lib/router-utils/filesystem.ts).
  * - With `i18n`, the build puts a locale before every dynamic route, whatever it is, and before those of
  *   the app folder (`appRoutes`), which have none.
  */
-export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [], convertRewrites, redirects = [], headers = [] } = {}) {
+export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [], convert, redirects = [], headers = [] } = {}) {
   const suffix = /\((\\\.rsc\|\\\.segments\/\.\+\\\.segment\\\.rsc)(\|?)\)/;
   const anyLocale = '(?<nextLocale>[^/]{1,})';
   const withLocale = (route) => {
@@ -152,12 +144,21 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     const single = [...new Set(singleIn(text))].filter((name) => found.includes(name));
     return single.length > 0 ? { ...route, single } : route;
   };
-  const isSame = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
-  const asWritten = (route) => {
-    const rule = (isRedirect(route) ? redirects : headers).find((r) => r.source === route.source && isSame(r.has, route.has) && isSame(r.missing, route.missing));
-    return rule ? withSingle(route, rule.destination ?? rule.headers.map(({ key, value }) => `${key} ${value}`).join(' ')) : route;
+  const isCookie = ({ key }) => key.toLowerCase() === 'set-cookie';
+  // The build converts them one by one, first the headers (`onBuildComplete` in build/adapter/build-complete.ts).
+  const written = [...headers, ...redirects];
+  const asWritten = (route, at) => {
+    const rule = written[at];
+    if (rule?.source !== route.source || rule.internal) return route;
+    const named = withNames(rule) ?? rule;
+    if (rule.destination !== undefined) return withSingle({ ...route, headers: convert.convertRedirects([named], 307)[0].headers }, rule.destination);
+    const headersOf = (all) => convert.convertHeaders([{ ...named, headers: all }])[0].headers;
+    const cookies = rule.headers.filter(isCookie);
+    const several = cookies.length > 1 && { cookies: cookies.flatMap((cookie) => Object.values(headersOf([cookie]))) };
+    const own = { ...route, headers: headersOf(several ? rule.headers.filter((header) => !isCookie(header)) : rule.headers), ...several };
+    return withSingle(own, rule.headers.map(({ key, value }) => `${key} ${value}`).join(' '));
   };
-  const beforeMiddleware = routing.beforeMiddleware.map(asWritten).map(safeNames).map((route) => (
+  const beforeMiddleware = routing.beforeMiddleware.map(asWritten).map((route) => (
     isRedirect(route) ? { ...route, sourceRegex: route.sourceRegex.replace('^', `^(?!${assets})`) } : route
   ));
   // A rule for all locales. The locale is no parameter of the app (`prepareDestination`).
@@ -167,26 +168,29 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     return { ...route, destination, ...(new RegExp(`^${basePath}/\\$1(?=[/?]|$)`).test(destination) && { keepsLocale: true }) };
   };
   const namesOf = (pairs) => pairs.map((pair) => decodeURIComponent(pair.split('=')[0]));
+  const destinationOf = (rule) => convert.convertRewrites([rule], ['nextInternalLocale'])[0].dest;
   /** What goes into the query when the request has none of the parameters in the path (`groups`). */
   const whenAbsent = (route, rule, isList) => {
     const locale = route.source.includes('/:nextInternalLocale(') ? '1' : undefined;
     const groups = [...route.destination.split('?')[0].matchAll(/\$(\w+)/g)].map(([, name]) => name).filter((name) => name !== locale);
     // The value of a condition is always there.
-    if (!convertRewrites || !/[*?]/.test(route.source) || groups.length === 0 || groups.some((name) => !/^\d+$/.test(name))) return undefined;
-    const [{ dest }] = convertRewrites([{ ...rule, destination: '/' }], ['nextInternalLocale']);
+    if (!/[*?]/.test(route.source) || groups.length === 0 || groups.some((name) => !/^\d+$/.test(name))) return undefined;
+    const dest = destinationOf({ ...(withNames(rule) ?? rule), destination: '/' });
     const own = new Set(new URLSearchParams(rule.destination.split('?')[1]).keys());
-    const pairs = (safeNames({ ...route, destination: dest }).destination.split('?')[1] ?? '').split('&').filter(Boolean);
+    const pairs = (dest.split('?')[1] ?? '').split('&').filter(Boolean);
     // The locale is no parameter of the app.
     own.add('nextInternalLocale');
     const more = pairs.filter((pair) => !own.has(namesOf([pair])[0]) && !groups.includes(/^[^=]*=(?:\$|%24)(\d+)$/.exec(pair)?.[1]));
     if (more.length === 0) return undefined;
     return { groups, query: more.join('&'), added: namesOf(more), lists: namesOf(more).filter(isList) };
   };
-  const withQuery = (phase) => routing[phase].map(keepsLocale).map(safeNames).map((route, at) => {
+  const withQuery = (phase) => routing[phase].map((built, at) => {
     // The build converts them one by one (`buildRewriteItem`), and two can have the same source.
     const rule = rewrites[phase]?.[at];
-    const written = rule?.source === route.source && !rule.internal ? rule.destination : undefined;
-    if (written === undefined) return route;
+    if (rule?.source !== built.source || rule.internal) return keepsLocale(built);
+    const named = withNames(rule);
+    const route = keepsLocale(named ? { ...built, destination: destinationOf(named) } : built);
+    const written = rule.destination;
     const ownQuery = [...new URLSearchParams(written.split('?')[1])].length;
     const added = namesOf((route.destination.split('?')[1] ?? '').split('&').slice(ownQuery));
     const isList = (name) => new RegExp(`:${name}(\\(.*\\))?[*+]`).test(route.source);
@@ -608,7 +612,7 @@ async function write(ctx, out) {
       basePath: config.basePath,
       caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes),
       i18n: config.i18n,
-      convertRewrites: createRequire(join(projectDir, 'package.json'))('next/dist/compiled/@vercel/routing-utils/superstatic').convertRewrites,
+      convert: next('next/dist/compiled/@vercel/routing-utils/superstatic'),
       appRoutes: [...outputs.appPages, ...outputs.appRoutes].map((o) => o.pathname.slice(config.basePath.length)),
     }),
     outputs: result,

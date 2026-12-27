@@ -318,7 +318,7 @@ impl Service {
             request.extensions_mut().insert(locale);
         }
         if resolution.is_refused {
-            return self.refuse_list(request).await;
+            return self.refuse_list(request, &url).await;
         }
         if let Some((location, status)) = &resolution.redirect {
             let status = StatusCode::from_u16(*status)?;
@@ -354,11 +354,8 @@ impl Service {
         {
             return redirect(location.to_str()?, StatusCode::from_u16(status)?);
         }
-        if let Some(path) = &resolution.missing
-            && request.headers().contains_key(DATA)
-            && !(self.manifest.base_path.is_empty() && self.has_app_not_found())
-        {
-            return no_data(path, &resolution.headers);
+        if let Some(response) = self.unknown(&resolution, &url, request.headers()) {
+            return response;
         }
         let mut headers = resolution.headers;
         if let Some(route) = &resolution.no_fallback
@@ -376,7 +373,14 @@ impl Service {
 
     /// A rule of next.config has a place for one value, and the client repeats the parameter. `next start` cannot
     /// fill it (`safeCompile`), and answers with the page for 500.
-    async fn refuse_list(&self, request: Request<RequestBody>) -> Result<Response<Body>, Error> {
+    async fn refuse_list(
+        &self,
+        request: Request<RequestBody>,
+        url: &Url,
+    ) -> Result<Response<Body>, Error> {
+        if let Some(location) = self.wrong_param_of_error(url, request.headers()) {
+            return location;
+        }
         let invoke = Invoke {
             run: Path::new(""),
             status: None,
@@ -624,6 +628,49 @@ impl Service {
         own.rsplit_once(':').map_or(&**own, |(name, _)| name)
     }
 
+    /// What answers for a path that nothing has, when it is not the page for "not found".
+    fn unknown(
+        &self,
+        resolution: &Resolution,
+        url: &Url,
+        request: &HeaderMap,
+    ) -> Option<Result<Response<Body>, Error>> {
+        let route = resolution.no_fallback.as_deref();
+        // The page looks at the parameter before it looks for the path.
+        if route.is_some()
+            && let Some(location) = self.wrong_param(Kind::Pages, url, request)
+        {
+            return Some(temporary(&location, &resolution.headers));
+        }
+        let path = resolution.missing.as_deref()?;
+        let has_page = self.manifest.base_path.is_empty() && self.has_app_not_found();
+        if has_page || !request.contains_key(DATA) {
+            return None;
+        }
+        let mut headers = resolution.headers.clone();
+        // A page of the app folder says what its answer depends on, also when it does not have the path.
+        if let Some((_, output)) = self.manifest.output(route.unwrap_or_default())
+            && let Output::Function { kind, .. } | Output::Prerender { kind, .. } = output
+            && kind.is_app()
+        {
+            headers.append(header::VARY, HeaderValue::from_static(VARY_RSC));
+        }
+        Some(no_data(path, &headers))
+    }
+
+    /// `_error` checks the `_rsc` of the request as any page does, before it shows the error.
+    pub fn wrong_param_of_error(
+        &self,
+        url: &Url,
+        request: &HeaderMap,
+    ) -> Option<Result<Response<Body>, Error>> {
+        self.manifest.error.run.as_ref()?;
+        let location = self.wrong_param(Kind::Pages, url, request)?;
+        let no_store = HeaderValue::from_static(NO_STORE);
+        let headers = HeaderMap::from_iter([(header::CACHE_CONTROL, no_store)]);
+        Some(temporary(&location, &headers))
+    }
+
     /// Where a request for RSC data with a wrong `_rsc` goes. Only the header counts here, not a path that ends in
     /// `.rsc`. `handleApiRequest` comes before the check.
     fn wrong_param(&self, kind: Kind, url: &Url, headers: &HeaderMap) -> Option<String> {
@@ -784,10 +831,12 @@ impl Service {
         if kind.is_app() && self.router.could_be_intercepted(&target.url_pathname) {
             return HeaderValue::from_str(&format!("{VARY_RSC}, {NEXT_URL}")).ok();
         }
-        request.remove(NEXT_URL);
         // `handleApiRequest` comes before it.
-        let is_page = is_rsc && kind != Kind::PagesApi;
-        (kind.is_app() || is_page).then_some(HeaderValue::from_static(VARY_RSC))
+        if kind == Kind::PagesApi {
+            return None;
+        }
+        request.remove(NEXT_URL);
+        (kind.is_app() || is_rsc).then_some(HeaderValue::from_static(VARY_RSC))
     }
 
     fn prerender(&self, pathname: &str) -> Option<&Prerender> {

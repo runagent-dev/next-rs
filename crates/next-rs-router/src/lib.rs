@@ -55,6 +55,9 @@ pub struct Route {
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+    /// The cookies of a rule that sets several. They are not in `headers`, which has one for a name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub has: Vec<Condition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -199,6 +202,8 @@ pub struct Target {
     pub route_matches: Option<BTreeMap<String, String>>,
     /// The parameters of the query that are lists, whatever their number of values.
     pub lists: BTreeSet<String>,
+    /// Nothing answers: the page has no such path, and routing ends there. It does not leave this crate.
+    pub(crate) is_unknown: bool,
 }
 
 /// `ResolveRoutesResult`. With no target, redirect, rewrite or status, nothing matched (404).

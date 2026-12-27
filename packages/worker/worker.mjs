@@ -190,15 +190,18 @@ async function renderError(thrown, req, res, isBeforePage) {
   // With a function the page can be made again, and only the function knows the current version.
   if (useOwn && own.page && !own.run) return sendPage(res, own);
   const handler = (useOwn && own.run) || run;
-  if (!handler) {
-    if (isBeforePage) {
-      // `renderError` in server/base-server.ts. The error of a page does not get there.
-      res.setHeader('cache-control', NO_STORE);
-      res.setHeader('etag', etagOf(require, 'Internal Server Error'));
-    }
-    return sendText(res, 'Internal Server Error');
-  }
+  if (!handler) return sendFailure(res, isBeforePage);
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });
+}
+
+/** What is left when no page can show the error. */
+function sendFailure(res, isBeforePage) {
+  if (isBeforePage) {
+    // `renderErrorToResponseImpl` in server/base-server.ts. The error of a page does not get there.
+    res.setHeader('cache-control', NO_STORE);
+    res.setHeader('etag', etagOf(require, 'Internal Server Error'));
+  }
+  sendText(res, 'Internal Server Error');
 }
 
 function sendText(res, text) {
@@ -331,7 +334,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
       console.error(second);
       if (res.headersSent) return res.destroy();
       res.statusCode = 500;
-      sendText(res, 'Internal Server Error');
+      sendFailure(res, isBeforePage);
     }
   }
 });

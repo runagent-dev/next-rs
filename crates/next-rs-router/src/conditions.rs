@@ -28,7 +28,7 @@ pub struct Compiled {
 enum Actual {
     None,
     One(String),
-    /// A repeated query parameter.
+    /// A repeated query parameter, or a list that an earlier rewrite put there.
     Many(Vec<String>),
 }
 
@@ -144,9 +144,10 @@ impl Compiled {
             ConditionKind::Query => {
                 let values = url.query_pairs().filter(|(k, _)| k == key);
                 let mut values: Vec<_> = values.map(|(_, v)| v.into_owned()).collect();
-                if sent.lists.contains(key) {
+                if sent.lists.contains(key) && !values.is_empty() {
                     let parts = values.iter().flat_map(|value| value.split('/'));
-                    values = parts.map(str::to_owned).collect();
+                    // Also one part is a list.
+                    return Actual::Many(parts.map(str::to_owned).collect());
                 }
                 match values.len() {
                     0 => Actual::None,

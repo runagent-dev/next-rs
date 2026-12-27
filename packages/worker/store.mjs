@@ -6,6 +6,8 @@ import { connect } from 'node:net';
 const YES = 1;
 export const NO_REDIS = 2;
 const FORGET = 3;
+/** Redis has only something older, or nothing. */
+export const BEHIND = 4;
 
 const number = (value) => {
   const bytes = Buffer.alloc(4);
@@ -68,7 +70,7 @@ export function openStore(path, onForget) {
 
   return {
     /**
-     * The value of a key if it is newer than `than`: `{ status, replaced, value }`. `replaced` is the time when a page
+     * The value of a key if it is not older than `than`: `{ status, replaced, value }`. `replaced` is the time when a page
      * of the build got its last other version, wherever that is now.
      */
     async get(key, than) {

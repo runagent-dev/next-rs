@@ -55,6 +55,9 @@ pub struct Manifest {
     #[serde(default)]
     pub asset_prefix: String,
     pub routing: Routing,
+    /// The app has a `cacheHandler` or `cacheHandlers`.
+    #[serde(default)]
+    pub own_cache: bool,
     /// By URL pathname, percent-encoded as in a request.
     pub outputs: BTreeMap<String, Output>,
     /// The RSC data of pages, by the name that the build gives it. Not for URLs: `next start` knows
@@ -277,6 +280,21 @@ impl Manifest {
         let own = locale.and_then(|locale| self.by_locale.get(locale));
         let own = own.and_then(|own| own.not_found.as_ref());
         own.unwrap_or(&self.not_found)
+    }
+
+    /// The files of the pages that the server sends itself.
+    #[must_use]
+    pub fn page_files(&self) -> Vec<PathBuf> {
+        let by_locale = self.by_locale.values();
+        let not_found = by_locale.filter_map(|own| own.not_found.as_ref());
+        let all = self.outputs.values().chain(self.data.values());
+        all.chain(not_found)
+            .chain([&self.not_found])
+            .filter_map(|output| match output {
+                Output::Prerender { page, .. } => Some(page.as_ref()?.file.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The output with this pathname, also when it has a slash at the end, and its own pathname.

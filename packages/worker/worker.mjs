@@ -13,6 +13,7 @@
 // lists, params, refused, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
 // of the query that are lists; with `keepCookies`, those in `headers` stay when the handler sets others.
 // With `explain`, nothing of the app runs: the answer is JSON that says what the cache has (`explainCache`).
+// Or { purge: <tags>, run, authority } tells the cache handlers of the app that these tags are old.
 // Or { middleware: <path and query>, authority } runs the middleware. Its answer is in x-next-rs too:
 // { status, headers, inferred }, with the body as it is; `inferred` says that Next.js added the locale to a rewrite. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
@@ -24,7 +25,7 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, earlierMeta, etagOf, explainCache, limitMemory, prepare, properError, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
+import { addTags, earlierMeta, etagOf, explainCache, limitMemory, prepare, properError, purgeTags, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
 import { openStore } from './store.mjs';
 
 const PROTOCOL = 5;
@@ -304,6 +305,17 @@ async function invoke(file, req, res, meta) {
   await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
 }
 
+async function answerPurge(file, tags, res) {
+  try {
+    await purgeTags(require, routeModules.get(await load(file)), join(projectDir, manifest.distDir), tags);
+    res.end();
+  } catch (error) {
+    console.error(error);
+    res.statusCode = 500;
+    res.end(String(error?.message ?? error));
+  }
+}
+
 /** Says what the cache has for a request, without the app. */
 async function explain(file, req, res, meta) {
   const routeModule = routeModules.get(await load(file));
@@ -341,7 +353,8 @@ function takeMessage(req) {
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   let isBeforePage = false;
   try {
-    const { middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, explain: isQuestion, locale, defaultLocale, hasHost } = takeMessage(req);
+    const { purge, middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, explain: isQuestion, locale, defaultLocale, hasHost } = takeMessage(req);
+    if (purge) return await answerPurge(run, purge, res);
     if (hasHost === false) dropHeader(req, 'host');
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.

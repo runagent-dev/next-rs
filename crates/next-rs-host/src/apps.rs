@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::body::Body;
-use crate::explain::Explained;
+use crate::explain::{Address, Explained};
 use crate::limit::{self, Folders};
 use crate::proxy::Proxy;
 use crate::server::{App, Options};
@@ -154,7 +154,11 @@ impl Site {
     }
 
     /// Makes everything with a cache tag old, as `revalidateTag(tag, { expire: 0 })` in the app does.
-    pub async fn purge_tag(&self, tag: &str) {
+    pub async fn purge_tag(&self, tag: &str) -> Result<(), String> {
+        // First the handler of the app, which other servers may share.
+        let safe = service::header_safe(tag);
+        let answer = self.service.purge_in_app(&safe);
+        log::of(Arc::clone(&self.name), answer).await?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let tag = Tag {
             tag: service::header_safe(tag),
@@ -166,6 +170,7 @@ impl Site {
         if let Some((shared, _)) = &self.shared {
             shared.tell_tag(&tag);
         }
+        Ok(())
     }
 
     /// Makes a page old, by the path that the app knows: `revalidatePath`, or `res.revalidate()` for a page of
@@ -173,14 +178,14 @@ impl Site {
     pub async fn purge_path(&self, path: &str) -> Result<(), String> {
         let answer = self.service.purge(path);
         for tag in log::of(Arc::clone(&self.name), answer).await? {
-            self.purge_tag(&tag).await;
+            self.purge_tag(&tag).await?;
         }
         Ok(())
     }
 
     /// What the cache has for an address of the app (OBS-2).
-    pub async fn explain(&self, host: &str, path: &str) -> Result<Explained, String> {
-        let answer = self.service.explain(host, path);
+    pub async fn explain(&self, address: &Address) -> Result<Explained, String> {
+        let answer = self.service.explain(address);
         log::of(Arc::clone(&self.name), answer).await
     }
 
@@ -224,6 +229,7 @@ impl Apps {
         let folders = self.all.iter().map(|site| Folders {
             supervisor: Arc::clone(&site.supervisor),
             dist: site.dist.clone(),
+            sent: site.service.manifest.page_files(),
         });
         let watch = limit::watch(folders.collect(), bytes?);
         Some(AbortOnDropHandle::new(tokio::spawn(watch)))

@@ -17,6 +17,8 @@ use tokio::time::sleep;
 const LOOK: Duration = Duration::from_secs(5);
 /// A look at many files takes this part of the time at most.
 const SHARE: u32 = 50;
+const PAGES: &str = "server/route-cache";
+const VALUES: &str = "cache/fetch-cache";
 
 /// The folders where the workers of one app write (`getFilePath` in
 /// `server/lib/incremental-cache/file-system-cache.ts`).
@@ -24,6 +26,8 @@ pub struct Folders {
     pub supervisor: Arc<Supervisor>,
     /// `.next` in the build.
     pub dist: PathBuf,
+    /// The files that the server sends itself, by the manifest. Without them it would not start again.
+    pub sent: Vec<PathBuf>,
 }
 
 /// One page or value: the files that belong together.
@@ -48,7 +52,12 @@ fn page_of(file: &Path) -> PathBuf {
     }
 }
 
-fn files_in(folder: PathBuf) -> Vec<(PathBuf, fs::Metadata)> {
+/// The files in a folder of `dist`. None when a link leads out of it: they can belong to somebody else.
+fn files_in(dist: &Path, folder: &str) -> Vec<(PathBuf, fs::Metadata)> {
+    let folder = dist.join(folder);
+    if !is_inside(dist, &folder) {
+        return vec![];
+    }
     let (mut folders, mut files) = (vec![folder], vec![]);
     while let Some(folder) = folders.pop() {
         // Missing until a worker writes something.
@@ -65,9 +74,19 @@ fn files_in(folder: PathBuf) -> Vec<(PathBuf, fs::Metadata)> {
     files
 }
 
-/// The pages that the build made. When a worker writes one, it notes the time (`routeCacheLastModified`).
-fn made_by_build(dist: &Path) -> HashSet<PathBuf> {
-    let files = files_in(dist.join("server/route-cache")).into_iter();
+fn is_inside(dist: &Path, folder: &Path) -> bool {
+    match (dist.canonicalize(), folder.canonicalize()) {
+        (Ok(dist), Ok(folder)) => folder.starts_with(dist),
+        // Nothing is there yet.
+        _ => true,
+    }
+}
+
+/// The pages that the build made. When a worker writes one, it notes the time (`routeCacheLastModified`), so an
+/// earlier run of the server can have changed those of the manifest.
+fn made_by_build(dist: &Path, sent: &[PathBuf]) -> HashSet<PathBuf> {
+    let sent = sent.iter().map(|file| page_of(file));
+    let files = files_in(dist, PAGES).into_iter();
     let metas = files.filter(|(path, _)| path.extension().is_some_and(|end| end == "meta"));
     metas
         .filter(|(path, _)| {
@@ -75,6 +94,7 @@ fn made_by_build(dist: &Path) -> HashSet<PathBuf> {
             text.is_ok_and(|text| !text.contains("\"routeCacheLastModified\""))
         })
         .map(|(path, _)| page_of(&path))
+        .chain(sent)
         .collect()
 }
 
@@ -82,9 +102,9 @@ fn made_by_build(dist: &Path) -> HashSet<PathBuf> {
 fn clean(dists: &[PathBuf], made: &HashSet<PathBuf>, limit: u64) {
     let mut entries: HashMap<PathBuf, Entry> = HashMap::new();
     for dist in dists {
-        let pages = files_in(dist.join("server/route-cache")).into_iter();
+        let pages = files_in(dist, PAGES).into_iter();
         let pages = pages.map(|(path, meta)| (page_of(&path), path, meta));
-        let values = files_in(dist.join("cache/fetch-cache")).into_iter();
+        let values = files_in(dist, VALUES).into_iter();
         let values = values.map(|(path, meta)| (path.clone(), path, meta));
         for (name, path, meta) in pages
             .chain(values)
@@ -125,8 +145,27 @@ fn clean(dists: &[PathBuf], made: &HashSet<PathBuf>, limit: u64) {
 /// Watches the folders of all apps, which have one limit together.
 pub async fn watch(apps: Vec<Folders>, limit: u64) {
     let dists: Arc<[PathBuf]> = apps.iter().map(|app| app.dist.clone()).collect();
-    let all = Arc::clone(&dists);
-    let made = spawn_blocking(move || all.iter().flat_map(|dist| made_by_build(dist)).collect());
+    for folder in dists.iter().flat_map(|dist| {
+        let folders = [PAGES, VALUES].map(|folder| dist.join(folder));
+        folders
+            .into_iter()
+            .filter(|folder| !is_inside(dist, folder))
+    }) {
+        let folder = folder.display();
+        log::error(format_args!(
+            "{folder} leads out of the build, so the limit of the cache does not count it"
+        ));
+    }
+    let all: Vec<_> = apps
+        .iter()
+        .map(|app| (app.dist.clone(), app.sent.clone()))
+        .collect();
+    let made = spawn_blocking(move || {
+        let made = all
+            .iter()
+            .flat_map(|(dist, sent)| made_by_build(dist, sent));
+        made.collect()
+    });
     // An error is a panic, which has printed itself.
     let Ok(made) = made.await else { return };
     let made = Arc::new(made);
@@ -182,9 +221,16 @@ mod tests {
         write("cache/fetch-cache/00ff", &"2".repeat(400));
         write(&format!("{pages}/new.body"), &"3".repeat(400));
         write(&format!("{pages}/new.meta"), own);
-        let made = made_by_build(&dist);
+        // A page of the build that an earlier run made again.
+        write(&format!("{pages}/again.html"), "a");
+        write(&format!("{pages}/again.meta"), own);
+        // Somebody else's.
+        let other = tempfile::tempdir().expect("a folder");
+        fs::write(other.path().join("00aa"), "x".repeat(5000)).expect("writes");
+        let sent = [dist.join(format!("{pages}/again.html"))];
+        let made = made_by_build(&dist, &sent);
         let left = || {
-            let mut names: Vec<_> = files_in(dist.clone())
+            let mut names: Vec<_> = files_in(&dist, "")
                 .into_iter()
                 .map(|(path, _)| path.file_name().expect("a name").to_owned())
                 .collect();
@@ -197,9 +243,22 @@ mod tests {
         clean(std::slice::from_ref(&dist), &made, 1000);
         assert_eq!(
             left(),
-            ["00ff", "built.html", "built.meta", "new.body", "new.meta"]
+            [
+                "00ff",
+                "again.html",
+                "again.meta",
+                "built.html",
+                "built.meta",
+                "new.body",
+                "new.meta"
+            ]
         );
         clean(std::slice::from_ref(&dist), &made, 0);
-        assert_eq!(left(), ["built.html", "built.meta"]);
+        let own = ["again.html", "again.meta", "built.html", "built.meta"];
+        assert_eq!(left(), own);
+        fs::remove_dir(dist.join(VALUES)).expect("empty");
+        std::os::unix::fs::symlink(other.path(), dist.join(VALUES)).expect("links");
+        clean(std::slice::from_ref(&dist), &made, 0);
+        assert!(other.path().join("00aa").exists());
     }
 }

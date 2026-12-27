@@ -6,8 +6,9 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFil
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
-import { binary, build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
+import { binary, build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, root, skip } from './harness.mjs';
 import { client, redis } from './redis.mjs';
 
 after(cleanup);
@@ -209,6 +210,65 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  test('CAC-8 an old copy of Redis does not bring old pages back, and lost news come back', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const a = await nextRs(copy(t, nextRs, app, 1), withRedis(store));
+    const own = await client(t, store);
+    const first = await shown(a, '/made');
+    await refreshMade(a);
+    const second = await shown(a, '/made');
+    assert.notEqual(second, first);
+    const entries = async () => (await own.keys('*')).filter((key) => !key.endsWith(':news'));
+    const saved = await Promise.all((await entries()).map(async (key) => [key, await own.hGetAll(key)]));
+    assert.ok(saved.length > 0);
+    await refreshMade(a);
+    const third = await shown(a, '/made');
+    assert.notEqual(third, second);
+    // The page is as before, and only the news say that there was a newer one.
+    for (const [key, entry] of saved) await own.hSet(key, entry);
+    const b = await nextRs(copy(t, nextRs, app, 2), withRedis(store));
+    assert.notEqual(await shown(b, '/made'), second, 'the old copy');
+
+    // All is gone, and at once somebody has other news. The heartbeat must still see that the rest is missing.
+    const [news] = await own.keys('*:news');
+    const before = (await own.hKeys(news)).filter((field) => field.startsWith('page:'));
+    assert.ok(before.length > 0);
+    await own.flushAll();
+    await refresh(a, 'tag=other');
+    assert.equal((await own.keys('*:news')).length, 1);
+    for (const end = Date.now() + 30_000; !(await own.hKeys(news)).includes(before[0]); await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, 'the older news are gone');
+    const c = await nextRs(copy(t, nextRs, app, 3), withRedis(store));
+    assert.notEqual(await shown(c, '/made'), first, 'the version of the build');
+  });
+
+  test('CAC-8 two versions of the same millisecond become one', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+    await refreshMade(a);
+    const mine = await shown(a, '/made');
+    for (const end = Date.now() + 10_000; (await shown(b, '/made')) !== mine; ) assert.ok(Date.now() < end, 'not shared');
+    // As if another server had been first in that millisecond: the same time, another text.
+    const own = await client(t, store);
+    const other = mine.replace(/\d/, (digit) => String((Number(digit) + 1) % 10));
+    const { RESP_TYPES } = createRequire(join(root, 'compat/oracle/package.json'))('redis');
+    const raw = own.withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer });
+    let count = 0;
+    for (const key of (await own.keys('*')).filter((key) => !key.endsWith(':news'))) {
+      const value = await raw.hGet(key, 'value');
+      if (!value.includes(mine)) continue;
+      // As long as before, so the lengths in it are still right.
+      const changedValue = Buffer.from(value.toString('latin1').replaceAll(mine, other), 'latin1');
+      await own.hSet(key, 'value', changedValue);
+      count++;
+    }
+    assert.equal(count, 1);
+    // A new connection makes everybody look again.
+    for (const type of ['normal', 'pubsub']) await own.sendCommand(['CLIENT', 'KILL', 'TYPE', type]);
+    for (const server of [a, b]) assert.equal(await changed(server, '/made', mine, 'two versions'), other);
+  });
+
   test('CAC-8 SEC-1 two apps and two builds never share a key, and no app sees the address', { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', {
       prepare(dir) {
@@ -282,6 +342,34 @@ describe('next-rs purge', { concurrency: 2 }, () => {
       [['one', '--path', '/throws'], /answered 500/],
     ]) await assert.rejects(purge(server, ...args), ({ code, stderr }) => code === 1 && why.test(stderr), args.join(' '));
     assert.equal(await shown(server, '/throws', of('one')), old);
+  });
+
+  test('CAC-9 a route in a group, which no address shows', { skip }, async (t) => {
+    const grouped = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        mkdirSync(join(dir, 'app/(shop)/products/[id]'), { recursive: true });
+        writeFileSync(join(dir, 'app/(shop)/products/[id]/page.jsx'), "export const generateStaticParams = () => [{ id: '1' }];\nexport default async ({ params }) => {\n  await params;\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
+        plain({}).prepare(dir);
+      },
+    });
+    const server = await nextRsServe([{ name: 'one', build: join(copy(t, nextRs, grouped, 1), '.next-rs'), hosts: ['app.test'] }]);
+    const headers = { host: 'app.test' };
+    const old = await shown(server, '/products/1', headers);
+    await purge(server, 'one', '--path', '/products/[id]');
+    assert.notEqual(await shown(server, '/products/1', headers), old);
+  });
+
+  test('CAC-9 CAC-4 the cache handler of the app hears of a purge, and so do the servers that share it', { skip }, async (t) => {
+    const own = await build('fixtures/apps/cache-redis');
+    const { socket } = await redis(t);
+    const [a, b] = await Promise.all([1, 2].map((n) => nextRsServe([{ name: 'one', build: join(copy(t, nextRs, own, n), '.next-rs'), hosts: ['app.test'], env: { REDIS_SOCKET: socket } }])));
+    const headers = { host: 'app.test' };
+    for (const [path, ...what] of [['/', '--tag', 'posts'], ['/timed', '--path', '/timed']]) {
+      const old = await shown(a, path, headers);
+      assert.equal(await shown(b, path, headers), old, 'not shared');
+      await purge(a, 'one', ...what);
+      assert.notEqual(await shown(b, path, headers), old, path);
+    }
   });
 
   test('CAC-8 CAC-9 OBS-2 all servers with the same Redis hear of a purge', { skip }, async (t) => {
@@ -392,6 +480,60 @@ test('CAC-6 the cache stays below its limits, and what the build made stays', { 
   assert.equal(size(other) - before, most);
 });
 
+test('CAC-6 a build starts again after the limit took what its server made', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', plain({}));
+  const own = copy(t, nextRs, app, 'again');
+  const args = ['--cache-disk-limit', '1'];
+  const first = await nextRs(own, { args });
+  await refresh(first, 'path=/timed');
+  await refreshMade(first);
+  await shown(first, '/timed');
+  await first.stop();
+  // Far too much, so all that can go goes.
+  const full = readdirSync(join(own, '.next-rs/files'), { recursive: true }).find((path) => path.endsWith('server/route-cache'));
+  writeFileSync(join(own, '.next-rs/files', full, 'other.html'), 'x'.repeat(3 * 1024 * 1024));
+  const second = await nextRs(own, { args });
+  const { log } = second;
+  for (const end = Date.now() + 20_000; readdirSync(join(own, '.next-rs/files', full)).includes('other.html'); await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, log);
+  await second.stop();
+  const third = await nextRs(own, { args });
+  await shown(third, '/timed');
+});
+
+test('CAC-6 no memory at all, also when the app wants some', { skip }, async (t) => {
+  // Nothing on disk either, so each visit makes the page again.
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({ experimental: { isrFlushToDisk: false } }).prepare(dir);
+      mkdirSync(join(dir, 'app/blog/[slug]'), { recursive: true });
+      writeFileSync(join(dir, 'app/blog/[slug]/page.jsx'), "export const generateStaticParams = () => [];\nexport default async ({ params }) => {\n  await params;\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
+    },
+  });
+  const [none, free] = await Promise.all([nextRs(copy(t, nextRs, app, 1), { args: ['--cache-memory-limit', '0'] }), nextRs(copy(t, nextRs, app, 2))]);
+  assert.notEqual(await shown(none, '/blog/a'), await shown(none, '/blog/a'));
+  assert.equal(await shown(free, '/blog/a'), await shown(free, '/blog/a'));
+  assert.doesNotMatch(none.log, /exceeds/);
+});
+
+test('CAC-2 a route handler with a timer keeps its own cache-control', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      for (const [name, own] of [['own', ", { headers: { 'cache-control': 'private, no-store' } }"], ['none', '']]) {
+        mkdirSync(join(dir, `app/${name}`), { recursive: true });
+        writeFileSync(join(dir, `app/${name}/route.js`), `export const dynamic = 'force-static';\nexport const revalidate = 3600;\nexport const GET = () => new Response('text'${own});\n`);
+      }
+    },
+  });
+  const servers = [];
+  for (const start of [nextStart, nextRs]) servers.push(await start(copy(t, start, app, 'route')));
+  for (const path of ['/own', '/none']) {
+    const [next, ours] = await Promise.all(servers.map((server) => fetchRaw(server, path)));
+    assert.deepEqual(ours.headers['cache-control'], next.headers['cache-control'], path);
+  }
+  assert.deepEqual((await fetchRaw(servers[1], '/own')).headers['cache-control'], ['private, no-store']);
+});
+
 test('CAC-6 the memory of the worker keeps pages up to its limit', { skip }, async () => {
   // Nothing on disk, so what is not in memory any more is made again.
   const app = await withBigPages({ experimental: { isrFlushToDisk: false } });
@@ -415,6 +557,8 @@ test('OBS-2 `cache explain` says what the next visit gets, and why, and changes 
         writeFileSync(join(dir, file), text);
       };
       write('public/hi.txt', 'hi');
+      write('proxy.js', "import { NextResponse } from 'next/server';\nexport default (request) => (request.headers.get('x-forwarded-proto') === 'https' ? NextResponse.next() : NextResponse.redirect(new URL('https://one.test/secure')));\nexport const config = { matcher: '/secure' };\n");
+      write('app/secure/page.jsx', 'export default () => <p>secure</p>;\n');
       write('app/blog/[slug]/page.jsx', "export const generateStaticParams = () => [{ slug: 'a' }];\nexport default async ({ params }) => {\n  await params;\n  console.log('ran blog');\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
       write('app/timed/page.jsx', "export const revalidate = 2;\nexport default () => {\n  console.log('ran timed');\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
       write('app/me/page.jsx', "import { cookies } from 'next/headers';\nexport default async () => {\n  await cookies();\n  console.log('ran me');\n  return <p>me</p>;\n};\n");
@@ -482,6 +626,9 @@ test('OBS-2 `cache explain` says what the next visit gets, and why, and changes 
   for (const [name, count] of [['me', 1], ['user', 1], ['now', 1], ['hello', 1], ['blog', 1]]) {
     assert.equal(server.log.split(`ran ${name}`).length - 1, count, `${name}\n${server.log}`);
   }
+  // Behind a proxy with TLS.
+  assert.match((await explain('/secure')).reason, /leads to https:/);
+  assert.equal(JSON.parse((await command('https://one.test/secure', '--json')).stdout).result, 'hit');
   // The other app, in words.
   const { stdout } = await command('http://two.test/');
   assert.match(stdout, /^http:\/\/two\.test\/: hit\n(.*\n)*  tags +posts\n/);

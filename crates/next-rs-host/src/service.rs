@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::body::{self, BadBody, Body, Error, RequestBody};
-use crate::explain::{Entry, Explained, Question, is_question};
+use crate::explain::{Address, Entry, Explained, Question, is_question};
 use crate::external::External;
 use crate::forwarded::{self, Network};
 use crate::headers::{
@@ -33,7 +33,7 @@ use crate::headers::{
 use crate::images::{self, Failure, Images, Load};
 use crate::middleware::{self, KeepsCookies, Turn};
 use crate::proxy::Proxy;
-use crate::{compress, etag, files, params, rsc};
+use crate::{compress, etag, explain, files, params, rsc};
 
 /// `getCacheControlHeader` for a page that no timer revalidates.
 const ONE_YEAR: &str = "s-maxage=31536000";
@@ -297,6 +297,7 @@ impl Service {
             return redirect(&location, StatusCode::PERMANENT_REDIRECT);
         }
         forwarded::distrust(request.headers_mut(), peer, &self.settings.trusted);
+        explain::pretend(&mut request);
         if self.router.has_middleware() && middleware::is_data(&url, &self.manifest.base_path) {
             // Middleware and the client router then speak of pages, not of data (`setIsNextDataRequest`).
             let one = HeaderValue::from_static("1");
@@ -483,8 +484,18 @@ impl Service {
         let route = self.manifest.outputs.get(&format!("{base}{path}"));
         if let Some(kind) = route.filter(|_| path.contains('[')).and_then(kind_of) {
             return match kind {
-                Kind::AppPage => Ok(vec![format!("_N_T_{path}/page")]),
-                Kind::AppRoute => Ok(vec![format!("_N_T_{path}/route")]),
+                Kind::AppPage | Kind::AppRoute => {
+                    let file = route.and_then(|output| self.app_file(output));
+                    let end = if kind == Kind::AppPage {
+                        "page"
+                    } else {
+                        "route"
+                    };
+                    Ok(vec![format!(
+                        "_N_T_{}",
+                        file.unwrap_or_else(|| format!("{path}/{end}"))
+                    )])
+                }
                 _ => Err(
                     "a route of the Pages Router has no name for all of its pages. Name each page"
                         .to_owned(),
@@ -527,13 +538,71 @@ impl Service {
         Ok(vec![])
     }
 
-    /// What the cache has for a visit of `path` at `host` (OBS-2).
-    pub async fn explain(self: &Arc<Self>, host: &str, path: &str) -> Result<Explained, String> {
-        let request = self.ask_self(&Method::GET, path);
+    /// The file of a route within the app folder, as the tags of Next.js have it: with the groups that no address
+    /// shows, such as `/(shop)/products/[id]/page` (`getDerivedTags` in `server/lib/implicit-tags.ts`).
+    fn app_file(&self, output: &Output) -> Option<String> {
+        let (Output::Function { run, .. } | Output::Prerender { run: Some(run), .. }) = output
+        else {
+            return None;
+        };
+        let app = self.manifest.dist_dir.join("server/app");
+        let file = self.settings.build.join("files").join(run);
+        let (app, file) = (app.canonicalize().ok()?, file.canonicalize().ok()?);
+        let file = file.strip_prefix(app).ok()?.with_extension("");
+        Some(format!("/{}", file.to_str()?))
+    }
+
+    /// Lets the cache handlers of the app hear of a tag, as `revalidateTag` does. Other servers may share what they
+    /// keep. Does nothing for an app without one.
+    pub async fn purge_in_app(&self, tag: &str) -> Result<(), String> {
+        if !self.manifest.own_cache {
+            return Ok(());
+        }
+        let run = self
+            .manifest
+            .outputs
+            .values()
+            .find_map(|output| match output {
+                Output::Function { kind, run }
+                | Output::Prerender {
+                    kind,
+                    run: Some(run),
+                    ..
+                } if *kind != Kind::PagesApi => Some(run),
+                _ => None,
+            });
+        let run = run.ok_or("the app has no page")?;
+        let message = serde_json::json!({
+            "purge": [tag],
+            "run": run,
+            "authority": self.settings.authority,
+        });
+        let request = self.ask_self(&Method::POST, "/");
+        let mut request = request.map_err(|_| "the server has no address".to_owned())?;
+        let told = async {
+            request.headers_mut().insert(INVOKE, for_worker(&message)?);
+            let target = PathAndQuery::from_static("/");
+            let answer = self.proxy.send(request, target).await?;
+            let status = answer.status();
+            let why = answer.into_body().collect().await?.to_bytes();
+            Ok::<_, Error>((status, String::from_utf8_lossy(&why).into_owned()))
+        };
+        match told.await {
+            Ok((StatusCode::OK, _)) => Ok(()),
+            Ok((_, why)) => Err(format!("the cache handler of the app failed: {why}")),
+            Err(e) => Err(format!("the cache handler of the app cannot be told: {e}")),
+        }
+    }
+
+    /// What the cache has for a visit of an address (OBS-2).
+    pub async fn explain(self: &Arc<Self>, address: &Address) -> Result<Explained, String> {
+        let request = self.ask_self(&Method::GET, &address.path);
         let mut request = request.map_err(|_| "the app cannot have this address".to_owned())?;
-        let host = HeaderValue::from_str(host).map_err(|e| e.to_string())?;
+        let host = HeaderValue::from_str(&address.host).map_err(|e| e.to_string())?;
         request.headers_mut().insert(header::HOST, host);
-        request.extensions_mut().insert(Question);
+        request.extensions_mut().insert(Question {
+            is_https: address.is_https,
+        });
         let peer = SocketAddr::from(([127, 0, 0, 1], 0));
         let answer = self.answer(request, peer, Asker::Client).await;
         let mut answer = answer.map_err(|e| e.to_string())?;

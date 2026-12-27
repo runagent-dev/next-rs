@@ -38,6 +38,10 @@ impl File {
             )));
         }
         let path = folder.join("revalidated");
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+            let shown = path.display();
+            return Err(io::Error::other(format!("{shown} is not a file")));
+        }
         let content = match fs::read(&path) {
             Ok(content) => content,
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
@@ -125,6 +129,16 @@ mod tests {
         }
         let (_, tags) = File::open(build.path()).expect("opens");
         assert_eq!(tags, vec![tag("b\n", 2.0), tag("a", 3.0)]);
+    }
+
+    #[test]
+    fn sec_4_does_not_write_through_a_link() {
+        let (build, other) = (tempfile::tempdir(), tempfile::NamedTempFile::new());
+        let (build, other) = (build.expect("a folder"), other.expect("a file"));
+        fs::create_dir(build.path().join("cache")).expect("a folder");
+        let link = build.path().join("cache/revalidated");
+        std::os::unix::fs::symlink(other.path(), link).expect("links");
+        assert!(File::open(build.path()).is_err());
     }
 
     #[test]

@@ -12,7 +12,9 @@ use crate::headers::text;
 
 /// In the extensions of a request: it is only a question.
 #[derive(Debug, Clone, Copy)]
-pub struct Question;
+pub struct Question {
+    pub is_https: bool,
+}
 
 /// What the next visit gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,13 +169,33 @@ pub fn is_question(extensions: &http::Extensions) -> bool {
     extensions.get::<Question>().is_some()
 }
 
-/// The host of an address and what comes after it.
-pub fn split(address: &str) -> Option<(String, String)> {
-    let url = url::Url::parse(address).ok()?;
-    let is_web = matches!(url.scheme(), "http" | "https");
-    let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
-    let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    is_web.then(|| (host.to_owned(), path.to_owned()))
+/// For a question about an address with TLS, the request looks as behind the proxy that has it.
+pub fn pretend<T>(request: &mut http::Request<T>) {
+    if let Some(Question { is_https: true }) = request.extensions().get() {
+        let https = http::HeaderValue::from_static("https");
+        request.headers_mut().insert("x-forwarded-proto", https);
+    }
+}
+
+/// Where somebody would go.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Address {
+    /// A proxy in front of the server speaks TLS.
+    pub is_https: bool,
+    /// With its port.
+    pub host: String,
+    /// With the query.
+    pub path: String,
+}
+
+pub fn address(text: &str) -> Option<Address> {
+    use url::Position::{AfterPort, AfterQuery, BeforeHost, BeforePath};
+    let url = url::Url::parse(text).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| Address {
+        is_https: url.scheme() == "https",
+        host: url[BeforeHost..AfterPort].to_owned(),
+        path: url[BeforePath..AfterQuery].to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -226,14 +248,18 @@ mod tests {
 
     #[test]
     fn obs_2_the_parts_of_an_address() {
-        let parts = |address| split(address);
-        let both = |host: &str, path: &str| Some((host.to_owned(), path.to_owned()));
-        assert_eq!(
-            parts("https://a.test:8080/b?c=d#e"),
-            both("a.test:8080", "/b?c=d")
-        );
-        assert_eq!(parts("http://A.test"), both("a.test", "/"));
-        assert_eq!(parts("http://u:p@a.test/é"), both("a.test", "/%C3%A9"));
-        assert_eq!((parts("/b"), parts("ftp://a.test/")), (None, None));
+        let is = |text: &str, is_https, host: &str, path: &str| {
+            let (host, path) = (host.to_owned(), path.to_owned());
+            let expected = Address {
+                is_https,
+                host,
+                path,
+            };
+            assert_eq!(address(text), Some(expected), "{text}");
+        };
+        is("https://a.test:8080/b?c=d#e", true, "a.test:8080", "/b?c=d");
+        is("http://A.test", false, "a.test", "/");
+        is("http://u:p@a.test/é", false, "a.test", "/%C3%A9");
+        assert_eq!((address("/b"), address("ftp://a.test/")), (None, None));
     }
 }

@@ -489,7 +489,8 @@ async function write(ctx, out) {
     if (config.deploymentId && (isPageData || (parent.kind === 'appPage' && o.pathname.endsWith('.rsc')))) headers['x-nextjs-deployment-id'] = [config.deploymentId];
     // No cache keeps a page for errors (`pages-handler`).
     if (parent.kind === 'pages' && ['/404', '/500'].includes(withoutLocale(parent.pathname).slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
-    if (revalidate !== undefined) {
+    // A route handler can have one of its own (`app-route`).
+    if (revalidate !== undefined && !(parent.kind === 'appRoute' && headers['cache-control'])) {
       // `getCacheControlHeader` (server/lib/cache-control.ts).
       const { initialExpiration: expire = config.expireTime } = f;
       headers['cache-control'] = [`s-maxage=${revalidate}${revalidate < expire ? `, stale-while-revalidate=${expire - revalidate}` : ''}`];
@@ -603,6 +604,7 @@ async function write(ctx, out) {
     // For the worker: the pages of the build are not newer than this, whatever the times of their files say.
     builtAt: Date.now(),
     maxMemoryCacheSize: config.cacheMaxMemorySize,
+    ownCache: Boolean(config.cacheHandler) || Object.values(config.cacheHandlers ?? {}).some(Boolean),
     basePath: config.basePath,
     trailingSlash: Boolean(config.trailingSlash),
     skipsUrlNormalize: Boolean(config.skipProxyUrlNormalize),

@@ -14,7 +14,8 @@ Date: 2026-12-27. Status: accepted for Phase 3. Requirements: CAC-2 to CAC-6, CA
 5. `next-rs purge <app> --tag/--path`, to refresh pages without code in the app (CAC-9). Done, for the apps of
    `next-rs serve`: `start` has no admin socket to ask. A page of the App Router is made again on its next visit, one
    of the Pages Router at once, as with `revalidatePath` and `res.revalidate()`. The command ends when the worker
-   knows, so the next visit is new for sure.
+   knows, so the next visit is new for sure. An app with a `cacheHandler` or `cacheHandlers` of its own starts for it,
+   and its handlers hear of the tag as from `revalidateTag`.
 6. Limits for disk and memory (CAC-6). Done, see below.
 7. Nobody gets the answer of another user (CAC-5). Tested with many users at once, two servers and one Redis. Rust
    keeps no answer for later yet, and Next.js has only the path in its keys. When BSY-2 and BSY-3 add such answers,
@@ -58,7 +59,8 @@ own keeps that one.
   not have or what another server changed. Every change goes to all servers, so a hit in memory costs nothing more.
 - **The newest version wins,** on every server, also when two of them make a page at the same time.
 - **Tags and replaced pages stay in Redis,** for servers that start later. If Redis loses them, because it is full or
-  empty after a restart, the servers that run put them back.
+  empty after a restart, the servers that run put them back. If it comes back with an old copy, a page from before the
+  last change is not used, and a server with a newer version of any page shares that one again.
 - **Redis can go away.** One request waits up to a second for a Redis that hangs; the others do not wait until it is
   back. Each server then works alone. What the app revalidates meanwhile reaches the others when Redis is back.
 - **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
@@ -91,7 +93,7 @@ Next.js has a limit for its cache in memory (`cacheMaxMemorySize`) and none for 
 with many paths can fill it. `[cache]` in `next-rs.toml`, or `--cache-disk-limit` and `--cache-memory-limit` of `start`:
 
 - `disk_limit` is for all apps together. The oldest entries go first, as a whole, and are made again on the next visit.
-  What the build made is not counted and stays. The server looks every five seconds while a worker runs, so the cache
+  What the build made is not counted and stays, and so does a folder that a link leads to outside of the build. The server looks every five seconds while a worker runs, so the cache
   can be over the limit for that time;
 - `memory_limit` is for each worker and lowers `cacheMaxMemorySize`, never raises it. As there, the pages and the values
   of `'use cache'` have it separately.

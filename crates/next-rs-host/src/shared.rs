@@ -12,7 +12,8 @@
 //!
 //! - `<sha-256>`: a page or a value: a hash with `at`, its time, and `value`;
 //! - `news`: a hash with each revalidated tag and each page of the build that has a newer version. For the
-//!   servers that start later. It is also the name of the channel that tells the others.
+//!   servers that start later. It is also the name of the channel that tells the others. Each server that runs
+//!   has a mark in it, `server:<id>`: without its mark, Redis lost the news.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -247,8 +248,12 @@ impl Shared {
                 sleep(Duration::from_millis(5)).await;
             }
         };
-        if self.link.borrow().is_some() {
+        let link = self.link.borrow().clone();
+        if let Some(mut connection) = link {
             let _ = timeout(PATIENCE, all_sent).await;
+            let mut end = redis::cmd("HDEL");
+            end.arg(self.news_key()).arg(self.mark());
+            let _ = timeout(PATIENCE, end.exec_async(&mut connection)).await;
         }
     }
 
@@ -299,11 +304,23 @@ impl Shared {
         let mut all = redis::cmd("HGETALL");
         all.arg(self.news_key());
         let all: HashMap<String, Vec<u8>> = all.query_async(&mut connection).await?;
+        let all: HashMap<_, News> = all
+            .into_iter()
+            .filter_map(|(field, news)| Some((field, serde_json::from_slice(&news).ok()?)))
+            .collect();
         for news in all.values() {
-            if let Ok(news) = serde_json::from_slice(news) {
-                self.hear(news, heard);
-            }
+            self.hear(news.clone(), heard);
         }
+        {
+            // It can have an old copy, from before it ended, or none.
+            let mut known = self.known();
+            let Known { all: own, unsent } = &mut *known;
+            let missing = own
+                .iter()
+                .filter(|(field, news)| all.get(*field).is_none_or(|there| there.at < news.at));
+            unsent.extend(missing.map(|(field, news)| (field.clone(), news.clone())));
+        }
+        self.leave_mark(&mut connection).await?;
         // What others made while we did not listen. An error means that there is no worker.
         let _ = self.forget.send(Forget::All);
         self.send_news(&mut connection).await?;
@@ -344,11 +361,8 @@ impl Shared {
 
     /// Asks Redis for a sign of life, and keeps the news there as long as somebody needs them.
     async fn look(&self, connection: &mut MultiplexedConnection) -> Result<(), RedisError> {
-        let mut keep = redis::cmd("EXPIRE");
-        keep.arg(self.news_key()).arg(MOST_AGE);
-        let is_there: bool = keep.query_async(connection).await?;
-        if !is_there {
-            // A Redis that is full can throw them away, and one that started again is empty.
+        // A Redis that is full can throw them away. Then another server may already have put new ones there.
+        if self.leave_mark(connection).await? {
             let mut known = self.known();
             known.unsent = known.all.clone().into_iter().collect();
         }
@@ -359,6 +373,21 @@ impl Shared {
             is_back
         });
         Ok(())
+    }
+
+    fn mark(&self) -> String {
+        format!("server:{}", self.id)
+    }
+
+    /// Gives whether there was none.
+    async fn leave_mark(&self, connection: &mut MultiplexedConnection) -> Result<bool, RedisError> {
+        let mut mark = redis::cmd("HSETNX");
+        mark.arg(self.news_key()).arg(self.mark()).arg("");
+        let is_new = mark.query_async(connection).await?;
+        let mut keep = redis::cmd("EXPIRE");
+        keep.arg(self.news_key()).arg(MOST_AGE);
+        keep.exec_async(connection).await?;
+        Ok(is_new)
     }
 
     async fn send_news(&self, connection: &mut MultiplexedConnection) -> Result<(), RedisError> {
@@ -445,6 +474,8 @@ enum Status {
     NoRedis = 2,
     /// Not an answer: a key to forget, or all of them without one.
     Forget = 3,
+    /// Only something older is there, or nothing, and the worker has a version.
+    Behind = 4,
 }
 
 /// One worker. Each frame has its length and a number in front, both with 4 bytes. `packages/worker/store.mjs`
@@ -515,7 +546,7 @@ impl Asker {
                     let news = known.all.get(&What::Page(path.to_owned()).field());
                     news.map_or(0.0, |news| news.at)
                 });
-                let (status, value) = self.get(key, than).await;
+                let (status, value) = self.get(key, than, replaced).await;
                 (status, replaced, value)
             }
             Some(Question::Put {
@@ -556,13 +587,16 @@ impl Asker {
         None
     }
 
-    async fn get(&self, key: &str, than: f64) -> (Status, Vec<u8>) {
+    /// Two servers can make a version in the same millisecond, and only one of them is in Redis. So the worker gets
+    /// that one also when it is as old as its own.
+    async fn get(&self, key: &str, than: f64, replaced: f64) -> (Status, Vec<u8>) {
         let key = self.key(key);
         let answer = self.ask(async |connection| {
             // The time first: most of the time the worker has the same version.
             let mut at = redis::cmd("HGET");
             let at: Option<f64> = at.arg(&key).arg("at").query_async(connection).await?;
-            if at.is_none_or(|at| at <= than) {
+            // One from before `replaced` came back with an old copy of Redis.
+            if at.is_none_or(|at| at < than || at < replaced) {
                 return Ok(None);
             }
             let mut value = redis::cmd("HGET");
@@ -571,6 +605,7 @@ impl Asker {
         });
         match answer.await {
             Some(Some(value)) => (Status::Yes, value),
+            Some(None) if than > 0.0 => (Status::Behind, vec![]),
             Some(None) => (Status::No, vec![]),
             None => (Status::NoRedis, vec![]),
         }
@@ -604,7 +639,7 @@ fn path_of(key: &str) -> Option<&str> {
 /// What a worker asks. The numbers are big-endian.
 #[derive(Debug, PartialEq)]
 enum Question<'a> {
-    /// 0, the time as `f64`, the key: the value, if it is newer.
+    /// 0, the time as `f64`, the key: the value, if it is not older.
     Get { key: &'a str, than: f64 },
     /// 1, the time as `f64`, the seconds until nobody needs it any more as `u32`, the length of the key as `u32`,
     /// the key, the value.

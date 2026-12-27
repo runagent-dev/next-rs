@@ -198,14 +198,18 @@ async fn explain(query: &str, apps: &Apps) -> Result<Explained, (StatusCode, Str
     let mut query = url::form_urlencoded::parse(query.as_bytes());
     let url = query.find(|(name, _)| name == "url");
     let url = url.map_or_default(|(_, url)| url);
-    let (host, path) = explain::split(&url).ok_or_else(|| {
+    let address = explain::address(&url).ok_or_else(|| {
         let why = "expected a whole address, such as https://example.com/blog: name the host too";
         (StatusCode::BAD_REQUEST, why.to_owned())
     })?;
-    let site = apps.at(&host);
-    let site =
-        site.ok_or_else(|| (StatusCode::NOT_FOUND, format!("no app has the host {host}")))?;
-    let explained = site.explain(&host, &path).await;
+    let site = apps.at(&address.host);
+    let site = site.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("no app has the host {}", address.host),
+        )
+    })?;
+    let explained = site.explain(&address).await;
     explained.map_err(|why| (StatusCode::UNPROCESSABLE_ENTITY, why))
 }
 
@@ -218,10 +222,7 @@ async fn purge(query: &str, apps: &Apps) -> Result<(), (StatusCode, String)> {
     let site = apps.all().iter().find(|site| *site.name == *name);
     let site = site.ok_or_else(|| (StatusCode::NOT_FOUND, format!("there is no app `{name}`")))?;
     let result = match (value("tag"), value("path")) {
-        (Some(tag), None) => {
-            site.purge_tag(tag).await;
-            Ok(())
-        }
+        (Some(tag), None) => site.purge_tag(tag).await,
         (None, Some(path)) => site.purge_path(path).await,
         _ => return Err(bad("expected a tag or a path")),
     };

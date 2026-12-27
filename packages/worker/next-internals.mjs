@@ -1,6 +1,7 @@
 // The one place where the worker uses internals of Next.js (docs/prd.md, rule 3).
 import { join } from 'node:path';
 import { parse } from 'node:querystring';
+import { BEHIND } from './store.mjs';
 
 /** `getProperError`: an error page gets an error, whatever the app threw. */
 export const properError = (require, thrown) => require('next/dist/lib/is-error').getProperError(thrown);
@@ -125,8 +126,9 @@ export async function runMiddleware(require, projectDir, manifest, { req, res, u
 
 /** Gives the caches in memory a limit, before a handler does it with the one of next.config. Gives the limit. */
 export function limitMemory(require, bytes) {
-  // With 0 it makes none, and the handlers do not ask for it.
-  if (bytes > 0) require('next/dist/server/lib/incremental-cache/memory-cache.external.js').getMemoryCache(bytes);
+  // With 0 in next.config it makes none. Here the handlers still ask for one, and get one that keeps nothing.
+  const cache = require('next/dist/server/lib/incremental-cache/memory-cache.external.js').getMemoryCache(bytes || 1);
+  if (bytes === 0) cache.set = () => false;
   const { createDefaultCacheHandler } = require('next/dist/server/lib/cache-handlers/default.js');
   globalThis[Symbol.for('@next/cache-handlers')] = { DefaultCache: createDefaultCacheHandler(bytes) };
   return bytes;
@@ -167,6 +169,12 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     }
   });
 
+  const nameOf = (kind, key) => `${kind === 'FETCH' ? 'fetch' : 'page'}:${key}`;
+  const share = (key, isFetch, { lastModified, cacheControl, value }) =>
+    store.put(nameOf(isFetch && 'FETCH', key), lastModified, cacheControl?.expire ?? MONTH, { lastModified, cacheControl, value });
+  /** Next.js puts bytes into these keys, and such a text has no UTF-8 (`encodeFormData` in server/use-cache). JSON does. */
+  const valueName = (key) => `value:${JSON.stringify(key)}`;
+
   /** Whether an entry of another server is too old to show, as `FileSystemCache.get` sees it. */
   const isExpired = ({ value, lastModified }, ctx) => {
     const tags = value?.kind === 'FETCH' ? [...(ctx.tags ?? []), ...(ctx.softTags ?? [])] : value?.headers?.['x-next-cache-tags']?.split(',') ?? [];
@@ -191,7 +199,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       const local = await this.#local.get(key, ctx);
       if (local && pages.has(local)) return local;
       const before = changes;
-      const { status, replaced, value: remote } = await store.get(`${ctx.kind === 'FETCH' ? 'fetch' : 'page'}:${key}`, local?.lastModified ?? 0);
+      const { status, replaced, value: remote } = await store.get(nameOf(ctx.kind, key), local?.lastModified ?? 0);
       if (remote && !isExpired(remote, ctx)) {
         FileSystemCache.memoryCache?.set(key, remote);
         if (changes === before) pages.add(remote);
@@ -199,7 +207,11 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       }
       // Another server made a newer version, which is lost.
       if (!local || local.lastModified < replaced) return null;
-      if (status === 0 && changes === before) pages.add(local);
+      if (status === BEHIND) {
+        // Redis was away when we made it, or lost it. What the build made, everybody has.
+        if (local.lastModified > builtAt) await share(key, ctx.kind === 'FETCH', local);
+        if (changes === before) pages.add(local);
+      }
       return local;
     }
     async set(key, data, ctx) {
@@ -209,7 +221,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       const own = entry?.value === data ? entry : undefined;
       const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
       const lastModified = own?.lastModified ?? Date.now();
-      const isNewest = await store.put(`${ctx.fetchCache ? 'fetch' : 'page'}:${key}`, lastModified, cacheControl?.expire ?? MONTH, { lastModified, cacheControl, value: data });
+      const isNewest = await share(key, ctx.fetchCache, { lastModified, cacheControl, value: data });
       if (own && isNewest && changes === before) pages.add(own);
     }
   }
@@ -222,13 +234,13 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
   };
   const DefaultCache = {
     async get(key) {
-      const name = `value:${key}`;
+      const name = valueName(key);
       const own = await local.get(key);
       if (own && values.has(name)) return own;
       const before = changes;
       const { status, value: remote } = await store.get(name, own?.timestamp ?? 0);
       if (!remote) {
-        if (own && status === 0 && changes === before) know(name);
+        if (own && status === BEHIND && changes === before) know(name);
         return own;
       }
       const { bytes, ...entry } = remote.value;
@@ -256,8 +268,8 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
         await saved;
         // It is made again for each request.
         if (entry.expire === 0) return;
-        const isNewest = await store.put(`value:${key}`, entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } });
-        if (isNewest && changes === before) know(`value:${key}`);
+        const isNewest = await store.put(valueName(key), entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } });
+        if (isNewest && changes === before) know(valueName(key));
       } catch {
         // The function failed, and Next.js says so. There is nothing to share.
         await saved;
@@ -321,6 +333,17 @@ export function explainCache(require, routeModule, req, tell) {
     return new Promise(() => {});
   };
 }
+/** `revalidateTags` in server/revalidation-utils.ts, for the cache handlers of the app. */
+export async function purgeTags(require, routeModule, distDir, tags) {
+  const { config } = require(join(distDir, 'required-server-files.json'));
+  const prerenderManifest = require(join(distDir, 'prerender-manifest.json'));
+  const req = { headers: {} };
+  // Loads them all, once.
+  const cache = await routeModule.getIncrementalCache(req, config, { previewModeId: 'none' }, prerenderManifest, false);
+  const handlers = globalThis[Symbol.for('@next/cache-handlers-set')] ?? [];
+  await Promise.all([cache.revalidateTag(tags), ...[...handlers].map((handler) => handler.updateTags?.(tags))]);
+}
+
 /** Who waits for the answer, by request. */
 const questions = new WeakMap();
 

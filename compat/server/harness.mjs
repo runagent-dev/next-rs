@@ -1,7 +1,7 @@
 // Builds a fixture and serves it with `next start` and with `next-rs start`.
 import { execFile, spawn } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -71,6 +71,13 @@ async function start(command, args, options, port) {
   // With port 0 the system chooses one that is free, also when many tests start servers at once.
   if (port === 0) server.port = Number(/ready on http:\/\/\S+:(\d+)/.exec(server.log)[1]);
   return server;
+}
+
+/** How many milliseconds a process and its children had a core: `utime` and `stime` in proc_pid_stat(5). */
+export function cpuTime(pid) {
+  const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
+  const children = readdirSync(`/proc/${pid}/task`).flatMap((id) => readFileSync(`/proc/${pid}/task/${id}/children`, 'utf8').split(' ').filter(Boolean));
+  return children.reduce((sum, child) => sum + cpuTime(child), (Number(fields[11]) + Number(fields[12])) * 10);
 }
 
 /** Where both servers listen. For `localhost` that is ::1 on some computers. */

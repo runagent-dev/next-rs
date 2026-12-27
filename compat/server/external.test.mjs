@@ -1,13 +1,13 @@
 // Rewrites to another server, of next.config and of middleware, against `next start`.
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
 import { compare } from './compare.mjs';
-import { build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
+import { build, cleanup, cpuTime, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
 
 /** The other server. It says what it got, or misbehaves by the path. */
 const upstream = createServer(async (req, res) => {
@@ -82,13 +82,6 @@ const queries = [
   ...['choose', 'chosen'].flatMap((rule) => ['', '?product-id=22', '?product-id=22&productid=own'].map((query) => `/named/${rule}${query}`)),
   ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
 ];
-
-/** How many milliseconds a process and its children had a core: `utime` and `stime` in proc_pid_stat(5). */
-function cpuTime(pid) {
-  const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
-  const children = readdirSync(`/proc/${pid}/task`).flatMap((id) => readFileSync(`/proc/${pid}/task/${id}/children`, 'utf8').split(' ').filter(Boolean));
-  return children.reduce((sum, child) => sum + cpuTime(child), (Number(fields[11]) + Number(fields[12])) * 10);
-}
 
 describe('rewrites to another server', { concurrency: 8 }, () => {
   test('RTE-6 the other server and the client see the same as with next start', { skip, concurrency: 8 }, async (t) => {

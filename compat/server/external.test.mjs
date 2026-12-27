@@ -99,6 +99,16 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     assert.deepEqual((await fetchRaw(servers[1], '/top?a=1')).headers.location, ['/?a=1']);
   });
 
+  test('RTE-1 RTE-6 the query of a rewrite depends on the parameters that the request has', { skip, concurrency: 8 }, async (t) => {
+    const paths = [
+      ...['store', 'shop', 'shop-own/acme', 'shop-all'].flatMap((rule) => ['', '?a=1', '?tenant=other', '/x', '/x/y?tenant=other'].map((rest) => `/${rule}/acme${rest}`)),
+      '/shop-two/end', '/shop-two/a/end', '/shop-two/a/b/end', '/shop-two/a/end/x', '/by-host', '/by-host?tenant=other', '/by-host/x', '/by-host-only', '/by-host-name', '/by-header', '/by-header/x',
+      ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
+    ];
+    const headers = { host: 'acme.test', 'x-tenant': 'acme' };
+    await compare(t, app, servers, paths.flatMap((path) => [headers, { ...headers, rsc: '1' }, { ...headers, cookie: 'beta=yes' }].map((sent) => ['GET', path, sent])));
+  });
+
   test('RTE-6 the client router hears of a rewrite of middleware only when the page is on this site', { skip, concurrency: 8 }, async (t) => {
     const far = { 'x-far': '1' };
     await compare(t, app, servers, ['/campaign', '/campaign?own=1', '/hop', '/hop?a=1'].flatMap((path) => [['GET', path, far], ['GET', path, { ...far, rsc: '1' }]]));

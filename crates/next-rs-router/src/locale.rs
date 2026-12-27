@@ -22,6 +22,9 @@ pub struct I18n {
     pub default_locale: String,
     /// `localeDetection`: the home page leads to the locale of the visitor.
     pub detection: bool,
+    /// `assetPrefix` when it is a path: the language comes after it. `next start` does not find that of a URL.
+    #[serde(default)]
+    pub asset_prefix: String,
     #[serde(default)]
     pub domains: Vec<DomainLocale>,
 }
@@ -295,9 +298,15 @@ impl Router {
         let i18n = self.i18n.as_ref()?;
         let path = url.path().to_owned();
         let inside = self.inside(&path);
-        let of_assets = || path.strip_prefix(&self.asset_prefix);
-        let own = inside.or_else(|| of_assets().filter(|p| p.starts_with('/')));
-        let own = own.unwrap_or(&path);
+        // Without a base path, all is inside, and `assetPrefix` still counts.
+        let own = inside.filter(|_| !self.base_path.is_empty());
+        let of_assets = || {
+            let rest = path.strip_prefix(&i18n.asset_prefix)?;
+            let is_whole = rest.is_empty() || rest.starts_with('/');
+            (is_whole && !i18n.asset_prefix.is_empty()).then_some(rest)
+        };
+        let own = own.or_else(of_assets).unwrap_or(&path);
+        let own = if own.is_empty() { "/" } else { own };
         let default = i18n.default_for(i18n.domain_of(headers)).to_owned();
         let found = split(own, &i18n.locales);
         // The render server reads it from the address of data too (`getNextPathnameInfo`).

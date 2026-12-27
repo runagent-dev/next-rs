@@ -34,7 +34,7 @@ const write = (files) => (dir) => {
 const pages = ['', '/about', '/live?a=1&b=2', '/timed', '/post/one', '/post/plain', '/post/new', '/post/none', '/post/deux%20%C3%A9', '/only/a', '/only/b', '/only/c', '/fb/x', '/any', '/any/a/b?x=1', '/index/about', '/nope', '/404', '/500', '/_error', '/live?gone=1', '/live?move=/about', '/live?boom=1'];
 const locales = ['', '/en', '/fr', '/nl-NL', '/nl', '/de', '/FR', '/nl-nl'];
 const everywhere = locales.flatMap((locale) => pages.map((page) => `${locale}${page}` || '/').map((path) => path.replace(/^\?/, '/?')));
-const rules = ['/first', '/rest/hello', '/rest/7?a=1', '/rest/nope', '/seen/one', '/to-live?q=1', '/raw/one', '/xx/raw/one', '/plain', '/file', '/hello?a=1', '/late/a/b', '/old', '/old/7?a=1', '/vieux', '/out'];
+const rules = ['/first', '/rest/hello', '/rest/7?a=1', '/rest/nope', '/seen/one', '/to-live?q=1', '/raw/one', '/xx/raw/one', '/plain', '/file', '/hello?a=1', '/late/a/b', '/shop/acme', '/shop/acme?tenant=other', '/shop/acme/a', '/old', '/old/7?a=1', '/vieux', '/out'];
 const ruled = ['', '/en', '/fr', '/nl-NL', '/nl', '/DE'].flatMap((locale) => rules.map((rule) => locale + rule));
 const others = [
   '/x.txt', '/en/x.txt', '/EN/x.txt', '/fr/x.txt', '/de/x.txt', '/fr/y.txt', '/y.txt', '/en/fr/y.txt', '/nl/z.txt', '/api/hello', '/en/api/hello', '/fr/api/hello', '/api/7?a=1', '/fr/api/7', '/en/_next/static/nope.js', '/_next/static/nope.js', '/fr/_next/static/nope.js', '/_next/nope', '/_next/image', '/en/_next/image', '/fr/_next/image', '/de/_next/image',
@@ -99,6 +99,26 @@ describe('i18n', { concurrency: 3 }, () => {
       ...get(['/about', '/fr/about', '/fr/timed', '/live', '/fr/post/one', '/nope', '/_next/data/BUILD/en/about.json', '/_next/data/BUILD/fr/timed.json'], { 'x-middleware-prefetch': '1' }),
     ]);
   });
+
+  for (const env of [{ ASSETS: '/cdn' }, { ASSETS: '/cdn', BASE: '/base' }, { ASSETS: 'https://cdn.test/files' }]) {
+    test(`RTE-6 the files of a page with assetPrefix, ${Object.values(env)}`, { skip, concurrency: 8 }, async (t) => {
+      const dir = await build(FIXTURE, { env });
+      const servers = await serve(dir, env);
+      const base = env.BASE ?? '';
+      const { body } = await fetchRaw(servers[1], `${base}/about`);
+      const files = [...new Set([...body.matchAll(/(?:src|href)="([^"]*\/_next\/static\/[^"]+)"/g)].map(([, url]) => new URL(url, 'http://n').pathname))];
+      assert.ok(files.length > 3, body);
+      // With a URL the files are on the other host, and `next start` does not find them here either.
+      if (env.ASSETS.startsWith('/')) for (const file of files) assert.equal((await fetchRaw(servers[1], file)).status, 200, file);
+      // Reviewed difference: this 404 is in the language of the address, and in the default one in `next start`.
+      assert.equal((await fetchRaw(servers[1], `${env.ASSETS.replace(/^https.*test/, '')}/fr/about`)).status, 404);
+      const prefix = new URL(env.ASSETS, 'http://n').pathname;
+      await compare(t, dir, servers, get([
+        ...files, `/en${files[0]}`, `/fr${files[0]}`, `${base}/_next/static/nope.js`, ...['/_next/static/nope.js', '', '/', '/about', '/nope', '/_next/data/BUILD/fr/about.json'].map((path) => prefix + path),
+        ...['/about', '/fr/live', '/x.txt', '/shop/acme'].map((path) => base + path),
+      ]));
+    });
+  }
 
   test('RTE-6 CAC-1 res.revalidate() names a page with or without its locale', { skip }, async (t) => {
     const dir = await build(FIXTURE);

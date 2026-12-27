@@ -989,7 +989,10 @@ impl Service {
         // Also in a language (`realRequestPathname`).
         let own = self.without_locale(path.strip_prefix(&**base).unwrap_or(path));
         let within = |prefix: &str| path.strip_prefix(prefix).filter(|p| p.starts_with('/'));
-        let is_asset = [&self.manifest.base_path, &self.manifest.asset_prefix]
+        // With languages, a URL as `assetPrefix` does not count here (`I18n::asset_prefix`).
+        let i18n = self.manifest.i18n.as_ref();
+        let assets = i18n.map_or(&self.manifest.asset_prefix, |i18n| &i18n.asset_prefix);
+        let is_asset = [&self.manifest.base_path, assets]
             .into_iter()
             .filter_map(|prefix| within(prefix))
             .chain([path, own])

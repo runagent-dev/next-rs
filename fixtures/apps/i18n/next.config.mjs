@@ -3,6 +3,7 @@ export default {
   poweredByHeader: false,
   basePath: process.env.BASE ?? '',
   trailingSlash: slash,
+  assetPrefix: process.env.ASSETS,
   useFileSystemPublicRoutes: process.env.HIDE !== '1',
   i18n: process.env.PLAIN === '1' ? undefined : {
     locales: ['en', 'fr', 'nl-NL', 'nl', 'de'],
@@ -16,6 +17,7 @@ export default {
   rewrites: async () => ({
     beforeFiles: [
       { source: '/first', destination: '/about' },
+      { source: '/shop/:tenant/:path*', destination: '/any/:path*' },
       { source: '/:locale/rest/:path*', destination: '/api/:path*', locale: false },
     ],
     afterFiles: [

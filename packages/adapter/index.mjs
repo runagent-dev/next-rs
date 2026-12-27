@@ -121,11 +121,13 @@ function safeNames(route) {
  *   `next start` that is part of the parameter.
  * - Of a rewrite, the build keeps no difference between the query of the author and the parameters
  *   that it adds from the source (`convertRewrites`).
+ * - The build adds them when the path of the destination has no parameter, and `next start` when it has none
+ *   that the request has (`prepareDestination`). So `/a/:id/:path*` to `/b/:path*` adds `id` for `/a/1`.
  * - Redirects do not apply to `/_next` (`buildCustomRoute` in server/lib/router-utils/filesystem.ts).
  * - With `i18n`, the build puts a locale before every dynamic route, whatever it is, and before those of
  *   the app folder (`appRoutes`), which have none.
  */
-export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [] } = {}) {
+export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [], convertRewrites } = {}) {
   const suffix = /\((\\\.rsc\|\\\.segments\/\.\+\\\.segment\\\.rsc)(\|?)\)/;
   const anyLocale = '(?<nextLocale>[^/]{1,})';
   const withLocale = (route) => {
@@ -151,13 +153,29 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     const destination = route.destination.replace(/([?&])nextInternalLocale=(\$|%24)\w+(&|$)/, (_, before, __, after) => (after ? before : ''));
     return { ...route, destination, ...(new RegExp(`^${basePath}/\\$1(?=[/?]|$)`).test(destination) && { keepsLocale: true }) };
   };
-  const withQuery = (phase) => routing[phase].map(keepsLocale).map(safeNames).map((route) => {
-    const written = rewrites[phase]?.find((r) => r.source === route.source && !r.internal)?.destination;
+  const namesOf = (pairs) => pairs.map((pair) => decodeURIComponent(pair.split('=')[0]));
+  /** What goes into the query when the request has none of the parameters in the path (`groups`). */
+  const whenAbsent = (route, rule, isList) => {
+    const locale = route.source.includes('/:nextInternalLocale(') ? '1' : undefined;
+    const groups = [...route.destination.split('?')[0].matchAll(/\$(\w+)/g)].map(([, name]) => name).filter((name) => name !== locale);
+    // The value of a condition is always there.
+    if (!convertRewrites || !/[*?]/.test(route.source) || groups.length === 0 || groups.some((name) => !/^\d+$/.test(name))) return undefined;
+    const [{ dest }] = convertRewrites([{ ...rule, destination: '/' }], ['nextInternalLocale']);
+    const own = new Set(new URLSearchParams(rule.destination.split('?')[1]).keys());
+    const pairs = (safeNames({ ...route, destination: dest }).destination.split('?')[1] ?? '').split('&').filter(Boolean);
+    const more = pairs.filter((pair) => !own.has(namesOf([pair])[0]) && !groups.includes(/^[^=]*=(?:\$|%24)(\d+)$/.exec(pair)?.[1]));
+    if (more.length === 0) return undefined;
+    return { groups, query: more.join('&'), added: namesOf(more), lists: namesOf(more).filter(isList) };
+  };
+  const withQuery = (phase) => routing[phase].map(keepsLocale).map(safeNames).map((route, at) => {
+    // The build converts them one by one (`buildRewriteItem`), and two can have the same source.
+    const rule = rewrites[phase]?.[at];
+    const written = rule?.source === route.source && !rule.internal ? rule.destination : undefined;
     if (written === undefined) return route;
     const ownQuery = [...new URLSearchParams(written.split('?')[1])].length;
-    const added = (route.destination.split('?')[1] ?? '').split('&').slice(ownQuery).map((pair) => decodeURIComponent(pair.split('=')[0]));
+    const added = namesOf((route.destination.split('?')[1] ?? '').split('&').slice(ownQuery));
     const isList = (name) => new RegExp(`:${name}(\\(.*\\))?[*+]`).test(route.source);
-    return { ...route, ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)) };
+    return { ...route, ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)), whenAbsent: whenAbsent(route, rule, isList) };
   });
   return {
     ...routing,
@@ -551,7 +569,7 @@ async function write(ctx, out) {
     hidesPages: config.useFileSystemPublicRoutes === false,
     projectDir: posix(relative(repoRoot, projectDir)),
     distDir: posix(relative(projectDir, distDir)),
-    i18n: config.i18n ? { locales, defaultLocale: config.i18n.defaultLocale, detection: config.i18n.localeDetection !== false, domains: config.i18n.domains ?? [] } : undefined,
+    i18n: config.i18n ? { locales, defaultLocale: config.i18n.defaultLocale, detection: config.i18n.localeDetection !== false, assetPrefix: config.assetPrefix?.startsWith('/') ? assetPath(config.assetPrefix) : '', domains: config.i18n.domains ?? [] } : undefined,
     byLocale: config.i18n ? byLocale : undefined,
     compress: config.compress !== false,
     poweredByHeader: config.poweredByHeader !== false,
@@ -572,6 +590,7 @@ async function write(ctx, out) {
       basePath: config.basePath,
       caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes),
       i18n: config.i18n,
+      convertRewrites: createRequire(join(projectDir, 'package.json'))('next/dist/compiled/@vercel/routing-utils/superstatic').convertRewrites,
       appRoutes: [...outputs.appPages, ...outputs.appRoutes].map((o) => o.pathname.slice(config.basePath.length)),
     }),
     outputs: result,

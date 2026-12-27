@@ -165,10 +165,24 @@ fn match_route(
     } else {
         Place::Anywhere
     };
-    let to = rule.route.destination.as_deref();
-    let to = to.map(|to| match (&rule.route.added[..], rule.route.own_query) {
+    let more = rule.route.when_absent.as_ref();
+    let more = more.filter(|more| more.groups.iter().all(|group| groups.is_absent(group)));
+    let (added, lists) = more.map_or((&rule.route.added, &rule.route.lists), |more| {
+        (&more.added, &more.lists)
+    });
+    let to = rule.route.destination.as_deref().map(|to| match more {
+        Some(more) => {
+            let mark = if to.contains('?') { '&' } else { '?' };
+            format!("{to}{mark}{}", more.query).into()
+        }
+        None => Cow::Borrowed(to),
+    });
+    let to = to.as_deref();
+    let to = to.map(|to| match (&added[..], rule.route.own_query) {
         ([], _) | (_, None) => Cow::Borrowed(to),
-        (added, Some(own)) => destination::without_absent(to, own, added, &groups).into(),
+        (added, Some(own)) => {
+            destination::without_absent(to, own, added, &groups, &captures).into()
+        }
     });
     let to = to.as_deref();
     let is_redirect = to.is_none() && rule.route.status.is_some_and(|s| (300..400).contains(&s));
@@ -183,7 +197,7 @@ fn match_route(
             first.is_some_and(|(key, _)| key == name.as_str())
         })
     };
-    let lists: Vec<String> = rule.route.lists.iter().filter(is_added).cloned().collect();
+    let lists: Vec<String> = lists.iter().filter(is_added).cloned().collect();
     let kept_locale = groups.numbered.first().cloned().flatten();
     Some(Matched {
         kept_locale: kept_locale.filter(|_| rule.route.keeps_locale),

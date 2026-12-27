@@ -77,6 +77,21 @@ pub struct Route {
     /// Those of them that are lists (`:path*`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lists: Vec<String>,
+    /// Of a rewrite with parameters in its path: what changes when the request has none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_absent: Option<WhenAbsent>,
+}
+
+/// The parameters that go into the query of a rewrite when the request has none of those in its path
+/// (`appendParamsToQuery` in `prepareDestination`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WhenAbsent {
+    /// The numbers of the groups in the path.
+    pub groups: Vec<String>,
+    pub query: String,
+    pub added: Vec<String>,
+    pub lists: Vec<String>,
 }
 
 /// The `routing` object of `onBuildComplete`, in the order Next.js applies it.
@@ -258,7 +273,6 @@ pub struct Router {
     prerendered: BTreeMap<String, String>,
     i18n: Option<I18n>,
     owners: BTreeMap<String, Owner>,
-    asset_prefix: String,
     /// Data behind `assetPrefix`: what the rule of the build for it matches (`load-custom-routes.ts`).
     asset_data: Option<Regex>,
     param_origins: Vec<Regex>,
@@ -384,7 +398,6 @@ impl Router {
             i18n: config.i18n.filter(|_| config.like_next_start),
             owners: config.owners,
             asset_data: asset_data(&config.asset_prefix, flags)?,
-            asset_prefix: config.asset_prefix,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware, flags)?,
             before_files: compile(routes.before_files, flags)?,

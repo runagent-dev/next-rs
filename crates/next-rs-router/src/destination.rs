@@ -31,7 +31,7 @@ impl Groups {
     }
 
     /// Whether a placeholder name means a group that did not take part.
-    fn is_absent(&self, key: &str) -> bool {
+    pub fn is_absent(&self, key: &str) -> bool {
         let number = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
         let numbered = number.and_then(|i| self.numbered.get(i));
         numbered.or_else(|| self.named.get(key)) == Some(&None)
@@ -142,13 +142,15 @@ pub fn replace(destination: &str, groups: &Groups, captures: &Captures, place: P
 }
 
 /// The destination without the parameters that the build added for groups of the source that did not
-/// take part, such as `:a?`: then the request keeps its own parameter of that name
+/// take part, such as `:a?`, or for a condition that found nothing under that name (`host`, when its value
+/// has names of its own): then the request keeps its own parameter of that name
 /// (`regexpToFunction` leaves them out).
 pub fn without_absent(
     destination: &str,
     own_query: usize,
     added: &[String],
     groups: &Groups,
+    captures: &Captures,
 ) -> String {
     let Some((path, query)) = destination.split_once('?') else {
         return destination.to_owned();
@@ -159,7 +161,7 @@ pub fn without_absent(
             added.iter().any(|a| *a == name)
                 && value
                     .strip_prefix('$')
-                    .is_some_and(|key| groups.is_absent(key))
+                    .is_some_and(|key| groups.is_absent(key) || groups.get(key, captures).is_none())
         })
     };
     let kept = query.split('&').enumerate();

@@ -45,8 +45,9 @@ files and prerendered pages need no JavaScript; the first other request starts t
                            old when the server restarts before the next visit
 
 With an address in $NEXT_RS_REDIS, such as redis://user:password@host:6379, rediss:// for TLS or
-unix:///run/redis.sock, the servers that run the same build share its cache there, without code in the
-app. When Redis is down, each server works alone. An app with a cacheHandler of its own keeps that one.
+unix:///run/redis.sock, all `next-rs start` with the same build share its cache there, without code in
+the app. An app of `next-rs serve` shares with those of the same name. When Redis is down, each server
+works alone. An app with a cacheHandler of its own keeps that one.
 Give staging and production a Redis each: with the same build they would share their pages.";
 
 /// The address of the shared cache. Not an option: everybody on the machine can see those.

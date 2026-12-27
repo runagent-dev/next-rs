@@ -15,12 +15,13 @@ const dirs = [];
 after(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
 /** Builds a copy of a fixture with the adapter. The copy lives in the oracle, for its `next`. */
-function build(fixture) {
+function build(fixture, prepare = () => {}) {
   const dir = mkdtempSync(join(oracle, '.work-'));
   dirs.push(dir);
   cpSync(join(root, fixture), dir, { recursive: true });
   writeFileSync(join(dir, '.env.local'), 'FROM_LOCAL=secret-of-this-machine\n');
   const out = join(dir, '.next-rs');
+  prepare(out);
   const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', NEXT_RS_OUT: out, NEXT_ADAPTER_PATH: join(root, 'packages/adapter/index.mjs') };
   return new Promise((resolve) => {
     execFile(process.execPath, [join(oracle, 'node_modules/next/dist/bin/next'), 'build'], { cwd: dir, env }, (error, stdout, stderr) => {
@@ -31,8 +32,13 @@ function build(fixture) {
 
 let basic;
 let tiers;
+/** What a server of the build before leaves there. */
+const leftovers = (out) => {
+  mkdirSync(join(out, 'cache/images'), { recursive: true });
+  writeFileSync(join(out, 'cache/revalidated'), '');
+};
 before(async () => {
-  if (!skip) [basic, tiers] = await Promise.all([build('fixtures/apps/basic'), build('fixtures/analyze/tiers')]);
+  if (!skip) [basic, tiers] = await Promise.all([build('fixtures/apps/basic', leftovers), build('fixtures/analyze/tiers')]);
 }, { timeout: 120_000 });
 
 test('BLD-2 RUN-1 a package has no other files for Bun than the build found for Node', () => {
@@ -45,6 +51,10 @@ test('BLD-2 RUN-1 a package has no other files for Bun than the build found for 
   assert.deepEqual(imports, { '#a': { default: './a.js' } });
   assert.equal(bun, 'a field, not a condition');
   assert.equal(withoutBun({ name: 'x', exports: './x.js' }), undefined, 'nothing to change');
+});
+
+test('CAC-3 a new build in the same folder forgets what the app revalidated, and keeps its images', { skip }, () => {
+  assert.deepEqual(readdirSync(join(basic.out, 'cache')), ['images']);
 });
 
 test('BLD-1 an unmodified app gives a manifest with every kind of output', { skip }, () => {

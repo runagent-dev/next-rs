@@ -137,6 +137,8 @@ export function limitMemory(require, bytes) {
 
 /** The cache of Next.js that stands behind each `FetchCache` of ours. */
 const locals = new WeakMap();
+/** Those of a question (OBS-2), which changes nothing for anybody. */
+const onlyAsking = new WeakSet();
 
 /** As `unstable_cache` and pages without a timer have no end. The server has the same limit. */
 const MONTH = 30 * 24 * 60 * 60;
@@ -219,7 +221,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       }
       // Another server made a newer version, which is lost.
       if (!local || since < replaced) return null;
-      if (status === BEHIND) {
+      if (status === BEHIND && !onlyAsking.has(this)) {
         // Redis was away when we made it, or lost it. What the build made, everybody has.
         if (since > builtAt && !retained.has(local)) await share(key, ctx.kind === 'FETCH', local);
         if (changes === before) pages.add(local);
@@ -387,6 +389,7 @@ async function lookUp(require, routeModule, { req, nextConfig, cacheKey, isFallb
   const handler = cache.cacheHandler;
   let raw, key;
   if (handler) {
+    onlyAsking.add(handler);
     const { get } = handler;
     handler.get = async function (...args) {
       key = args[0];

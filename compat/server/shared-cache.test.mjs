@@ -484,6 +484,27 @@ describe('next-rs purge', { concurrency: 2 }, () => {
     }
   });
 
+  test('OBS-2 CAC-8 `cache explain` puts nothing into Redis', { skip }, async (t) => {
+    const store = await redis(t);
+    const server = await nextRsServe([{ name: 'one', build: join(copy(t, nextRs, dir, 'ask'), '.next-rs'), hosts: ['app.test'] }], { defaults: { redis: `unix://${store.socket}` } });
+    await purge(server, 'one', '--path', '/timed');
+    const now = await shown(server, '/timed');
+    const own = await client(t, store);
+    const entries = async () => (await own.keys('*')).filter((key) => !key.endsWith(':news'));
+    // As a full Redis does. The worker has to ask again after a break.
+    const all = await entries();
+    assert.ok(all.length > 0);
+    await own.del(all);
+    await own.sendCommand(['CLIENT', 'KILL', 'TYPE', 'pubsub']);
+    for (const end = Date.now() + 20_000; !/works again/.test(server.log); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, server.log);
+    const { stdout } = await promisify(execFile)(binary, ['cache', 'explain', 'http://app.test/timed', '--json', '-c', join(server.folder, 'next-rs.toml')]);
+    assert.equal(JSON.parse(stdout).result, 'hit');
+    assert.deepEqual(await entries(), []);
+    // A visit does.
+    assert.equal(await shown(server, '/timed'), now);
+    assert.ok((await entries()).length > 0);
+  });
+
   test('CAC-8 CAC-9 OBS-2 all servers with the same Redis hear of a purge', { skip }, async (t) => {
     const store = await redis(t);
     const servers = await Promise.all([1, 2].map((n) => nextRsServe([{ name: 'one', build: join(copy(t, nextRs, dir, n), '.next-rs'), hosts: ['app.test'] }], { defaults: { redis: `unix://${store.socket}` } })));

@@ -657,8 +657,9 @@ export default {
   name: 'next-rs',
   async onBuildComplete(ctx) {
     const out = resolve(process.env.NEXT_RS_OUT ?? join(ctx.projectDir, '.next-rs'));
-    // Only what this adapter writes; the directory may hold other files of `next-rs build`.
-    for (const name of ['files', 'env', 'next-rs-manifest.json']) rmSync(join(out, name), { recursive: true, force: true });
+    // Only what this adapter writes; the directory may hold other files of `next-rs build`. And what the app revalidated
+    // since the last build (`tags.rs`): all pages are new now.
+    for (const name of ['files', 'env', 'next-rs-manifest.json', 'cache/revalidated']) rmSync(join(out, name), { recursive: true, force: true });
     const refused = unsupported(ctx);
     if (refused.length > 0) {
       throw new Error(`next-rs cannot run this app:\n${refused.map((r) => `  - ${r}`).join('\n')}`);

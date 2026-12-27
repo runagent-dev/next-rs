@@ -392,6 +392,27 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.deepEqual([again.status, again.headers.etag, again.body], [200, now.headers.etag, now.body]);
   });
 
+  test('CAC-3 a revalidation that nobody saw yet is still there after a restart', { skip }, async (t) => {
+    // By hand: `next start` has its map of tags only in memory (tags-manifest.external.ts), and shows the old
+    // version again. The PRD asks for more here.
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      const copy = copyBuild(t);
+      const seen = async (server) => [/built at \d+/.exec((await fetchRaw(server, '/isr')).body)[0], /stamp (<!-- -->)?\d+/.exec((await fetchRaw(server, '/cached')).body)[0]];
+      const first = await nextRs(copy);
+      const old = await seen(first);
+      for (const path of ['/isr', '/cached']) assert.equal((await fetchRaw(first, `/api/revalidate?path=${path}`, { method: 'POST' })).status, 200);
+      if (signal === 'SIGKILL') await pause(500);
+      await first.stop(signal);
+      const second = await nextRs(copy);
+      const now = await seen(second);
+      for (const i of [0, 1]) assert.notEqual(now[i], old[i], signal);
+      // Once is enough: the new version is the one that the next server finds.
+      assert.deepEqual(await seen(second), now, signal);
+      await second.stop();
+      assert.deepEqual(await seen(await nextRs(copy)), now, signal);
+    }
+  });
+
   test('SEC-8 a client that sends its request too slowly gets 408', { skip }, async () => {
     const server = await nextRs(dir, { args: ['--request-timeout', '1'] });
     const head = 'POST /api/echo HTTP/1.1\r\nhost: app.test\r\n';

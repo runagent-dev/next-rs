@@ -9,6 +9,7 @@
 mod activity;
 pub mod log;
 mod sockets;
+mod tags;
 pub mod usage;
 
 use std::collections::BTreeMap;
@@ -275,6 +276,8 @@ struct Tags {
     /// The number of the last one.
     last: u64,
     by_name: BTreeMap<String, Revalidated>,
+    /// For the next run of the server. `None` when that is not possible.
+    file: Option<tags::File>,
 }
 
 type OnTag = Box<dyn Fn(&str) + Send + Sync>;
@@ -377,6 +380,7 @@ impl Supervisor {
             sockets::remove_abandoned(parent);
         }
         let shared = Arc::new(Shared::new(config, Box::new(on_tag)));
+        earlier_tags(&shared);
         let stop = CancellationToken::new();
         let name = Arc::clone(&shared.config.name);
         let task = tokio::spawn(log::of(name, run(Arc::clone(&shared), stop.clone())));
@@ -734,6 +738,8 @@ async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
 
 /// Does what is left after the end of a worker.
 async fn clean_up(running: Running, shared: &Shared) {
+    // What it revalidated last is for the next run of the server too.
+    let _ = timeout(LAST_WORDS, running.messages).await;
     end_group(shared.config.sleep, running.group).await;
     let most = if shared.config.is_one_of_many() {
         SLOW_READER
@@ -1270,8 +1276,8 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
         loop {
             match receive(&mut reader).await {
                 Ok(Some(FromWorker::RevalidateTag(tag))) => {
+                    revalidated(&shared, &tag, generation);
                     (shared.on_tag)(&tag.tag);
-                    revalidated(&shared, tag, generation);
                 }
                 Ok(Some(FromWorker::SignalUnhandled)) => {
                     let after = Some(AfterSignal::Unhandled);
@@ -1297,11 +1303,29 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
     }))
 }
 
+/// What the app revalidated in an earlier run of the server. Without the file the app works all the same.
+fn earlier_tags(shared: &Shared) {
+    let (file, earlier) = match tags::File::open(&shared.config.build) {
+        Ok(found) => found,
+        Err(e) => {
+            return log::error(format_args!(
+                "what the app revalidates is lost after a restart: {e}"
+            ));
+        }
+    };
+    for tag in earlier {
+        (shared.on_tag)(&tag.tag);
+        revalidated(shared, &tag, 0);
+    }
+    let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
+    tags.file = Some(file);
+}
+
 /// Keeps the tag for the next worker. When a replaced worker sent it, the current one hears of it too.
 /// The other way round there is no message: a replaced worker only finishes the requests that it has.
 /// The last message wins, as in the one map of `next start`. The times in it do not tell the order:
 /// `expired` can be in the future.
-fn revalidated(shared: &Shared, tag: Tag, generation: u64) {
+fn revalidated(shared: &Shared, tag: &Tag, generation: u64) {
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
     tags.last += 1;
     let number = tags.last;
@@ -1310,9 +1334,19 @@ fn revalidated(shared: &Shared, tag: Tag, generation: u64) {
         Revalidated {
             number,
             generation,
-            tag,
+            tag: tag.clone(),
         },
     );
+    let Tags { by_name, file, .. } = &mut *tags;
+    if let Some(open) = file
+        && let Err(e) = open.add(tag, by_name.values().map(|t| &t.tag))
+    {
+        // Once: a full disk would fill the log too.
+        log::error(format_args!(
+            "what the app revalidates from now on is lost after a restart: {e}"
+        ));
+        *file = None;
+    }
     if generation < shared.latest.load(Ordering::Relaxed) {
         shared.late_tag.send_replace(number);
     }
@@ -1440,8 +1474,8 @@ mod tests {
         let shared = Shared::new(config, Box::new(|_| {}));
         shared.latest.store(2, Ordering::Relaxed);
         // The first one of the new worker ends in a year, the one of the old worker at once.
-        revalidated(&shared, tag(1000.0 + 31_536_000_000.0), 2);
-        revalidated(&shared, tag(6000.0), 1);
+        revalidated(&shared, &tag(1000.0 + 31_536_000_000.0), 2);
+        revalidated(&shared, &tag(6000.0), 1);
         assert_eq!(*shared.late_tag.borrow(), 2);
         assert_eq!(tags_after(&shared, 1, 2), (2, vec![tag(6000.0)]));
     }

@@ -1097,6 +1097,7 @@ version = "0.0.0"
 dependencies = [
  "next-rs-protocol",
  "rustix",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",

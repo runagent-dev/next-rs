@@ -396,6 +396,8 @@ async function lookUp(require, routeModule, { req, nextConfig, cacheKey, isFallb
       raw = await get.apply(this, args);
       return raw;
     };
+    // `IncrementalCache.get` stores what it finds in `notFoundRoutes`.
+    handler.set = async () => {};
   }
   const context = routeModule.getResponseCache(req).getCacheContext(isRoutePPREnabled, isFallback);
   const entry = await cache.get(cacheKey, context);

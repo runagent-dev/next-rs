@@ -101,6 +101,7 @@ const plain = (config) => ({
     writeFileSync(join(dir, 'next.config.mjs'), `export default ${JSON.stringify(config)};\n`);
     mkdirSync(join(dir, 'pages/api'), { recursive: true });
     writeFileSync(join(dir, 'pages/made.jsx'), 'export const getStaticProps = () => ({ props: { made: Date.now() } });\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n');
+    writeFileSync(join(dir, 'pages/gone.jsx'), 'export const getStaticProps = () => ({ notFound: true, revalidate: 1 });\nexport default () => null;\n');
     writeFileSync(join(dir, 'pages/api/made.js'), "export default async (req, res) => {\n  await res.revalidate('/made');\n  res.end('done');\n};\n");
     if (!config.cacheComponents) return;
     rmSync(join(dir, 'app/timed'), { recursive: true });
@@ -498,18 +499,22 @@ describe('next-rs purge', { concurrency: 2 }, () => {
   test('OBS-2 CAC-8 `cache explain` puts nothing into Redis', { skip }, async (t) => {
     const store = await redis(t);
     const server = await nextRsServe([{ name: 'one', build: join(copy(t, nextRs, dir, 'ask'), '.next-rs'), hosts: ['app.test'] }], { defaults: { redis: `unix://${store.socket}` } });
-    await purge(server, 'one', '--path', '/timed');
-    const now = await shown(server, '/timed');
     const own = await client(t, store);
     const entries = async () => (await own.keys('*')).filter((key) => !key.endsWith(':news'));
+    const explain = async (path) => JSON.parse((await promisify(execFile)(binary, ['cache', 'explain', `http://app.test${path}`, '--json', '-c', join(server.folder, 'next-rs.toml')])).stdout);
+    // `IncrementalCache.get` stores a page of `notFoundRoutes` when it only looks for it, and does not wait for that.
+    await explain('/gone');
+    for (const end = Date.now() + 1000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) assert.deepEqual(await entries(), []);
+    assert.equal((await fetchRaw(server, '/gone', { headers: { host: 'app.test' } })).status, 404);
+    await purge(server, 'one', '--path', '/timed');
+    const now = await shown(server, '/timed');
     // As a full Redis does. The worker has to ask again after a break.
     const all = await entries();
     assert.ok(all.length > 0);
     await own.del(all);
     await own.sendCommand(['CLIENT', 'KILL', 'TYPE', 'pubsub']);
     for (const end = Date.now() + 20_000; !/works again/.test(server.log); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, server.log);
-    const { stdout } = await promisify(execFile)(binary, ['cache', 'explain', 'http://app.test/timed', '--json', '-c', join(server.folder, 'next-rs.toml')]);
-    assert.equal(JSON.parse(stdout).result, 'hit');
+    assert.equal((await explain('/timed')).result, 'hit');
     assert.deepEqual(await entries(), []);
     // A visit does.
     assert.equal(await shown(server, '/timed'), now);

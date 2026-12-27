@@ -1,4 +1,5 @@
 // The one place where the worker uses internals of Next.js (docs/prd.md, rule 3).
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -282,8 +283,10 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       await this.#local.set(key, data, ctx);
       const entry = FileSystemCache.memoryCache?.get(key);
       const own = entry?.value === data ? entry : undefined;
+      // Without memory the file has the time. With another one, the next visit would find its own page too old.
+      const written = own ?? (data && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })));
       const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
-      const lastModified = own?.lastModified ?? Date.now();
+      const lastModified = written?.lastModified ?? Date.now();
       const isNewest = await share(key, ctx.fetchCache, { lastModified, cacheControl, value: data }, this.#isAsked);
       if (own && isNewest && changes === before) pages.add(own);
     }
@@ -459,16 +462,34 @@ export async function purgeTags(require, routeModule, distDir, tags) {
   await Promise.all([cache.revalidateTag(tags), ...[...handlers].map((handler) => handler.updateTags?.(tags))]);
 }
 
+const asking = new AsyncLocalStorage();
+let isHidden = false;
+/**
+ * `getIncrementalCache` puts its cache where `unstable_cache` finds it in the Pages Router, for whatever request asks
+ * next. None may get that of a question, which stores nothing.
+ */
+function hideOurs() {
+  if (isHidden) return;
+  isHidden = true;
+  let last = globalThis.__incrementalCache;
+  Object.defineProperty(globalThis, '__incrementalCache', {
+    configurable: true,
+    enumerable: true,
+    get: () => last,
+    set(cache) {
+      if (!asking.getStore()) last = cache;
+    },
+  });
+}
+
 /** Who waits for the answer, by request. */
 const questions = new WeakMap();
 
 async function lookUp(require, routeModule, { req, nextConfig, cacheKey, isFallback, previewProps, prerenderManifest, isRoutePPREnabled, isMinimalMode }) {
   if (!cacheKey) return { result: 'none' };
   const { tagsManifest } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js');
-  // `unstable_cache` in an API route uses the last one that this makes, so it must not get ours.
-  const last = globalThis.__incrementalCache;
-  const cache = await routeModule.getIncrementalCache(req, nextConfig, previewProps, prerenderManifest, isMinimalMode);
-  if (last && globalThis.__incrementalCache === cache) globalThis.__incrementalCache = last;
+  hideOurs();
+  const cache = await asking.run(true, () => routeModule.getIncrementalCache(req, nextConfig, previewProps, prerenderManifest, isMinimalMode));
   const handler = cache.cacheHandler;
   let raw, key;
   if (handler) {

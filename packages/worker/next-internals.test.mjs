@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
-import { shareCache } from './next-internals.mjs';
+import { explainCache, shareCache } from './next-internals.mjs';
 import { BEHIND } from './store.mjs';
 
 const oracle = join(import.meta.dirname, '../../compat/oracle');
@@ -97,6 +97,34 @@ test("CAC-8 a value of 'use cache' that this server made meanwhile is old when t
   isThere = true;
   const found = await during(() => DefaultCache.get('d'), () => DefaultCache.set('d', value('newer', Date.now() - 200)), { status: BEHIND, replaced: Date.now() - 100 });
   assert.equal(await read(found), undefined);
+});
+
+test('OBS-2 no request gets the cache of a question', { skip }, async () => {
+  const [own, other] = [{ name: 'own' }, { name: 'other' }];
+  for (const last of [undefined, own]) for (const meanwhile of [undefined, other]) {
+    globalThis.__incrementalCache = last;
+    const seen = [];
+    const routeModule = {
+      handleResponse() {},
+      // As `RouteModule.getIncrementalCache`, which waits before it puts its cache there.
+      async getIncrementalCache() {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const cache = { get: async () => (seen.push(globalThis.__incrementalCache), null) };
+        globalThis.__incrementalCache = cache;
+        queueMicrotask(() => seen.push(globalThis.__incrementalCache));
+        return cache;
+      },
+      getResponseCache: () => ({ getCacheContext: () => ({}) }),
+    };
+    const req = {};
+    await new Promise((resolve, reject) => {
+      explainCache(require, routeModule, req, (error, found) => (error ? reject(error) : resolve(found)));
+      routeModule.handleResponse({ req, cacheKey: '/a' });
+      // Another request, which waits for nothing of this one.
+      if (meanwhile) setTimeout(() => (globalThis.__incrementalCache = meanwhile), 10);
+    });
+    assert.deepEqual([...seen, globalThis.__incrementalCache], Array(3).fill(meanwhile ?? last));
+  }
 });
 
 test('CAC-8 a 404 that stays because the app failed is not a new one', { skip }, async () => {

@@ -208,11 +208,14 @@ pub async fn watch(apps: Vec<Folders>, limit: u64) {
     let Ok(made) = made.await else { return };
     let made = Arc::new(made);
     let mut is_first = true;
+    let mut last_starts = 0;
     let mut pause = LOOK;
     loop {
         // Only a worker writes. The last look at one is after its end.
         let was_running = apps.iter().any(|app| app.supervisor.current().is_some());
-        if was_running || is_first {
+        // One can start and end between two looks.
+        let starts: u64 = apps.iter().map(|app| app.supervisor.starts()).sum();
+        if was_running || is_first || starts != last_starts {
             let begin = Instant::now();
             let (dists, made) = (Arc::clone(&dists), Arc::clone(&made));
             let look = move || {
@@ -224,7 +227,7 @@ pub async fn watch(apps: Vec<Folders>, limit: u64) {
             }
             pause = LOOK.max(begin.elapsed() * SHARE);
         }
-        is_first = was_running;
+        (is_first, last_starts) = (was_running, starts);
         sleep(pause).await;
     }
 }

@@ -491,14 +491,16 @@ impl Shared {
         was_away: bool,
         heard: &(impl Fn(&What, f64) + Send),
     ) -> Result<(), RedisError> {
+        let mut late = 0;
         while let Some((field, news)) = self.next_news(was_away, heard) {
             let mut tell = TELL.key(self.news_key());
             tell.arg(&field).arg(news.at).arg(json(&news)).arg(MOST_AGE);
             tell.arg(json(&Message::News(news.clone())));
             let _: bool = tell.invoke_async(connection).await?;
             let mut known = self.known();
-            // It took too long. Then it goes again, with a new time.
-            if known.untold.contains(&field) && now() - news.at > LATE {
+            // It took too long. Then it goes again, with a new time. Not without end: a Redis can always be so slow.
+            if late < 3 && known.untold.contains(&field) && now() - news.at > LATE {
+                late += 1;
                 continue;
             }
             // Unless there is a newer one already.

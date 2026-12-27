@@ -493,6 +493,12 @@ impl Supervisor {
         }
     }
 
+    /// How many workers started so far.
+    #[must_use]
+    pub fn starts(&self) -> u64 {
+        self.shared.latest.load(Ordering::Relaxed)
+    }
+
     /// The worker if one is ready. Starts nothing.
     #[must_use]
     pub fn current(&self) -> Option<Arc<Worker>> {

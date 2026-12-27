@@ -111,7 +111,7 @@ const toToml = (table) => Object.entries(table).map(([key, value]) => `${key} = 
  * `next-rs serve` for many apps. Each app has `name`, `build` and `hosts`, and `env` as an object for its `env_file`.
  * `server.folder` has the config and the admin socket.
  */
-export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare } = {}) {
+export async function nextRsServe(apps, { defaults = {}, cache, env: more = {}, prepare } = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'next-rs-serve-'));
   cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
   const tables = apps.map(({ env: own, ...app }) => {
@@ -122,6 +122,7 @@ export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare
   const config = [
     `[server]\n${toToml({ listen: '127.0.0.1:0', admin_socket: 'admin.sock' })}`,
     `[defaults]\n${toToml({ runtime, ...defaults })}`,
+    ...(cache ? [`[cache]\n${toToml(cache)}`] : []),
     ...tables.map((app) => `[[apps]]\n${toToml(app)}`),
   ];
   writeFileSync(join(folder, 'next-rs.toml'), config.join('\n'));

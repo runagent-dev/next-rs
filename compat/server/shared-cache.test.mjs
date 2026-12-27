@@ -239,6 +239,20 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  test('CAC-8 without memory and without Redis a page is still made only once', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({ cacheMaxMemorySize: 0 }));
+    const store = await redis(t);
+    const server = await nextRs(copy(t, nextRs, app, 1), withRedis(store));
+    await store.stop();
+    for (const [path, renew] of ways(['/', '/data', '/timed', '/made'])) {
+      await renew(server);
+      const seen = new Set();
+      for (let i = 0; i < 10; i++) seen.add(await shown(server, path));
+      // `unstable_cache` answers before it stores the value, and this page has a timer.
+      assert.ok(seen.size <= (path === '/made' ? 1 : 3), `${path}: ${[...seen]}`);
+    }
+  });
+
   test("CAC-8 values of 'use cache' that were made without Redis become one when it is back", { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', plain({ cacheComponents: true }));
     const store = await redis(t);
@@ -797,6 +811,18 @@ test('CAC-6 the cache stays below its limits, and what the build made stays', { 
   // Every page still works, also those that are gone.
   for (const path of ['/', '/timed', '/made', '/big/built', ...ids]) await shown(limited, path);
   assert.equal(size(other) - before, most);
+});
+
+test('CAC-6 the limit also holds for an app that sleeps before the next look', { skip }, async (t) => {
+  const own = copy(t, nextRs, await withBigPages({}), 'short');
+  const files = join(own, '.next-rs/files');
+  const pages = join(files, readdirSync(files, { recursive: true }).find((path) => path.endsWith('server/route-cache')));
+  const size = () => readdirSync(pages, { recursive: true, withFileTypes: true }).reduce((sum, file) => sum + (file.isFile() ? statSync(join(file.parentPath, file.name), { throwIfNoEntry: false })?.size ?? 0 : 0), 0);
+  const before = size();
+  const server = await nextRsServe([{ name: 'short', build: join(own, '.next-rs'), hosts: ['app.test'] }], { defaults: { idle_timeout: '100ms' }, cache: { disk_limit: '1MiB' } });
+  await Promise.all(Array.from({ length: 20 }, (_, i) => shown(server, `/big/${i}`)));
+  assert.ok(size() - before > 2 ** 20);
+  for (const end = Date.now() + 20_000; size() - before > 2 ** 20; await new Promise((resolve) => setTimeout(resolve, 100))) assert.ok(Date.now() < end, `${size() - before} bytes`);
 });
 
 for (const [name, isOutside] of [['', false], [', with a distDir outside of the project', true]]) test(`CAC-6 a build starts again after the limit took what its server made${name}`, { skip }, async (t) => {

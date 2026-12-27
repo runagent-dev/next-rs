@@ -10,7 +10,7 @@ export function proxy(request) {
     return response;
   }
   if (pathname === '/campaign') {
-    const to = new URL('/up/offer', request.url);
+    const to = new URL(request.headers.has('x-far') ? '/far/offer' : '/up/offer', request.url);
     for (const [name, value] of [...request.nextUrl.searchParams, ['src', 'a/b'], ['medium', 'one two']]) to.searchParams.append(name, value);
     return NextResponse.rewrite(to);
   }

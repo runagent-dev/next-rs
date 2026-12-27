@@ -115,6 +115,11 @@ pub fn replace(destination: &str, groups: &Groups, captures: &Captures, place: P
         if let Some((key, value)) = key.and_then(|k| Some((k, groups.get(k, captures)?))) {
             // The question mark of the destination itself: that of a value is encoded.
             let in_query = out.contains('?');
+            // `compile` of path-to-regexp: what stands before a parameter that is absent goes with it.
+            if matches!(place, Place::Url | Place::Path) && !in_query && groups.is_absent(key) {
+                let end = out.strip_suffix(['/', '.']).map_or(out.len(), str::len);
+                out.truncate(end);
+            }
             let encode = match (place, in_query, groups.has(key)) {
                 (Place::Host, ..) => Some(COMPONENT),
                 (Place::Path, _, false) => Some(IN_REDIRECT),
@@ -214,7 +219,10 @@ fn prepare(
     let mut parts = filled.split('#');
     // next.config can have letters that a header cannot.
     let ascii = |text: &str| utf8_percent_encode(text, CONTROLS).to_string();
-    let path = ascii(&change_path(parts.next().unwrap_or_default()));
+    let path = change_path(parts.next().unwrap_or_default());
+    // Without a site, an empty address would be the one of the request.
+    let is_home = path.is_empty() && site.is_empty();
+    let path = if is_home { "/".into() } else { ascii(&path) };
     let hash = parts.next().filter(|h| !h.is_empty()).map(ascii);
 
     // The address after the rewrites so far, and the query that the client sent.

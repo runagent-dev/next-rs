@@ -66,9 +66,17 @@ pub(crate) struct State {
     pub locale: Option<Asked>,
     /// A rewrite of next.config led here (`didRewrite`).
     is_rewritten: bool,
+    /// What the rewrites of next.config told the client router, without what middleware told it.
+    told: HeaderMap,
 }
 
 impl State {
+    /// Tells the client router of a rewrite of next.config.
+    fn tell(&mut self, name: &str, value: &str) {
+        set_header(&mut self.headers, name, value);
+        set_header(&mut self.told, name, value);
+    }
+
     fn done(self, change: impl FnOnce(&mut Resolution)) -> Resolution {
         let mut out = Resolution {
             status: self.status,
@@ -89,6 +97,7 @@ impl State {
             lists: std::mem::take(&mut self.lists),
             locale: self.locale.clone(),
             is_rewritten: self.is_rewritten,
+            told: HeaderMap::new(),
         };
         Flow::Done(Box::new(state.done(change)))
     }
@@ -254,6 +263,7 @@ impl Router {
             lists: BTreeSet::new(),
             locale: None,
             is_rewritten: false,
+            told: HeaderMap::new(),
         };
         if let Some(location) = self.locale_redirect(url, headers) {
             set_header(&mut state.headers, "location", &location);
@@ -275,8 +285,8 @@ impl Router {
             let mut short = state.url.clone();
             let path = state.url.path();
             let path = path.strip_suffix('/').unwrap_or(path);
-            let own = path.strip_prefix(&self.asset_prefix);
-            let own = own.filter(|own| own.starts_with("/_next/data/"));
+            let own = self.asset_data.as_ref().and_then(|asset| asset.find(path));
+            let own = own.and_then(|m| Some(format!("/_next/{}", &path[m.group(1)?])));
             let own = own.map(|own| format!("{}{own}", self.base_path));
             short.set_path(own.as_deref().unwrap_or(path));
             if self.is_data_url(&short) {
@@ -492,12 +502,17 @@ impl Router {
                 && self.param_origins.iter().any(|o| o.find(&origin).is_some())
             {
                 if state.url.path() != url.path() {
-                    set_header(&mut state.headers, REWRITTEN_PATH, url.path());
+                    state.tell(REWRITTEN_PATH, url.path());
                 }
                 if *search != matched.own_query {
-                    set_header(&mut state.headers, REWRITTEN_QUERY, &matched.own_query);
+                    state.tell(REWRITTEN_QUERY, &matched.own_query);
                 }
             }
+            // `resHeaders: null`: what middleware told it is about a page of this site.
+            for name in [REWRITTEN_PATH, REWRITTEN_QUERY] {
+                state.headers.remove(name);
+            }
+            state.headers.extend(std::mem::take(&mut state.told));
             return Some(state.finish(|r| r.external_rewrite = url));
         }
         if self.like_next_start && destination::climbs(to) {
@@ -511,10 +526,11 @@ impl Router {
         // The client router shows the parameters of the page, not those of the address.
         if let Some(search) = &request.about.rsc {
             if before.path() != state.url.path() {
-                set_header(&mut state.headers, REWRITTEN_PATH, state.url.path());
+                let path = state.url.path().to_owned();
+                state.tell(REWRITTEN_PATH, &path);
             }
             if *search != matched.own_query && !request.about.keeps_query {
-                set_header(&mut state.headers, REWRITTEN_QUERY, &matched.own_query);
+                state.tell(REWRITTEN_QUERY, &matched.own_query);
             }
         }
         if state.url.origin() != request.about.origin {

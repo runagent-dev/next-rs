@@ -51,6 +51,8 @@ as in `next start`. Files keep their address.
 ## Not done
 
 - Middleware in Go: `next-rs build` refuses it by name.
+- The bodies that wait for middleware have a limit each, but not together, as in `next start`. A limit for all of them
+  comes with the other limits of Phase 5.
 - A WebSocket that a rewrite sends to another server does not open: we answer the request as an ordinary one.
 
 ## Reviewed differences from `next start`
@@ -64,7 +66,7 @@ as in `next start`. Files keep their address.
   then (with `skipProxyUrlNormalize` the address as it is). In `next start` it does not with a base path, or with languages and none in the address, so a check of the path
   misses the page.
 - The same for data behind the path of `assetPrefix`, such as `/cdn/_next/data/<build>/a.json`: middleware sees `/a`, and
-  in `next start` only the address in `/cdn`.
+  in `next start` only the address in `/cdn`. Small and capital letters are the same there, as in the rule of the build.
 - A cookie of middleware reaches the client also when a rule of next.config sends the request to another server that
   sets none. `next start` drops it then.
 - The certificate of another server must come from an authority. A server that uses the certificate of the authority
@@ -73,6 +75,8 @@ as in `next start`. Files keep their address.
   We answer 404.
 - A `content-type` that middleware sets does not change the type of a prerendered page. In `next start` it does.
 - A rewrite to `/a?q=:path*` whose `:path*` is absent gives the page `q=` here, and the text `:path*` in `next start`.
+  A rewrite to `/x/:a?` whose `:a?` is absent goes to `/x`, and `next start` answers 500. A redirect to `/:path*` without
+  it goes to `/`, and `next start` sends an empty address, which a browser takes as the same page again.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
 - With `i18n`, an address such as `/en/a` can be a page of both folders. `next start` chooses by how the client wrote
   it. `next-rs build` refuses such an app by name.

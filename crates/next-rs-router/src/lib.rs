@@ -259,6 +259,8 @@ pub struct Router {
     i18n: Option<I18n>,
     owners: BTreeMap<String, Owner>,
     asset_prefix: String,
+    /// Data behind `assetPrefix`: what the rule of the build for it matches (`load-custom-routes.ts`).
+    asset_data: Option<Regex>,
     param_origins: Vec<Regex>,
     normalize_next_data: bool,
     before_middleware: Vec<Compiled>,
@@ -278,6 +280,25 @@ fn compile_all(sources: &[String]) -> Result<Vec<Regex>, RouterError> {
         })
     };
     sources.iter().map(one).collect()
+}
+
+fn asset_data(prefix: &str, flags: &str) -> Result<Option<Regex>, RouterError> {
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    let mut source = "^".to_owned();
+    for c in prefix.chars() {
+        if r"\^$.*+?()[]{}|/".contains(c) {
+            source.push('\\');
+        }
+        source.push(c);
+    }
+    source.push_str(r"\/_next\/(data\/.*)$");
+    let regex = Regex::with_flags(&source, flags);
+    regex.map(Some).map_err(|e| RouterError::BadRegex {
+        source,
+        error: e.to_string(),
+    })
 }
 
 impl Router {
@@ -362,6 +383,7 @@ impl Router {
             prerendered: config.prerendered,
             i18n: config.i18n.filter(|_| config.like_next_start),
             owners: config.owners,
+            asset_data: asset_data(&config.asset_prefix, flags)?,
             asset_prefix: config.asset_prefix,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware, flags)?,

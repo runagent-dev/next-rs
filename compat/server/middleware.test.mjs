@@ -173,6 +173,11 @@ describe('middleware', { concurrency: 4 }, () => {
       for (const page of ['legacy', 'old/1', 'old/8']) {
         const { status, headers } = await fetchRaw(servers[1], `/cdn/_next/data/${buildId}/${page}.json`, { headers: as('guard') });
         assert.deepEqual([status, headers.location], [307, [`/login?from=/${page}`]], base);
+        // The rule of the build for `assetPrefix` takes small and capital letters.
+        for (const prefix of ['/CDN/_next', '/cdn/_NEXT']) {
+          const other = await fetchRaw(servers[1], `${prefix}/data/${buildId}/${page}.json`, { headers: as('guard') });
+          assert.deepEqual([other.status, other.headers.location], [307, [`/login?from=/${page}`]], prefix + base);
+        }
       }
       await compare(t, app, servers, [
         ...['guard', 'see', 'nothing'].flatMap((name) => ['/dash', '/legacy', '/old/1', '/_next/data/BUILD/legacy.json', '/_next/data/BUILD/old/1.json'].map((path) => ['GET', base + path, as(name)])),

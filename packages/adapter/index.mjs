@@ -59,13 +59,20 @@ export function unsupported({ outputs, config = {} }) {
   if (outputs.middleware?.runtime === 'go') found.add('proxy.go: is middleware in Go');
   // With `i18n`, a page of the Pages Router has an address in each language, and the app folder can have a page
   // there too. `next start` chooses by how the client wrote the address. We know one page for each.
-  const { locales = [] } = config.i18n ?? {};
-  const pages = [...outputs.pages, ...outputs.pagesApi, ...(outputs.staticFiles ?? []).filter((o) => o.filePath.endsWith('.html'))].map((o) => o.pathname);
+  const { locales = [], defaultLocale, domains = [] } = config.i18n ?? {};
+  const defaults = new Set([defaultLocale, ...(domains ?? []).map((domain) => domain.defaultLocale)]);
+  const appIds = new Set([...outputs.appPages, ...outputs.appRoutes].map((o) => o.id));
+  const [ofApp, ofPages] = [true, false].map((isApp) => (outputs.prerenders ?? []).filter((o) => appIds.has(o.parentOutputId) === isApp));
+  const pages = [...outputs.pages, ...outputs.pagesApi, ...ofPages, ...(outputs.staticFiles ?? []).filter((o) => o.filePath.endsWith('.html'))].map((o) => o.pathname);
   const base = config.basePath ?? '';
   const inside = (path) => path.slice(base.length);
-  const localized = new Set(pages.flatMap((path) => [path, ...locales.map((locale) => `${base}/${locale}${inside(path) === '/' ? '' : inside(path)}`)]));
-  const appIds = new Set([...outputs.appPages, ...outputs.appRoutes].map((o) => o.id));
-  const appPaths = [...outputs.appPages, ...outputs.appRoutes, ...(outputs.prerenders ?? []).filter((o) => appIds.has(o.parentOutputId))].map((o) => o.pathname);
+  // What the build made in a language has it in the address already. The default one can be left out.
+  const localized = new Set(pages.flatMap((path) => {
+    const [, first, rest] = /^\/([^/]*)(.*)$/.exec(inside(path)) ?? [];
+    if (locales.includes(first)) return defaults.has(first) ? [path, `${base}${rest || '/'}`] : [path];
+    return [path, ...locales.map((locale) => `${base}/${locale}${inside(path) === '/' ? '' : inside(path)}`)];
+  }));
+  const appPaths = [...outputs.appPages, ...outputs.appRoutes, ...ofApp].map((o) => o.pathname);
   for (const path of appPaths) {
     const isError = /^\/(404|500|_error|_not-found)$/.test(inside(path).replace(/^\/([^/]+)(?=\/)/, (first, name) => (locales.includes(name) ? '' : first)));
     if (locales.length > 0 && !isError && localized.has(path)) found.add(`${path}: is a page of the app folder and, with i18n, of the pages folder`);

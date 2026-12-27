@@ -108,7 +108,7 @@ test('BLD-3 middleware in Go is refused by name', () => {
 
 test('BLD-3 RTE-6 an address with a page in both folders is refused by name, with languages', () => {
   const app = (pathname) => ({ id: pathname, pathname, runtime: 'nodejs' });
-  const found = (pages, appPages, prerenders = [], i18n = { locales: ['en', 'fr'] }) => unsupported({
+  const found = (pages, appPages, prerenders = [], i18n = { locales: ['en', 'fr'], defaultLocale: 'en' }) => unsupported({
     outputs: { pages: pages.map(app), pagesApi: [], appPages: appPages.map(app), appRoutes: [], prerenders },
     config: { basePath: '', i18n },
   });
@@ -116,6 +116,12 @@ test('BLD-3 RTE-6 an address with a page in both folders is refused by name, wit
   assert.deepEqual(found(['/live', '/post/[id]'], ['/en/live', '/fr/post/[id]', '/still']), [reason('/en/live'), reason('/fr/post/[id]')]);
   assert.deepEqual(found(['/live'], ['/[lang]/live'], [{ pathname: '/fr/live', parentOutputId: '/[lang]/live' }]), [reason('/fr/live')]);
   assert.deepEqual(found(['/live', '/404', '/en/404'], ['/[lang]/live', '/en/other', '/404', '/_not-found']), []);
+  // A page that the build made in a language has the language already.
+  assert.deepEqual(found(['/en/about', '/fr/about'], ['/fr/en/about']), []);
+  assert.deepEqual(found(['/en/about', '/fr/about'], ['/about']), [reason('/about')]);
+  // The build made this page of `/only/[id]`.
+  assert.deepEqual(found(['/only/[id]'], ['/fr/only/b'], [{ pathname: '/fr/only/b', parentOutputId: '/only/[id]' }]), [reason('/fr/only/b')]);
+  assert.deepEqual(found(['/only/[id]'], ['/fr/only/c'], [{ pathname: '/fr/only/b', parentOutputId: '/only/[id]' }]), []);
   // Without languages the build itself refuses it.
   assert.deepEqual(found(['/live'], ['/en/live'], [], null), []);
 });

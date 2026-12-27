@@ -85,6 +85,25 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     ]);
   });
 
+  test('RTE-1 RTE-6 a parameter that is absent takes its slash with it', { skip, concurrency: 8 }, async (t) => {
+    const some = ['/x', '/x?a=1'];
+    const rests = { 'vendor-one': some, 'vendor-dot': ['', '?a=1', ...some], top: [...some, '/x/y'] };
+    for (const rule of ['vendor', 'vendor-in', 'inside', 'home', 'far', 'docs', 'docs-in', 'away', 'away-top']) rests[rule] = ['', '?a=1', ...some, '/x/y'];
+    const paths = Object.entries(rests).flatMap(([rule, all]) => all.map((rest) => `/${rule}${rest}`));
+    // Reviewed difference: for `/home` it tells the client router of an empty path. That is `/`, and we say so.
+    await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ...(/^\/home($|\?)/.test(path) ? [] : [['GET', path, { rsc: '1' }]])]));
+    assert.equal((await fetchRaw(servers[1], '/home', { headers: { rsc: '1' } })).headers['x-nextjs-rewritten-path'][0], '/');
+    // Reviewed differences: `next start` answers 500 for `:a?` in a destination when it is absent (it reads the `?`
+    // as the start of the query), and redirects to an empty address, which a browser takes as the same page again.
+    assert.equal(JSON.parse((await fetchRaw(servers[1], '/vendor-one')).body).url, '/app');
+    assert.deepEqual((await fetchRaw(servers[1], '/top?a=1')).headers.location, ['/?a=1']);
+  });
+
+  test('RTE-6 the client router hears of a rewrite of middleware only when the page is on this site', { skip, concurrency: 8 }, async (t) => {
+    const far = { 'x-far': '1' };
+    await compare(t, app, servers, ['/campaign', '/campaign?own=1', '/hop', '/hop?a=1'].flatMap((path) => [['GET', path, far], ['GET', path, { ...far, rsc: '1' }]]));
+  });
+
   test('RTE-5 RTE-6 an answer streams, and only silence is too long', { skip }, async (t) => {
     const short = { ...env, SILENCE: '1200' };
     const dir = await build('fixtures/apps/external', { env: short });

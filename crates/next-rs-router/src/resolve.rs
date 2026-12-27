@@ -24,6 +24,8 @@ struct Matched {
     lists: Vec<String>,
     /// The locale that a rewrite for all locales passes on.
     kept_locale: Option<String>,
+    /// A parameter has several values, and the rule a place for one.
+    is_refused: bool,
 }
 
 /// How a list of rules ends (`processRoutes`).
@@ -204,7 +206,14 @@ fn match_route(
     };
     let lists: Vec<String> = lists.iter().filter(is_added).cloned().collect();
     let kept_locale = groups.numbered.first().cloned().flatten();
+    // Only a repeated parameter has a `.0`.
+    let is_refused = rule
+        .route
+        .single
+        .iter()
+        .any(|name| captures.contains_key(&format!("{name}.0")));
     Some(Matched {
+        is_refused,
         kept_locale: kept_locale.filter(|_| rule.route.keeps_locale),
         own_query: fill(&own_query.join("&")),
         destination: to.map(|to| {
@@ -399,8 +408,16 @@ impl Router {
             let mut data = url.clone();
             self.denormalize_data(&mut data);
             let found = find(&data);
-            if found.is_some() || !self.like_next_start {
+            if !self.like_next_start {
                 return found;
+            }
+            if let Some(found) = found {
+                // A page that has no data, such as one of the app folder, can be the better match.
+                let page = find(url).filter(|page| {
+                    self.data_name(&page.pathname)
+                        .is_some_and(|own| own != found.pathname)
+                });
+                return page.or(Some(found));
             }
         }
         find(url)
@@ -467,6 +484,9 @@ impl Router {
             else {
                 continue;
             };
+            if matched.is_refused {
+                return state.finish(|r| r.is_refused = true);
+            }
             set_headers(&mut state.headers, &matched, self.like_next_start);
             state.status = rule.route.status.or(state.status);
             if destination::is_redirect(rule.route.status, &matched.headers) {
@@ -575,6 +595,9 @@ impl Router {
             ) else {
                 continue;
             };
+            if matched.is_refused {
+                return state.finish(|r| r.is_refused = true);
+            }
             set_headers(&mut state.headers, &matched, self.like_next_start);
             state.status = rule.route.status.or(state.status);
             let Some(to) = &matched.destination else {

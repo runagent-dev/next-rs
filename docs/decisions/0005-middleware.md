@@ -86,6 +86,8 @@ as in `next start`. Files keep their address.
 - A rewrite to `/file.:path*` leads to `/file.a/b` for two segments, and in `next start` to `/file.a.b`. The build does not
   say which parameter is a list.
 - The value of a header such as `https://x.test/:path*` has no `:path*` here when it is absent. `next start` sends that text.
+- With `middleware.ts`, `i18n` and `trailingSlash`, `next start` answers the home page with an empty 200. We send the page,
+  as both do with `proxy.ts`.
 - With `i18n` and a base path, middleware that rewrites the data of a page in another language than the default one
   (`nextUrl.clone()` with a new `pathname`) leads to that data. `next start` answers 404.
 - With a base path, `/_next/data/<build>/a.json` outside of it is 404 in both. The body is `{}` in `next start`, and here
@@ -98,7 +100,8 @@ as in `next start`. Files keep their address.
   a request for each rewrite, and middleware runs again. We rewrite in place.
 - When middleware rewrites to a path that nobody can decode, and an intercepting route could match it, `next start`
   answers 500. We answer 400, as both do for other routes.
-- Middleware sees `x-forwarded-*` of a client only when the client is a trusted proxy (`--trusted-proxy`, SEC-3).
+- Middleware and the app see `x-forwarded-*` of a client, whatever the end of the name, and `forwarded` only when the
+  client is a trusted proxy (`--trusted-proxy`, SEC-3).
   `next start` believes everybody.
 - The app does not see `x-invoke-path`, `x-invoke-query` and `x-invoke-output` of a client. Older versions of Next.js
   took orders from them.

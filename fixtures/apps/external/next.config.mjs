@@ -11,10 +11,14 @@ export default {
   trailingSlash: process.env.SLASH === '1',
   skipTrailingSlashRedirect: process.env.AS_IS === '1',
   i18n: process.env.LANGS === '1' ? { locales: ['en', 'fr'], defaultLocale: 'en', localeDetection: false } : undefined,
-  headers: async () => [{ source: '/:path*', headers: [{ key: 'x-config', value: 'yes' }] }],
+  headers: async () => [
+    { source: '/:path*', headers: [{ key: 'x-config', value: 'yes' }] },
+    { source: '/one/head', has: [{ type: 'query', key: 'tag' }], headers: [{ key: 'x-tag', value: ':tag' }] },
+  ],
   redirects: async () => [
     { source: '/docs/:path*', destination: '/guide/:path*', permanent: false },
     { source: '/docs-in/:path*', destination: '/guide/:path*/all', permanent: false },
+    { source: '/one/go', has: [{ type: 'query', key: 'tag' }], destination: '/guide/:tag', permanent: false },
     { source: '/top/:path*', destination: '/:path*', permanent: false },
     { source: '/away/:path*', destination: 'https://away.test/x/:path*', permanent: false },
     { source: '/away-top/:path*', destination: 'https://away.test/:path*', permanent: false },
@@ -52,6 +56,10 @@ export default {
       { source: '/search-as', has: [{ type: 'query', key: 'tag', value: '(?<one>.*)' }], destination: `${page}?own=:one` },
       { source: '/tags/:rest*', has: [{ type: 'query', key: 'tag' }], destination: `${to}/tags/:tag*` },
       { source: '/tags-in', has: [{ type: 'query', key: 'tag' }], destination: `${page}/:tag*?all=:tag*` },
+      // The same as one value, which a repeated parameter is not.
+      { source: '/one/up', has: [{ type: 'query', key: 'tag' }], destination: `${to}/tags/:tag` },
+      { source: '/one/in', has: [{ type: 'query', key: 'tag' }], destination: `${page}/:tag` },
+      { source: '/one/query', has: [{ type: 'query', key: 'tag' }], destination: `${to}/tags?own=:tag` },
       // A file, also with a slash at the end.
       { source: '/note-as', destination: '/note.txt' },
       { source: '/note-slash', destination: '/note.txt/' },
@@ -76,5 +84,5 @@ export default {
     afterFiles: [],
     fallback: [{ source: '/:path*', destination: `${to}/fallback/:path*` }],
   }),
-  experimental: { clientParamParsingOrigins: ['^http://127'], proxyTimeout: Number(process.env.SILENCE ?? 30_000) },
+  experimental: { caseSensitiveRoutes: process.env.CASE === '1', clientParamParsingOrigins: ['^http://127'], proxyTimeout: Number(process.env.SILENCE ?? 30_000) },
 };

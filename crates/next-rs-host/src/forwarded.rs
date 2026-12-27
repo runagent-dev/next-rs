@@ -82,9 +82,13 @@ const PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub fn distrust(headers: &mut HeaderMap, peer: SocketAddr, trusted: &[Network]) {
     let ip = peer.ip().to_canonical();
     if !trusted.iter().any(|network| network.contains(ip)) {
-        for name in [FOR, HOST, PORT, PROTO, header::FORWARDED] {
+        let names = headers.keys();
+        // All of them, also `x-forwarded-prefix` and those that only some proxies know.
+        let ours = names.filter(|name| name.as_str().starts_with("x-forwarded-"));
+        for name in ours.cloned().collect::<Vec<_>>() {
             headers.remove(name);
         }
+        headers.remove(header::FORWARDED);
     }
 }
 

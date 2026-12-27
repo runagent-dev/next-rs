@@ -265,7 +265,18 @@ test('CAC-7 sizes and qualities', { skip }, async () => {
   await sameImage('open', image('/text.png', { q: 50 }), { headers: accepts.avif }, { source: files['text.png'], behind: 3.5, size: 1.45 });
   // An encoder that is too slow for this size would leave the original.
   // Reviewed difference: such a smooth picture gets 2 dB more from ours, and half as many bytes again.
-  await sameImage('open', image('/huge.jpg', { w: 3840, q: 50 }), { headers: accepts.avif }, { size: 1.6 });
+  // On a machine without processor time for it, ours sends the original and says to ask again after 10 seconds
+  // (`is_busy`). An encoder that had the time and was too slow says 60, and fails here.
+  for (let n = 1; ; n++) {
+    const path = image(`/huge.jpg?${n}`, { w: 3840, q: 50 });
+    try {
+      await sameImage('open', path, { headers: accepts.avif }, { size: 1.6 });
+      break;
+    } catch (error) {
+      const { headers } = await fetchRaw(apps.open.servers[1], path, { headers: accepts.avif });
+      if (n === 4 || !/max-age=10\b/.test(headers['cache-control'][0])) throw error;
+    }
+  }
 });
 
 test('CAC-7 what is not optimized comes as it is', { skip }, async (t) => {

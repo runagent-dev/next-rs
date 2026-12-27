@@ -8,7 +8,7 @@
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
-// lists, params, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
+// lists, params, refused, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
 // of the query that are lists; with `keepCookies`, those in `headers` stay when the handler sets others.
 // Or { middleware: <path and query>, authority } runs the middleware. Its answer is in x-next-rs too:
 // { status, headers, inferred }, with the body as it is; `inferred` says that Next.js added the locale to a rewrite. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
@@ -165,7 +165,7 @@ function isReadable(url) {
 }
 
 /** The page for an error that a handler threw (`renderToResponseImpl` in server/base-server.ts). */
-async function renderError(thrown, req, res, ofMiddleware) {
+async function renderError(thrown, req, res, isBeforePage) {
   const error = properError(require, thrown);
   const { run } = manifest.error;
   const own = ofLocale(req)?.ownError ?? manifest.error.own;
@@ -191,7 +191,7 @@ async function renderError(thrown, req, res, ofMiddleware) {
   if (useOwn && own.page && !own.run) return sendPage(res, own);
   const handler = (useOwn && own.run) || run;
   if (!handler) {
-    if (ofMiddleware) {
+    if (isBeforePage) {
       // `renderError` in server/base-server.ts. The error of a page does not get there.
       res.setHeader('cache-control', NO_STORE);
       res.setHeader('etag', etagOf(require, 'Internal Server Error'));
@@ -215,7 +215,8 @@ function toQuery(pairs, lists) {
   for (const [name, value] of pairs) {
     if (lists.includes(name)) {
       if (value !== '') query[name] = value.split('/');
-    } else query[name] = name in query ? [query[name], value].flat() : value;
+    } else if (Array.isArray(query[name])) query[name].push(value);
+    else query[name] = name in query ? [query[name], value] : value;
   }
   return query;
 }
@@ -301,9 +302,9 @@ function takeMessage(req) {
 
 // The server limits the headers of clients. Its own message comes on top, and has no such limit.
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
-  let ofMiddleware = false;
+  let isBeforePage = false;
   try {
-    const { middleware, run, authority, status, headers = [], query, lists, params, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
+    const { middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
     if (hasHost === false) dropHeader(req, 'host');
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
@@ -316,15 +317,16 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     const initProtocol = req.headers['x-forwarded-proto']?.includes('https') ? 'https' : 'http';
     const meta = { hostname: authority.replace(/:\d+$/, ''), initProtocol, initURL: `${initProtocol}://${authority}${req.url}`, ...(locale && { locale, defaultLocale }) };
     metas.set(req, meta);
-    ofMiddleware = Boolean(middleware);
+    isBeforePage = Boolean(middleware || refused);
     if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
+    if (refused) throw new Error('To use a multi-match in the destination you must add `*` at the end of the param name to signify it should repeat. https://nextjs.org/docs/messages/invalid-multi-match');
     if (!isDecoded) throw new NotDecodable('Failed to decode a parameter of the path');
     await invoke(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
   } catch (error) {
     console.error(error);
     if (res.headersSent) return res.destroy();
     try {
-      await renderError(error, req, res, ofMiddleware);
+      await renderError(error, req, res, isBeforePage);
     } catch (second) {
       console.error(second);
       if (res.headersSent) return res.destroy();

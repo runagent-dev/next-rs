@@ -80,6 +80,9 @@ pub struct Route {
     /// Of a rewrite with parameters in its path: what changes when the request has none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_absent: Option<WhenAbsent>,
+    /// The parameters that the app wrote as one value (`:tag`, not `:tag*`). With several, the request fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single: Vec<String>,
 }
 
 /// The parameters that go into the query of a rewrite when the request has none of those in its path
@@ -214,6 +217,8 @@ pub struct Resolution {
     pub no_fallback: Option<String>,
     /// The locale of the page, or of the page for "not found".
     pub locale: Option<Locale>,
+    /// A rule has a place for one value, and the request has several (`safeCompile` throws). It must fail.
+    pub is_refused: bool,
 }
 
 /// Where [`Router::start`] stops.
@@ -400,7 +405,11 @@ impl Router {
             asset_data: asset_data(&config.asset_prefix, flags)?,
             normalize_next_data: routes.should_normalize_next_data,
             before_middleware: compile(routes.before_middleware, flags)?,
-            before_files: compile(routes.before_files, flags)?,
+            // `next start` never looks at the case there (`before_files_rewrite` in `filesystem.ts`).
+            before_files: compile(
+                routes.before_files,
+                if config.like_next_start { "i" } else { flags },
+            )?,
             after_files: compile(routes.after_files, flags)?,
             dynamic_routes: compile(routes.dynamic_routes, dynamic_flags)?,
             on_match: compile(routes.on_match, flags)?,

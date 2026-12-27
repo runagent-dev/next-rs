@@ -52,11 +52,24 @@ impl Router {
 
     /// `denormalizeNextDataUrl`
     pub(crate) fn denormalize_data(&self, url: &mut Url) {
-        if url.path().starts_with(&self.data_prefix()) {
-            return;
+        if let Some(path) = self.data_name(url.path()) {
+            url.set_path(&path);
         }
-        let path = url.path();
-        let page = path.strip_prefix(&self.base_path).unwrap_or(path);
+    }
+
+    /// The name of the data of a page. An address outside of the base path has none.
+    pub(crate) fn data_name(&self, path: &str) -> Option<String> {
+        if path.starts_with(&self.data_prefix()) {
+            return None;
+        }
+        let page = path.strip_prefix(&self.base_path);
+        let page =
+            page.filter(|rest| !self.like_next_start || rest.is_empty() || rest.starts_with('/'));
+        let page = if self.like_next_start {
+            page?
+        } else {
+            page.unwrap_or(path)
+        };
         let page = if self.like_next_start {
             page.strip_suffix('/').unwrap_or(page)
         } else {
@@ -67,7 +80,9 @@ impl Router {
         } else {
             page
         };
-        let path = format!("{}/_next/data/{}{page}.json", self.base_path, self.build_id);
-        url.set_path(&path);
+        Some(format!(
+            "{}/_next/data/{}{page}.json",
+            self.base_path, self.build_id
+        ))
     }
 }

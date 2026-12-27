@@ -5,6 +5,7 @@
 //! locale, also when the client gave none.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -178,15 +179,24 @@ fn host(headers: &HeaderMap) -> Option<String> {
     Some(host.split(':').next()?.to_lowercase())
 }
 
-/// `parseFloat` of a weight. `None` is `NaN`.
+/// `parseFloat` of a weight. `None` is `NaN`. It reads the text once: a client can send a long one.
 fn weight(text: &str) -> Option<f64> {
-    let ends = (1..=text.len())
-        .rev()
-        .filter(|end| text.is_char_boundary(*end));
-    let numeric = |c: char| c.is_ascii_digit() || "+-.eE".contains(c);
-    ends.map(|end| &text[..end])
-        .filter(|start| start.chars().all(numeric))
-        .find_map(|start| start.parse().ok())
+    let digits = |from: usize| {
+        let rest = text.as_bytes()[from..].iter();
+        from + rest.take_while(|b| b.is_ascii_digit()).count()
+    };
+    let sign = |at: usize| at + usize::from(text[at..].starts_with(['+', '-']));
+    let whole = digits(sign(0));
+    let mut end = whole;
+    if text[end..].starts_with('.') {
+        end = digits(end + 1);
+    }
+    if text[end..].starts_with(['e', 'E']) {
+        let power = sign(end + 1);
+        let last = digits(power);
+        end = if last > power { last } else { end };
+    }
+    text[..end].parse().ok()
 }
 
 /// `acceptLanguage` (`server/accept-header.ts`). `None` also for a header that it cannot read.
@@ -216,9 +226,12 @@ fn preferred_language<'a>(header: &str, locales: &'a [String]) -> Option<&'a Str
             name = start;
         }
     }
-    let find = |token: &str| known.iter().find(|(name, ..)| name == token);
+    let places: HashMap<&str, usize> = (known.iter().enumerate())
+        .map(|(at, (name, ..))| (&**name, at))
+        .collect();
+    let find = |token: &str| places.get(token).map(|at| &known[*at]);
     let header = header.replace([' ', '\t'], "");
-    let mut named = vec![];
+    let mut named = HashSet::new();
     let mut selections = vec![];
     for part in header.split(',').filter(|part| !part.is_empty()) {
         let params: Vec<&str> = part.split(';').collect();
@@ -226,7 +239,7 @@ fn preferred_language<'a>(header: &str, locales: &'a [String]) -> Option<&'a Str
         if params.len() > 2 || token.is_empty() {
             return None;
         }
-        named.push(token.clone());
+        named.insert(token.clone());
         let mut selection = Selection {
             rank: find(&token).map(|(.., at)| *at),
             token,
@@ -251,9 +264,9 @@ fn preferred_language<'a>(header: &str, locales: &'a [String]) -> Option<&'a Str
         let rank = |s: &Selection| s.rank.unwrap_or(usize::MAX);
         b.weight.total_cmp(&a.weight).then(rank(a).cmp(&rank(b)))
     });
+    let any = known.iter().find(|(name, ..)| !named.contains(name));
     selections.iter().find_map(|Selection { token, .. }| {
-        let any = || known.iter().find(|(name, ..)| !named.contains(name));
-        let found = if token == "*" { any() } else { find(token) };
+        let found = if token == "*" { any } else { find(token) };
         found.map(|(_, locale, _)| *locale)
     })
 }

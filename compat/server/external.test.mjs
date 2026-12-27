@@ -142,11 +142,18 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     });
   }
 
+  test('RTE-1 RTE-6 a repeated parameter does not fill the place of one value', { skip, concurrency: 8 }, async (t) => {
+    const paths = ['up', 'in', 'query', 'go', 'head'].flatMap((rule) => ['?tag=one', '?tag=one&tag=two', '?tag=&tag=', '?other=1'].map((query) => `/one/${rule}${query}`));
+    await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ['POST', path, text, 'x'], ['GET', path, { rsc: '1' }]]));
+  });
+
   test('RTE-1 a file has its address also with a slash at the end', { skip }, async (t) => {
-    const own = { ...env, AS_IS: '1' };
+    const own = { ...env, AS_IS: '1', CASE: '1' };
     const dir = await build('fixtures/apps/external', { env: own });
     const both = await Promise.all([nextStart(dir, { hostname, env: own }), nextRs(dir, { hostname, env: own })]);
-    await compare(t, dir, both, ['/note.txt', '/note.txt/', '/note.txt/?a=1', '/note.txt//', '/none.txt/', '/query/', '/query/a/'].map((path) => ['GET', path]));
+    await compare(t, dir, both, ['/note.txt', '/note.txt/', '/note.txt/?a=1', '/note.txt//', '/none.txt/', '/query/', '/query/a/',
+      // Of the rules, only those of `beforeFiles` do not look at the case with `caseSensitiveRoutes`.
+      '/Note-As', '/CHAIN-list/a', '/Docs/a', '/QUERY/a', '/Nothing'].map((path) => ['GET', path]));
   });
 
   test('SEC-8 RTE-6 a long query costs little', { skip }, async (t) => {
@@ -189,7 +196,7 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
   });
 
   test('SEC-3 RTE-6 a client cannot say where it comes from', { skip }, async () => {
-    const { body } = await fetchRaw(servers[1], '/up/a', { headers: { 'x-forwarded-for': '9.9.9.9', connection: 'x-hop', 'x-hop': '1', te: 'trailers' } });
+    const { body } = await fetchRaw(servers[1], '/up/a', { headers: { 'x-forwarded-for': '9.9.9.9', 'x-forwarded-prefix': '/store', 'X-Forwarded-Any': '1', connection: 'x-hop', 'x-hop': '1', te: 'trailers' } });
     assert.deepEqual(JSON.parse(body).headers.map(([name]) => name), ['connection', 'host', 'x-forwarded-host']);
   });
 

@@ -127,7 +127,7 @@ function safeNames(route) {
  * - With `i18n`, the build puts a locale before every dynamic route, whatever it is, and before those of
  *   the app folder (`appRoutes`), which have none.
  */
-export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [], convertRewrites } = {}) {
+export function routingRules(routing, rewrites, { basePath = '', caseSensitive = false, i18n, appRoutes = [], convertRewrites, redirects = [], headers = [] } = {}) {
   const suffix = /\((\\\.rsc\|\\\.segments\/\.\+\\\.segment\\\.rsc)(\|?)\)/;
   const anyLocale = '(?<nextLocale>[^/]{1,})';
   const withLocale = (route) => {
@@ -144,7 +144,20 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
   });
   const assets = `${basePath}/_next`.replaceAll('/', '\\/');
   const isRedirect = (route) => route.status >= 300 && route.status < 400 && !route.priority;
-  const beforeMiddleware = routing.beforeMiddleware.map(safeNames).map((route) => (
+  /** The parameters that a text of next.config has as one value: `:tag`, and not `:tag*` or `:tag+`. */
+  const singleIn = (text) => [...text.matchAll(/:([a-z_]\w*)(?:\([^)]*\))?(?![\w*+(])/gi)].map(([, name]) => name);
+  /** Only a condition on the query can find several values for a parameter. */
+  const withSingle = (route, text) => {
+    const found = (route.has ?? []).filter((c) => c.type === 'query' && !c.value).map((c) => c.key.replace(/[^a-zA-Z]/g, ''));
+    const single = [...new Set(singleIn(text))].filter((name) => found.includes(name));
+    return single.length > 0 ? { ...route, single } : route;
+  };
+  const isSame = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+  const asWritten = (route) => {
+    const rule = (isRedirect(route) ? redirects : headers).find((r) => r.source === route.source && isSame(r.has, route.has) && isSame(r.missing, route.missing));
+    return rule ? withSingle(route, rule.destination ?? rule.headers.map(({ key, value }) => `${key} ${value}`).join(' ')) : route;
+  };
+  const beforeMiddleware = routing.beforeMiddleware.map(asWritten).map(safeNames).map((route) => (
     isRedirect(route) ? { ...route, sourceRegex: route.sourceRegex.replace('^', `^(?!${assets})`) } : route
   ));
   // A rule for all locales. The locale is no parameter of the app (`prepareDestination`).
@@ -177,7 +190,7 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     const ownQuery = [...new URLSearchParams(written.split('?')[1])].length;
     const added = namesOf((route.destination.split('?')[1] ?? '').split('&').slice(ownQuery));
     const isList = (name) => new RegExp(`:${name}(\\(.*\\))?[*+]`).test(route.source);
-    return { ...route, ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)), whenAbsent: whenAbsent(route, rule, isList) };
+    return { ...withSingle(route, written), ownQuery, added: added.filter(Boolean), lists: added.filter((name) => name && isList(name)), whenAbsent: whenAbsent(route, rule, isList) };
   });
   return {
     ...routing,
@@ -560,6 +573,7 @@ async function write(ctx, out) {
     for (const entry of entries) for (const file of await traced(next, entry, repoRoot)) add(file);
   }
 
+  const written = readJson(join(distDir, 'routes-manifest.json'));
   const manifest = {
     schemaVersion: SCHEMA_VERSION,
     nextVersion: ctx.nextVersion,
@@ -588,7 +602,9 @@ async function write(ctx, out) {
     // `proxyRequest` in server/lib/router-utils/proxy-request.ts: with `null` there is no limit.
     proxyTimeout: config.experimental?.proxyTimeout === null ? undefined : config.experimental?.proxyTimeout || 30_000,
     middleware: middlewareOf(ctx, { add }),
-    routing: routingRules(routing, readJson(join(distDir, 'routes-manifest.json')).rewrites, {
+    routing: routingRules(routing, written.rewrites, {
+      redirects: written.redirects,
+      headers: written.headers,
       basePath: config.basePath,
       caseSensitive: Boolean(config.experimental?.caseSensitiveRoutes),
       i18n: config.i18n,

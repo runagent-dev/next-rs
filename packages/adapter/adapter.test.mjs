@@ -146,6 +146,22 @@ test('RTE-1 a parameter from a condition has the name that next start gives it',
   assert.equal(rule(undefined, '/b?x-user=1'), '/b?x-user=1');
 });
 
+test('RTE-1 the build says where a rule has a place for one value', () => {
+  // `safeCompile` in shared/lib/router/utils/prepare-destination.ts throws when such a parameter has several.
+  const single = (destination, key = 'tag', condition = {}) => {
+    const has = [{ type: 'query', key, ...condition }];
+    const routing = { beforeMiddleware: [], beforeFiles: [{ source: '/a', has, destination: '/b' }], afterFiles: [], fallback: [], dynamicRoutes: [] };
+    return routingRules(routing, { beforeFiles: [{ source: '/a', has, destination }] }).beforeFiles[0].single;
+  };
+  assert.deepEqual(single('https://a.test:80/b/:tag'), ['tag']);
+  assert.deepEqual(single('/b/:tag*?x=:tag'), ['tag']);
+  assert.deepEqual(single('https://:tag.a.test/b'), ['tag']);
+  assert.deepEqual(single('/b/:mytag', 'my-tag'), ['mytag']);
+  for (const other of ['/b', '/b/:tag*', '/b/:tag+', '/b/:tags', '/b/:other']) assert.equal(single(other), undefined, other);
+  // A pattern takes one value.
+  assert.equal(single('/b/:tag', 'tag', { value: '(?<tag>.*)' }), undefined);
+});
+
 test('BLD-2 the files are copied from a folder that holds the app and what it traces', () => {
   const root = (outputFileTracingRoot) => rootOf({ repoRoot: '/work/repo', config: { outputFileTracingRoot } });
   assert.equal(root(undefined), '/work/repo');

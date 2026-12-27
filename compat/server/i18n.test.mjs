@@ -47,7 +47,7 @@ const hosts = [
     '/', '/fr', '/en', '/nl', '/nl-NL', '/about', '/fr/about', '/nl-NL/about', '/live?a=1', '/post/one', '/old', '/old/7', '/x.txt', '/fr/x.txt', '/nl-NL/x.txt', '/api/hello', '/nope', '/first', '/hello', '/_next/data/BUILD/live.json', '/_next/data/BUILD/fr/live.json',
   ].map((path) => ['GET', path, { host }])),
 ];
-const languages = ['fr', 'fr-FR,fr;q=0.9,en;q=0.5', 'nl', 'nl-BE', 'nl-NL', 'NL-nl', 'de;q=0.5, fr;q=0.7', 'xx', '*', 'xx, *;q=0.1', 'en-GB,en', 'fr;q=0', 'fr;q=2, de', ';', 'fr;x=1', 'fr;q=1;a=1', '', ',fr'];
+const languages = ['fr', 'fr-FR,fr;q=0.9,en;q=0.5', 'nl', 'nl-BE', 'nl-NL', 'NL-nl', 'nl;q=.5,de;q=0.6', 'nl;q=5e-1x,de;q=0.4', 'nl;q=0.5.6,de;q=0.55', 'nl;q=x,de;q=0.9', 'nl;q=+0.3e,de;q=0.2', 'nl;q=-0,de;q=0.1', 'nl;q=1.,de', 'de;q=0.5, fr;q=0.7', 'xx', '*', 'xx, *;q=0.1', 'en-GB,en', 'fr;q=0', 'fr;q=2, de', ';', 'fr;x=1', 'fr;q=1;a=1', '', ',fr'];
 const detected = [
   ...languages.flatMap((language) => [undefined, 'site.fr', 'site.nl'].map((host) => ['GET', '/', { 'accept-language': language, ...(host && { host }) }])),
   ...['/?a=1&b=%20', '/index', '/en', '/fr', '/de?a=1', '/about', '/_next/data/BUILD/en.json'].map((path) => ['GET', path, { 'accept-language': 'nl' }]),
@@ -98,8 +98,20 @@ describe('i18n', { concurrency: 3 }, () => {
     await compare(t, dir, servers, [
       ...get([...everywhere, ...ruled, ...others, ...chunks, ...data]), ...hosts, ...detected,
       ...methods(['/about', '/fr/live', '/nope', '/fr/nope', '/fr/404', '/fr/x.txt', '/x.txt']),
-      ...get(['/about', '/fr/about', '/fr/timed', '/live', '/fr/post/one', '/nope', '/_next/data/BUILD/en/about.json', '/_next/data/BUILD/fr/timed.json'], { 'x-middleware-prefetch': '1' }),
+      ...get(['/', '/en', '/fr', '/about', '/fr/about', '/fr/timed', '/live', '/fr/post/one', '/nope', '/_next/data/BUILD/en/about.json', '/_next/data/BUILD/fr/timed.json'], { 'x-middleware-prefetch': '1' }),
     ]);
+    // Each of them took seconds, and is as long as headers may be.
+    for (const language of ['fr;q=' + '+'.repeat(15_000), 'fr;q=1' + '0'.repeat(15_000), 'fr;q=' + '.'.repeat(15_000), '*,'.repeat(7000) + 'en;q=0,fr;q=0,nl-NL;q=0,nl;q=0,de;q=0', 'a,'.repeat(7000) + 'fr']) {
+      const headers = { 'accept-language': language };
+      await compare(t, dir, servers, get(['/'], headers));
+      let took = Infinity;
+      for (let i = 0; i < 5 && took >= 1000; i += 1) {
+        const start = performance.now();
+        await fetchRaw(servers[1], '/', { headers });
+        took = Math.min(took, performance.now() - start);
+      }
+      assert.ok(took < 1000, `SEC-8 ${language.slice(0, 20)} took ${took} ms`);
+    }
   });
 
   for (const env of [{ ASSETS: '/cdn' }, { ASSETS: '/cdn', BASE: '/base' }, { ASSETS: 'https://cdn.test/files' }]) {
@@ -206,7 +218,7 @@ describe('i18n', { concurrency: 3 }, () => {
       const paths = ['', '/about', '/live?a=1', '/timed', '/post/one', '/mw/json', '/mw/about', '/mw/fr', '/mw/still', '/mw/go', '/mw/clone?a=1', '/mw/clone?go', '/mw/nope', '/nope', '/still', '/first', '/only/c'];
       const all = ['', '/en', '/fr', '/nl-NL', '/FR'].flatMap((locale) => paths.map((path) => locale + path || '/'));
       await compare(t, dir, servers, [
-        ...get(all), ...get(data), ...get(data, { 'x-nextjs-data': '1' }),
+        ...get(all), ...get(data), ...get(data, { 'x-nextjs-data': '1' }), ...get(['/', '/fr', '/about', '/timed'], { 'x-middleware-prefetch': '1' }),
         ...paths.slice(1).map((path) => ['GET', path, { host: 'site.fr' }]),
       ]);
     });

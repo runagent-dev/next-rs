@@ -62,6 +62,7 @@ const requests = [
   ...['fresh', 'headers', 'status'].flatMap((name) => ['/old/1', '/old/2', '/legacy'].map((path) => ['GET', `/_next/data/BUILD${path}.json`, as(name)])),
   // Only what needs no run of the page is there before somebody clicks.
   ...['/', '/static', '/dash', '/blog/built', '/blog/new', '/legacy', '/old/1', '/old/2', '/hi.txt', '/nope', '/api/echo', '/_next/data/BUILD/old/1.json', '/_next/data/BUILD/legacy.json'].map((path) => ['GET', path, { 'x-middleware-prefetch': '1' }]),
+  ['GET', '/api/cookies?a=1', rsc], ['GET', '/api/cookies?a=1&_rsc=x', rsc],
   // What a client says for us.
   ['GET', '/dash', { 'x-middleware-next': '1', 'x-middleware-rewrite': '/static', 'x-middleware-override-headers': 'x-a' }],
   // What the middleware sees.
@@ -154,6 +155,7 @@ describe('middleware', { concurrency: 4 }, () => {
         ['GET', `/base/_next/data/BUILD/any.json?do=rewrite&to=${to(path)}`],
         ['GET', `/base/_next/data/BUILD/any.json?do=redirect&to=${to(path)}`],
       ]),
+      ...['/legacy', '/legacy/', '/old/1/'].map((path) => ['GET', `/base/_next/data/BUILD/any.json?do=rewrite&to=${to(path)}`]),
       ...['legacy', 'old/1', 'old/2', 'index', 'nope'].flatMap((page) => [['GET', `/base/_next/data/BUILD/${page}.json`], ['GET', `/base/_next/data/BUILD/${page}.json`, as('see')]]),
       ['GET', '/base/any/?do=permanent'], ['GET', '/base/any/?do=elsewhere'],
     ]);
@@ -219,6 +221,32 @@ describe('middleware', { concurrency: 4 }, () => {
       }
     }
     await compare(t, app, servers, ['guard', 'nothing'].flatMap((name) => ['legacy', 'old/1'].map((page) => ['GET', `/base/_next/data/BUILD/${page}.json`, as(name)])));
+  });
+
+  test('RTE-1 RTE-6 the data of a page is that of the best route of both folders', { skip, concurrency: 8 }, async (t) => {
+    const page = 'export const getServerSideProps = ({ params }) => ({ props: { params } });\nexport default ({ params }) => <p>{JSON.stringify(params)}</p>;';
+    const files = {
+      'app/query/[[...path]]/page.jsx': 'export default async ({ params }) => <p>app {JSON.stringify(await params)}</p>;',
+      'pages/[...rest].jsx': page,
+      'pages/plain/[id].jsx': 'export default () => <p>no data</p>;',
+      'pages/shown/[id].jsx': page,
+    };
+    const app = await build('fixtures/apps/middleware', {
+      prepare(dir) {
+        for (const [file, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(dir, file)), { recursive: true });
+          writeFileSync(join(dir, file), text);
+        }
+      },
+    });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    // The first visit makes them, and which one is the first would be luck.
+    await compare(t, app, servers, ['/old/9', '/blog/new'].map((path) => ['GET', path]));
+    const paths = ['/query', '/query/a', '/query/a/b', '/plain/1', '/shown/1', '/other', '/other/a', '/legacy', '/old/1', '/old/9', '/dash', '/blog/new', '/index'];
+    await compare(t, app, servers, paths.flatMap((path) => [
+      ['GET', path], ...[{}, { 'x-middleware-prefetch': '1' }].map((headers) => ['GET', `/_next/data/BUILD${path}.json`, headers]),
+      ...['GET', 'POST'].map((method) => [method, `/_next/data/BUILD/any.json?to=${encodeURIComponent(path)}`, as('clone')]),
+    ]));
   });
 
   test('RTE-6 middleware of an app without a pages folder equals next start', { skip, concurrency: 8 }, async (t) => {

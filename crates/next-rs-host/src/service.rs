@@ -146,6 +146,8 @@ struct Invoke<'a> {
     params: Option<Result<serde_json::Value, params::NotText>>,
     /// `_next/data` of a dynamic route or a page with `getStaticProps`.
     names_route: bool,
+    /// Nothing runs: the worker answers with the page for an error (`Resolution::is_refused`).
+    is_refused: bool,
 }
 
 /// A page to send, with what the request changes about it.
@@ -305,10 +307,8 @@ impl Service {
                 Turn::Answer(response) => return Ok(response),
                 Turn::Next(mut request, resolution) => {
                     if resolution.external_rewrite.is_none() {
-                        let own = &self.settings.authority;
-                        let own = own.rsplit_once(':').map_or(&**own, |(name, _)| name);
                         let headers = request.headers_mut();
-                        forwarded::set_missing(headers, peer, self.settings.port, own);
+                        forwarded::set_missing(headers, peer, self.settings.port, self.own_name());
                     }
                     (request, *resolution)
                 }
@@ -316,6 +316,9 @@ impl Service {
         };
         if let Some(locale) = resolution.locale.clone() {
             request.extensions_mut().insert(locale);
+        }
+        if resolution.is_refused {
+            return self.refuse_list(request).await;
         }
         if let Some((location, status)) = &resolution.redirect {
             let status = StatusCode::from_u16(*status)?;
@@ -369,6 +372,28 @@ impl Service {
             }
         }
         self.not_found(request, &headers).await
+    }
+
+    /// A rule of next.config has a place for one value, and the client repeats the parameter. `next start` cannot
+    /// fill it (`safeCompile`), and answers with the page for 500.
+    async fn refuse_list(&self, request: Request<RequestBody>) -> Result<Response<Body>, Error> {
+        let invoke = Invoke {
+            run: Path::new(""),
+            status: None,
+            headers: HeaderMap::new(),
+            query: None,
+            lists: vec![],
+            params: None,
+            names_route: false,
+            is_refused: true,
+        };
+        let is_rsc = rsc::is_rsc(request.headers());
+        let mut response = self.invoke(request, invoke).await?;
+        if is_rsc && self.manifest.error.run.is_some() {
+            let vary = HeaderValue::from_static(VARY_RSC);
+            response.headers_mut().append(header::VARY, vary);
+        }
+        Ok(response)
     }
 
     /// Whether the app folder has the page for "not found". `next start` looks for it without the base
@@ -456,12 +481,8 @@ impl Service {
         let route = route.unwrap_or(name);
         let error = self.error_status(route, kind, run);
         let status = status.or(error);
-        // Before `vary`, which can remove a header that the hash covers. Only the header counts here, not
-        // a path that ends in `.rsc`.
-        if rsc::is_rsc(request.headers())
-            && self.manifest.validate_rsc
-            && let Some(location) = rsc::wrong_param(url, request.headers())
-        {
+        // Before `vary`, which can remove a header that the hash covers.
+        if let Some(location) = self.wrong_param(kind, url, request.headers()) {
             return temporary(&location, &resolution.headers);
         }
         rsc::mark(kind, &mut request);
@@ -473,12 +494,11 @@ impl Service {
         let bypass = self.bypass.get(name);
         let must_run = may_be_action || bypass.is_some_and(|b| b.matches(url, request.headers()));
         let is_data = request.uri().path().contains("/_next/data/");
-        // No address of the client router, and `next start` does not name the page then.
-        let has_slash = request.uri().path().ends_with('/');
-        // With middleware, `answer` sets the header, and middleware can take it away.
-        let is_plain = !self.router.has_middleware() || request.headers().contains_key(DATA);
-        let is_named = is_data && !has_slash && is_plain;
-        if let Some(response) = refuse(&request, output, (kind, error), &headers) {
+        let is_named = is_data && self.names_data(&request);
+        if let Some(mut response) = refuse(&request, output, (kind, error), &headers) {
+            if request.headers().contains_key(DATA) {
+                self.name_route(route, response.headers_mut());
+            }
             return Ok(response);
         }
         if request.headers().contains_key(PREFETCH)
@@ -544,6 +564,7 @@ impl Service {
             query,
             params,
             names_route: is_named && route.contains('['),
+            is_refused: false,
         };
         self.run(request, invoke, name, route).await
     }
@@ -588,6 +609,30 @@ impl Service {
         }
     }
 
+    /// Whether the answer to a request for data names its page.
+    fn names_data(&self, request: &Request<RequestBody>) -> bool {
+        // No address of the client router, and `next start` does not name the page then.
+        let has_slash = request.uri().path().ends_with('/');
+        // With middleware, `answer` sets the header, and middleware can take it away.
+        let is_plain = !self.router.has_middleware() || request.headers().contains_key(DATA);
+        !has_slash && is_plain
+    }
+
+    /// The name of this server, without its port.
+    fn own_name(&self) -> &str {
+        let own = &self.settings.authority;
+        own.rsplit_once(':').map_or(&**own, |(name, _)| name)
+    }
+
+    /// Where a request for RSC data with a wrong `_rsc` goes. Only the header counts here, not a path that ends in
+    /// `.rsc`. `handleApiRequest` comes before the check.
+    fn wrong_param(&self, kind: Kind, url: &Url, headers: &HeaderMap) -> Option<String> {
+        let is_checked = self.manifest.validate_rsc && kind != Kind::PagesApi;
+        (is_checked && rsc::is_rsc(headers))
+            .then(|| rsc::wrong_param(url, headers))
+            .flatten()
+    }
+
     /// The page that all languages share. Only the build gives such names.
     fn without_locale<'a>(&self, page: &'a str) -> &'a str {
         let i18n = self.manifest.i18n.as_ref();
@@ -596,7 +641,10 @@ impl Service {
             let rest = page.strip_prefix('/')?.strip_prefix(locale.as_str())?;
             (rest.is_empty() || rest.starts_with('/')).then_some(rest)
         });
-        own.next().unwrap_or(page)
+        match own.next() {
+            Some("") => "/",
+            rest => rest.unwrap_or(page),
+        }
     }
 
     /// The page for "not found" does not know which route it answers for.
@@ -660,6 +708,7 @@ impl Service {
             lists: vec![],
             params: None,
             names_route: false,
+            is_refused: false,
         };
         self.invoke(request, invoke).await
     }
@@ -736,7 +785,9 @@ impl Service {
             return HeaderValue::from_str(&format!("{VARY_RSC}, {NEXT_URL}")).ok();
         }
         request.remove(NEXT_URL);
-        (kind.is_app() || is_rsc).then_some(HeaderValue::from_static(VARY_RSC))
+        // `handleApiRequest` comes before it.
+        let is_page = is_rsc && kind != Kind::PagesApi;
+        (kind.is_app() || is_page).then_some(HeaderValue::from_static(VARY_RSC))
     }
 
     fn prerender(&self, pathname: &str) -> Option<&Prerender> {
@@ -1051,6 +1102,7 @@ impl Service {
             lists: vec![],
             params: None,
             names_route: false,
+            is_refused: false,
         };
         if self.is_revalidation(request.headers()) {
             return self.replace(None, request, invoke).await;
@@ -1114,6 +1166,7 @@ impl Service {
             "lists": invoke.lists,
             // `false`: they cannot be decoded.
             "params": invoke.params.map(|p| p.unwrap_or(false.into())),
+            "refused": invoke.is_refused,
             "authority": self.settings.authority,
         });
         request.headers_mut().insert(INVOKE, for_worker(&message)?);

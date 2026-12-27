@@ -62,6 +62,8 @@ const app = {
   'app/still/page.jsx': 'export default () => <p>still</p>;',
   'app/modern/[id]/page.jsx': 'export default async ({ params }) => <p>modern {(await params).id}</p>;',
   'app/[lang]/deep/page.jsx': 'export default async ({ params }) => <p>deep {(await params).lang}</p>;',
+  // The pages folder has `/fr/live` too. Both servers must choose the same page.
+  'app/[lang]/live/page.jsx': 'export default async ({ params }) => <p>app live {(await params).lang}</p>;',
   'app/api/new/route.js': 'export const GET = (request) => Response.json({ path: new URL(request.url).pathname });',
 };
 const proxy = `import { NextResponse } from 'next/server';

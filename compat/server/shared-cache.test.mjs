@@ -242,6 +242,44 @@ describe('the extra redis', { concurrency: 3 }, () => {
     assert.notEqual(await shown(c, '/made'), first, 'the version of the build');
   });
 
+  test('CAC-8 a server that cannot make a page again keeps its old one for itself', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({}).prepare(dir);
+        writeFileSync(join(dir, 'app/timed/page.jsx'), "export const revalidate = 1;\nexport default async () => {\n  if (process.env.BROKEN) {\n    await new Promise((resolve) => setTimeout(resolve, 500));\n    throw new Error('on purpose');\n  }\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
+        mkdirSync(join(dir, 'pages/late'), { recursive: true });
+        writeFileSync(join(dir, 'pages/late/[id].jsx'), "export const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = () => ({ props: { made: Date.now() } });\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n");
+        writeFileSync(join(dir, 'pages/api/late.js'), "export default async (req, res) => {\n  await res.revalidate('/late/1');\n  res.end('done');\n};\n");
+      },
+    });
+    const store = await redis(t);
+    const env = { NEXT_RS_REDIS: `unix://${store.socket}` };
+    const [good, broken] = await Promise.all([{}, { BROKEN: '1' }].map((more, n) => nextRs(copy(t, nextRs, app, n), { env: { ...env, ...more } })));
+    const time = (text) => Number(/\d+/.exec(text)[0]);
+    let newest = 0;
+    for (const end = Date.now() + 12_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      const [mine] = await Promise.all([shown(good, '/timed'), shown(broken, '/timed')]);
+      assert.ok(time(mine) >= newest, `an older page is back after ${newest - time(mine)} ms`);
+      newest = time(mine);
+    }
+    assert.match(broken.log, /on purpose/);
+    // The broken one shows what the good one made.
+    assert.ok(time(await shown(broken, '/timed')) > newest - 5000);
+
+    // A page that the build does not have, made again while Redis is away.
+    const old = await shown(good, '/late/1');
+    assert.equal(await shown(broken, '/late/1'), old);
+    await store.stop();
+    assert.equal((await fetchRaw(good, '/api/late')).status, 200);
+    const now = await shown(good, '/late/1');
+    assert.notEqual(now, old);
+    await store.start();
+    for (const end = Date.now() + 30_000; (await shown(broken, '/late/1')) !== now; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      assert.ok(Date.now() < end, 'the other server is still old');
+      await shown(good, '/late/1');
+    }
+  });
+
   test('CAC-8 two versions of the same millisecond become one', { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', plain({}));
     const store = await redis(t);

@@ -26,8 +26,8 @@ pub struct Folders {
     pub supervisor: Arc<Supervisor>,
     /// `.next` in the build.
     pub dist: PathBuf,
-    /// The files that the server sends itself, by the manifest. Without them it would not start again.
-    pub sent: Vec<PathBuf>,
+    /// The files of the build that are in the manifest. Without its pages the server would not start again.
+    pub made: Vec<PathBuf>,
 }
 
 /// One page or value: the files that belong together.
@@ -158,7 +158,7 @@ pub async fn watch(apps: Vec<Folders>, limit: u64) {
     }
     let all: Vec<_> = apps
         .iter()
-        .map(|app| (app.dist.clone(), app.sent.clone()))
+        .map(|app| (app.dist.clone(), app.made.clone()))
         .collect();
     let made = spawn_blocking(move || {
         let made = all

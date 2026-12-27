@@ -169,6 +169,14 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     }
   });
 
+  /** The time of each value of a page that we gave to Next.js. */
+  const given = new WeakMap();
+  /** The entries that Next.js keeps because it could not make a new one, with their real time. */
+  const retained = new WeakMap();
+  const give = (entry) => {
+    if (entry?.value && entry.value.kind !== 'FETCH') given.set(entry.value, retained.get(entry) ?? entry.lastModified);
+    return entry;
+  };
   const nameOf = (kind, key) => `${kind === 'FETCH' ? 'fetch' : 'page'}:${key}`;
   const share = (key, isFetch, { lastModified, cacheControl, value }) =>
     store.put(nameOf(isFetch && 'FETCH', key), lastModified, cacheControl?.expire ?? MONTH, { lastModified, cacheControl, value });
@@ -197,25 +205,36 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     }
     async get(key, ctx) {
       const local = await this.#local.get(key, ctx);
-      if (local && pages.has(local)) return local;
+      if (local && pages.has(local)) return give(local);
+      const since = retained.get(local) ?? local?.lastModified ?? 0;
       const before = changes;
-      const { status, replaced, value: remote } = await store.get(nameOf(ctx.kind, key), local?.lastModified ?? 0);
+      const { status, replaced, value: remote } = await store.get(nameOf(ctx.kind, key), since);
       if (remote && !isExpired(remote, ctx)) {
         FileSystemCache.memoryCache?.set(key, remote);
         if (changes === before) pages.add(remote);
-        return remote;
+        return give(remote);
       }
       // Another server made a newer version, which is lost.
-      if (!local || local.lastModified < replaced) return null;
+      if (!local || since < replaced) return null;
       if (status === BEHIND) {
         // Redis was away when we made it, or lost it. What the build made, everybody has.
-        if (local.lastModified > builtAt) await share(key, ctx.kind === 'FETCH', local);
+        if (since > builtAt && !retained.has(local)) await share(key, ctx.kind === 'FETCH', local);
         if (changes === before) pages.add(local);
       }
-      return local;
+      return give(local);
     }
     async set(key, data, ctx) {
       const before = changes;
+      if (given.has(data)) {
+        // `retainPreviousCacheEntry` in server/response-cache/index.ts: the app failed, and keeps what it had for some
+        // seconds. Another server may have made a new version, so this one is nothing for the others. And on disk it
+        // would look new after a restart.
+        const entry = { value: data, lastModified: Date.now(), cacheControl: ctx.cacheControl };
+        retained.set(entry, given.get(data));
+        FileSystemCache.memoryCache?.set(key, entry);
+        if (changes === before) pages.add(entry);
+        return;
+      }
       await this.#local.set(key, data, ctx);
       const entry = FileSystemCache.memoryCache?.get(key);
       const own = entry?.value === data ? entry : undefined;

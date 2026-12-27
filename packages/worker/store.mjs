@@ -9,6 +9,9 @@ const FORGET = 3;
 /** Redis has only something older, or nothing. */
 export const BEHIND = 4;
 
+/** `MAX_FRAME` on the other side, which ends the connection after a longer message. */
+const MAX_FRAME = 64 * 1024 * 1024;
+
 const number = (value) => {
   const bytes = Buffer.alloc(4);
   bytes.writeUInt32BE(value);
@@ -28,10 +31,12 @@ export function openStore(path, onForget) {
   let isOpen = true;
   const ask = (body) =>
     new Promise((resolve) => {
-      if (!isOpen) return resolve({ status: NO_REDIS, replaced: 0 });
+      const size = body.reduce((sum, part) => sum + part.length, 0);
+      if (size > MAX_FRAME) console.error(`next-rs worker: a cache entry of ${size} bytes is too long to share`);
+      if (!isOpen || size > MAX_FRAME) return resolve({ status: NO_REDIS, replaced: 0 });
       last = (last % 0xffffffff) + 1;
       waiting.set(last, resolve);
-      socket.write(Buffer.concat([number(body.reduce((sum, part) => sum + part.length, 0)), number(last), ...body]));
+      socket.write(Buffer.concat([number(size), number(last), ...body]));
     });
 
   // A value can be large, so its parts come together only once.

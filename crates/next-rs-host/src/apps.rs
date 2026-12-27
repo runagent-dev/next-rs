@@ -229,7 +229,7 @@ impl Apps {
         let folders = self.all.iter().map(|site| Folders {
             supervisor: Arc::clone(&site.supervisor),
             dist: site.dist.clone(),
-            sent: site.service.manifest.page_files(),
+            made: site.service.manifest.cache_files(),
         });
         let watch = limit::watch(folders.collect(), bytes?);
         Some(AbortOnDropHandle::new(tokio::spawn(watch)))

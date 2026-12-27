@@ -55,6 +55,9 @@ pub struct Manifest {
     #[serde(default)]
     pub asset_prefix: String,
     pub routing: Routing,
+    /// The values of `fetch` and `unstable_cache` that the build made, by the names of their files.
+    #[serde(default)]
+    pub values: Vec<PathBuf>,
     /// The app has a `cacheHandler` or `cacheHandlers`.
     #[serde(default)]
     pub own_cache: bool,
@@ -282,9 +285,11 @@ impl Manifest {
         own.unwrap_or(&self.not_found)
     }
 
-    /// The files of the pages that the server sends itself.
+    /// The files that the build made for the cache: the pages that the server sends itself, and the values.
     #[must_use]
-    pub fn page_files(&self) -> Vec<PathBuf> {
+    pub fn cache_files(&self) -> Vec<PathBuf> {
+        let values = self.dist_dir.join("cache/fetch-cache");
+        let values = self.values.iter().map(|name| values.join(name));
         let by_locale = self.by_locale.values();
         let not_found = by_locale.filter_map(|own| own.not_found.as_ref());
         let all = self.outputs.values().chain(self.data.values());
@@ -294,6 +299,7 @@ impl Manifest {
                 Output::Prerender { page, .. } => Some(page.as_ref()?.file.clone()),
                 _ => None,
             })
+            .chain(values)
             .collect()
     }
 

@@ -66,7 +66,18 @@ own keeps that one.
 - **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
   have to run the same build: build once and copy it. Keys that nobody uses end after 30 days.
 
-Limits: another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
+What the operator has to do:
+
+- **One Redis for each environment.** Staging and production with the same build and one Redis would show each other's
+  pages. Another database number is not enough: the messages of Redis go to all of them.
+- **A memory policy that throws old keys away,** such as `maxmemory-policy allkeys-lru`. With the default of Redis,
+  `noeviction`, a full one takes nothing new, and the servers no longer share.
+
+When a server cannot make a new version of a page, it keeps the old one for some seconds, as Next.js does, and only for
+itself. The others do not get it.
+
+Limits: an entry of more than 64 MiB is not shared, and the names of all revalidated tags stay for as long as a server
+of the build runs. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
 (NTP), as with every shared cache of Next.js: its entries and its tags have the times of the machines that made them.
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
 is not shared.

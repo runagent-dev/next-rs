@@ -604,6 +604,8 @@ async function write(ctx, out) {
     // For the worker: the pages of the build are not newer than this, whatever the times of their files say.
     builtAt: Date.now(),
     maxMemoryCacheSize: config.cacheMaxMemorySize,
+    // The values of `fetch` and `unstable_cache` that the build made. The limit of the disk does not count them.
+    values: walk(join(distDir, 'cache/fetch-cache')).map((path) => basename(path)),
     ownCache: Boolean(config.cacheHandler) || Object.values(config.cacheHandlers ?? {}).some(Boolean),
     basePath: config.basePath,
     trailingSlash: Boolean(config.trailingSlash),

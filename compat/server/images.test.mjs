@@ -129,7 +129,7 @@ const answers = {
   '/ok/junk.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(Buffer.concat([gzipSync(files['photo.jpg']), Buffer.from('more')])),
   '/ok/window.jpg': (res) => res.writeHead(200, { 'content-encoding': 'br' }).end(brotliCompressSync(files['photo.jpg'], { params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: 1, [constants.BROTLI_PARAM_LGWIN]: 28 } })),
   // Empty blocks: 400 MB between the encodings, and nothing at the end.
-  '/ok/hollow.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate, gzip, gzip' }).end(gzipSync(gzipSync(Buffer.alloc(400_000_000, Buffer.from([0, 0, 0, 255, 255])), { level: 1 }))),
+  '/ok/hollow.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate, gzip, gzip' }).end(remote.hollow),
   '/ok/headers.jpg': (res) => { for (let n = 0; n < 150; n++) res.setHeader(`x-${n}`, 'x'); res.writeHead(200).end(files['photo.jpg']); },
   '/ok/large.jpg': (res) => res.writeHead(200).end(Buffer.alloc(3_000_001, 'x')),
   '/ok/empty.jpg': (res) => res.writeHead(200).end(),
@@ -155,6 +155,8 @@ let secure;
 const env = { LOCAL: '1' };
 before(async () => {
   if (skip) return;
+  // Made here: it takes this process seconds, in which it answers nobody, and the test would count them.
+  remote.hollow = gzipSync(gzipSync(Buffer.alloc(400_000_000, Buffer.from([0, 0, 0, 255, 255])), { level: 1 }));
   const answer = (req, res) => {
     remote.seen.push([req.url, req.headers]);
     answers[req.url]?.(res);

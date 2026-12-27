@@ -15,7 +15,11 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
    `next-rs serve`: `start` has no admin socket to ask. A page of the App Router is made again on its next visit, one
    of the Pages Router at once, as with `revalidatePath` and `res.revalidate()`. The command ends when the worker
    knows, so the next visit is new for sure.
-6. Limits, keys and the explanation of each result (CAC-5, CAC-6, OBS-2).
+6. Limits for disk and memory (CAC-6). Done, see below.
+7. Nobody gets the answer of another user (CAC-5). Tested with many users at once, two servers and one Redis. Rust
+   keeps no answer for later yet, and Next.js has only the path in its keys. When BSY-2 and BSY-3 add such answers,
+   their keys come from `allowQuery` and `allowHeader` of the build.
+8. The explanation of each result (OBS-2).
 
 To run on other platforms, such as Cloudflare Workers, is not a goal. "Other backends" means other stores for the
 cache. Decided by the owner of the project on 2026-12-27.
@@ -76,6 +80,19 @@ also by SIGKILL, but the last ones can be lost with the power of the machine. Wh
 log says it once, and the app works as under `next start`.
 
 This is the extra `keep-revalidations`. Without it, the server forgets the tags as `next start` does.
+
+## Limits
+
+Next.js has a limit for its cache in memory (`cacheMaxMemorySize`) and none for the pages and values on disk, so an app
+with many paths can fill it. `[cache]` in `next-rs.toml`, or `--cache-disk-limit` and `--cache-memory-limit` of `start`:
+
+- `disk_limit` is for all apps together. The oldest entries go first, as a whole, and are made again on the next visit.
+  What the build made is not counted and stays. The server looks every five seconds while a worker runs, so the cache
+  can be over the limit for that time;
+- `memory_limit` is for each worker and lowers `cacheMaxMemorySize`, never raises it. As there, the pages and the values
+  of `'use cache'` have it separately.
+
+Images have the limit of next.config (`maximumDiskCacheSize`), as in Next.js.
 
 ## What we add is off by default
 

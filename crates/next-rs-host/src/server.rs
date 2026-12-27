@@ -53,6 +53,8 @@ pub struct Options {
     pub drain_timeout: Duration,
     /// This program. With `next_rs_image::COMMAND` it makes one image (SEC-7).
     pub program: PathBuf,
+    /// The most that the caches of all apps can have on disk, in bytes. `None` is no limit, as in Next.js.
+    pub cache_disk_limit: Option<u64>,
     /// The socket that tells the state of the apps.
     pub admin_socket: Option<PathBuf>,
 }
@@ -288,15 +290,9 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
             own_port,
             own.is_some().then(|| Arc::clone(&slots)),
         )
-        .map_err(|e| {
-            format!(
-                "{}{e}",
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!("the app {name}: ")
-                }
-            )
+        .map_err(|e| match &*name {
+            "" => e.to_string(),
+            name => format!("the app {name}: {e}"),
         })?;
         let site = Arc::new(site);
         for listener in own
@@ -312,6 +308,7 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
     let apps = Arc::new(Apps::new(sites));
     // Before the first visitor, who could get an old page.
     apps.start().await;
+    let _limit = apps.limit(options.cache_disk_limit);
     let to = match apps.only() {
         Some(only) => To::One(Arc::clone(only)),
         None => To::Named(Arc::clone(&apps)),

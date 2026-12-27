@@ -15,6 +15,7 @@ mod files;
 mod forwarded;
 mod headers;
 mod images;
+mod limit;
 mod middleware;
 mod params;
 mod proxy;

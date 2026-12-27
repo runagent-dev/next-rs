@@ -2,9 +2,9 @@
 // with the extra `redis` of next-rs (CAC-8). And `next-rs purge` (CAC-9). Next.js has nothing like that one, so there the tests say what is right.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
 import { binary, build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
@@ -301,4 +301,96 @@ describe('next-rs purge', { concurrency: 2 }, () => {
   before(async () => {
     if (!skip) dir = await app();
   }, { timeout: 120_000 });
+});
+
+test('CAC-5 nobody gets the answer of another user, also with a shared cache', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      const write = (file, text) => {
+        mkdirSync(join(dir, file, '..'), { recursive: true });
+        writeFileSync(join(dir, file), text);
+      };
+      write('proxy.js', "import { NextResponse } from 'next/server';\nexport default (request) => {\n  const response = NextResponse.next();\n  response.cookies.set('seen', request.cookies.get('user')?.value ?? 'nobody');\n  return response;\n};\nexport const config = { matcher: ['/timed', '/me', '/old-me', '/draft', '/old-draft'] };\n");
+      write('lib/of.js', "import { unstable_cache } from 'next/cache';\n// A value for each user, which is in the cache of all.\nexport const of = unstable_cache(async (user) => `value-of-${user}`, ['of'], { tags: ['of'] });\n");
+      write('app/me/page.jsx', "import { cookies } from 'next/headers';\nimport { of } from '../../lib/of';\nexport default async ({ searchParams }) => {\n  const user = (await cookies()).get('user')?.value ?? 'nobody';\n  return <p>{`[user=${user} ${await of(user)} q=${(await searchParams).q}]`}</p>;\n};\n");
+      write('app/api/me/route.js', "import { cookies } from 'next/headers';\nexport async function GET(request) {\n  const user = (await cookies()).get('user')?.value ?? 'nobody';\n  return new Response(`[user=${user} value-of-${user} q=${new URL(request.url).searchParams.get('q')}]`, { headers: { 'set-cookie': `seen=${user}` } });\n}\n");
+      write('pages/old-me.jsx', "export const getServerSideProps = ({ req, query }) => ({ props: { user: req.cookies.user ?? 'nobody', q: query.q } });\nexport default ({ user, q }) => <p>{`[user=${user} value-of-${user} q=${q}]`}</p>;\n");
+      write('app/api/draft/route.js', "import { draftMode } from 'next/headers';\nexport async function GET() {\n  (await draftMode()).enable();\n  return new Response('on');\n}\n");
+      write('app/draft/page.jsx', "import { draftMode } from 'next/headers';\nexport const revalidate = 1;\nexport default async () => <p>{(await draftMode()).isEnabled ? '[secret]' : '[public]'}</p>;\n");
+      write('pages/old-draft.jsx', "export const getStaticProps = ({ draftMode }) => ({ props: { text: draftMode ? '[secret]' : '[public]' }, revalidate: 1 });\nexport default ({ text }) => <p>{text}</p>;\n");
+    },
+  });
+  const store = await redis(t);
+  const servers = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+  const draft = (await fetchRaw(servers[0], '/api/draft')).headers['set-cookie'][0].split(';')[0];
+  const plainText = (body) => body.replaceAll('<!-- -->', '');
+  // For three seconds, so that the pages with a timer are made again meanwhile.
+  const end = Date.now() + 3000;
+  let count = 0;
+  await Promise.all(Array.from({ length: 24 }, async (_, i) => {
+    const user = `u${i}`;
+    for (let n = i; Date.now() < end; n++) {
+      const server = servers[n % 2];
+      const path = ['/me', '/api/me', '/old-me'][n % 3];
+      const own = await fetchRaw(server, `${path}?q=${n}`, { headers: { cookie: `user=${user}` } });
+      assert.ok(plainText(own.body).includes(`[user=${user} value-of-${user} q=${n}]`), `${path} for ${user}: ${own.body.slice(0, 2000)}`);
+      assert.deepEqual(own.headers['set-cookie'].map((c) => c.split(';')[0]).filter((c) => c !== `seen=${user}`), [], path);
+      // Pages for everybody: a writer sees the draft, and nobody else ever does.
+      const isWriter = i % 4 === 0;
+      for (const shared of ['/draft', '/old-draft']) {
+        const { body, headers } = await fetchRaw(server, shared, { headers: { cookie: `user=${user}${isWriter ? `; ${draft}` : ''}` } });
+        assert.ok(plainText(body).includes(isWriter ? '[secret]' : '[public]'), `${shared} for ${user}: ${isWriter}`);
+        assert.deepEqual(headers['set-cookie'].map((c) => c.split(';')[0]), [`seen=${user}`], shared);
+      }
+      count++;
+    }
+  }));
+  assert.ok(count > 48, `${count} rounds`);
+  // And what is personal does not say that a cache in front may keep it.
+  const { headers } = await fetchRaw(servers[0], '/me', { headers: { cookie: 'user=ann' } });
+  assert.match(String(headers['cache-control']), /private|no-store/);
+});
+
+/** An app with pages of 100 kB each, `/big/<id>`, made on the first visit. One of them, `built`, is in the build. */
+const withBigPages = (config) => build('fixtures/apps/cache-redis', {
+  prepare(dir) {
+    plain(config).prepare(dir);
+    mkdirSync(join(dir, 'app/big/[id]'), { recursive: true });
+    writeFileSync(join(dir, 'app/big/[id]/page.jsx'), "export const generateStaticParams = () => [{ id: 'built' }];\nexport default async ({ params }) => <p title={'x'.repeat(100_000)}>{`page=${Date.now()}; id=${(await params).id};`}</p>;\n");
+  },
+});
+
+test('CAC-6 the cache stays below its limits, and what the build made stays', { skip }, async (t) => {
+  const app = await withBigPages({});
+  const folder = (dir) => join(dir, '.next-rs/files', basename(app), '.next/server/route-cache');
+  /** The bytes that the app wrote on top of the build. */
+  const size = (dir) => readdirSync(folder(dir), { recursive: true, withFileTypes: true }).reduce((sum, file) => sum + (file.isFile() ? statSync(join(file.parentPath, file.name), { throwIfNoEntry: false })?.size ?? 0 : 0), 0);
+  const [own, other] = [copy(t, nextRs, app, 1), copy(t, nextRs, app, 2)];
+  const before = size(own);
+  const limited = await nextRs(own, { args: ['--cache-disk-limit', '2', '--cache-memory-limit', '1'] });
+  const free = await nextRs(other);
+  const ids = Array.from({ length: 30 }, (_, i) => `/big/${i}`);
+  for (const server of [limited, free]) await Promise.all(ids.map((path) => shown(server, path)));
+  // As in Next.js: no limit.
+  const most = size(other) - before;
+  assert.ok(most > 6 * 2 ** 20, `${most} bytes`);
+  for (const end = Date.now() + 60_000; size(own) - before > 2 * 2 ** 20; await new Promise((resolve) => setTimeout(resolve, 100))) assert.ok(Date.now() < end, `${size(own) - before} bytes`);
+  assert.ok(size(own) >= before, 'pages of the build are gone');
+  // Every page still works, also those that are gone.
+  for (const path of ['/', '/timed', '/made', '/big/built', ...ids]) await shown(limited, path);
+  assert.equal(size(other) - before, most);
+});
+
+test('CAC-6 the memory of the worker keeps pages up to its limit', { skip }, async () => {
+  // Nothing on disk, so what is not in memory any more is made again.
+  const app = await withBigPages({ experimental: { isrFlushToDisk: false } });
+  const [limited, free] = await Promise.all([nextRs(app, { args: ['--cache-memory-limit', '1'] }), nextRs(app)]);
+  const [small, large] = await Promise.all([limited, free].map(async (server) => {
+    const first = await shown(server, '/big/0');
+    assert.equal(await shown(server, '/big/0'), first);
+    for (let i = 1; i < 30; i++) await shown(server, `/big/${i}`);
+    return (await shown(server, '/big/0')) === first;
+  }));
+  assert.deepEqual([small, large], [false, true]);
 });

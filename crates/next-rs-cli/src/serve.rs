@@ -12,6 +12,7 @@ use next_rs_host::{App, Options, Redis};
 use next_rs_supervisor::{Sleep, log};
 use serde::Deserialize;
 
+use crate::config::Mebibytes;
 use crate::start::{own_program, redis_from_environment, resolve_address, run_server, worker};
 use crate::{config, env_file};
 
@@ -45,6 +46,10 @@ relative path starts at the folder of the file:
   redis = \"redis://host:6379\"  # the servers of an app share its cache there (default: none, or
                                 # $NEXT_RS_REDIS, which keeps a password out of this file).
                                 # \"\" turns it off for one app
+
+  [cache]                       # of the pages and values that running apps make (default: no limits)
+  disk_limit = \"5GiB\"           # of all apps together; the oldest go first
+  memory_limit = \"64MiB\"        # of each worker, when cacheMaxMemorySize of the app is more
 
   [[apps]]
   name = \"shop\"
@@ -86,7 +91,7 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     let mut apps = vec![];
     for app in config.apps {
         let name = app.name.clone();
-        let app =
+        let mut app =
             to_serve(app, drain, redis.clone()).map_err(|e| format!("the app {name}: {e}"))?;
         for folder in ["", "files", "cache"] {
             // Each of them can be a link. What is missing has no pages to share.
@@ -127,6 +132,7 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
                 return Err(format!("{other} and {name} share the {kind} {path}. {why}").into());
             }
         }
+        app.worker.memory_cache = config.cache.memory_limit.map(Mebibytes::bytes);
         apps.push(app);
     }
     let proxies = config.server.trusted_proxies.iter().map(|range| {
@@ -142,6 +148,7 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
         drain_timeout: drain,
         program: own_program()?,
         admin_socket: config.server.admin_socket,
+        cache_disk_limit: config.cache.disk_limit.map(Mebibytes::bytes),
     };
     run_server(apps, options)
 }

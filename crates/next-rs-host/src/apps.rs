@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
@@ -19,6 +20,7 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::body::Body;
+use crate::limit::{self, Folders};
 use crate::proxy::Proxy;
 use crate::server::{App, Options};
 use crate::service::{self, Revalidated, Service, Settings, closing, plain};
@@ -31,6 +33,8 @@ pub struct Site {
     service: Arc<Service>,
     pub supervisor: Arc<Supervisor>,
     pub requests: AtomicU64,
+    /// `.next` in the build.
+    dist: PathBuf,
     note: Arc<dyn Fn(&str) + Send + Sync>,
     /// The cache that the app has together with other servers.
     shared: Option<(Arc<Shared>, AbortOnDropHandle<()>)>,
@@ -71,6 +75,11 @@ impl Site {
     ) -> Result<Self, Box<dyn Error>> {
         let manifest = Manifest::load(&app.build)?;
         let router = Router::new(manifest.router_config())?;
+        let dist = app
+            .build
+            .join("files")
+            .join(&manifest.project_dir)
+            .join(&manifest.dist_dir);
         let mut worker = app.worker;
         let name = Arc::clone(&worker.name);
         worker.env.extend(own_address(&options.hostname, own_port));
@@ -140,6 +149,7 @@ impl Site {
             hosts: app.hosts,
             service,
             supervisor,
+            dist,
             note,
             shared,
             requests: AtomicU64::new(0),
@@ -204,6 +214,16 @@ impl Apps {
         for site in &self.all {
             site.supervisor.wake();
         }
+    }
+
+    /// Keeps the caches of all apps below a limit on disk, until the task is dropped.
+    pub fn limit(&self, bytes: Option<u64>) -> Option<AbortOnDropHandle<()>> {
+        let folders = self.all.iter().map(|site| Folders {
+            supervisor: Arc::clone(&site.supervisor),
+            dist: site.dist.clone(),
+        });
+        let watch = limit::watch(folders.collect(), bytes?);
+        Some(AbortOnDropHandle::new(tokio::spawn(watch)))
     }
 
     pub fn all(&self) -> &[Arc<Site>] {

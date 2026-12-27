@@ -115,6 +115,8 @@ pub struct Config {
     pub keep_revalidations: bool,
     /// Answers each worker about a cache that it shares with other servers, at a socket of its own.
     pub store: Option<Store>,
+    /// The most bytes of pages and values that a worker keeps in memory, if the app does not say less.
+    pub memory_cache: Option<u64>,
 }
 
 /// Starts to answer at the socket of one worker, until the task is dropped.
@@ -1135,6 +1137,9 @@ fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> 
             // (SEC-1). This folder has none; the worker reads those of the app itself.
             .current_dir(&config.build);
     }
+    if let Some(bytes) = config.memory_cache {
+        command.arg(format!("memory-cache={bytes}"));
+    }
     command
 }
 
@@ -1550,6 +1555,7 @@ mod tests {
             manual_signals: false,
             keep_revalidations: false,
             store: None,
+            memory_cache: None,
         };
         let shared = Shared::new(config, Box::new(|_, _| {}));
         shared.latest.store(2, Ordering::Relaxed);

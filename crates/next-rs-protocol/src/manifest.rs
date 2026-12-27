@@ -21,6 +21,10 @@ pub struct Manifest {
     pub next_version: String,
     pub build_id: String,
     pub base_path: String,
+    /// The folder of the app in `files`.
+    pub project_dir: PathBuf,
+    /// `.next`, from there.
+    pub dist_dir: PathBuf,
     #[serde(default)]
     pub trailing_slash: bool,
     /// `skipProxyUrlNormalize` of next.config.

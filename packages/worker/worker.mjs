@@ -1,10 +1,11 @@
 // Runs the built Next.js handlers of one app. The next-rs server starts it, on Node or Bun:
 //
-//   node worker.mjs <build-dir> <http-socket> <control-socket> [one-of-many] [store=<store-socket>]
+//   node worker.mjs <build-dir> <http-socket> <control-socket> [one-of-many] [store=<store-socket>] [memory-cache=<bytes>]
 //
 // With `one-of-many`, the server has other apps too. Then the variables of this process stay as they are,
 // where otherwise a `$NAME` in one that a .env file of the app has too becomes a value, as under `next start`.
 // And with NEXT_MANUAL_SIG_HANDLE the app ends its worker, and only that, within the drain timeout.
+// With `memory-cache`, the caches of Next.js in memory have this limit, if the app does not set a lower one.
 // With `store`, the app shares its cache with other servers over that socket (store.mjs).
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
@@ -22,7 +23,7 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, earlierMeta, etagOf, prepare, properError, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
+import { addTags, earlierMeta, etagOf, limitMemory, prepare, properError, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
 import { openStore } from './store.mjs';
 
 const PROTOCOL = 5;
@@ -71,7 +72,8 @@ process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
 const flags = process.argv.slice(5);
 const isOneOfMany = flags.includes('one-of-many');
-const storeSocket = flags.find((flag) => flag.startsWith('store='))?.slice('store='.length);
+const flag = (name) => flags.find((flag) => flag.startsWith(`${name}=`))?.slice(name.length + 1);
+const [storeSocket, memoryLimit] = [flag('store'), flag('memory-cache')];
 const given = isOneOfMany ? { ...process.env } : {};
 // `@next/env` also looks for names in the values that a .env file uses, so it does not get to see a `$`.
 const hidden = [];
@@ -89,6 +91,7 @@ Object.assign(process.env, given);
 
 const require = createRequire(join(projectDir, 'package.json'));
 prepare(require);
+if (memoryLimit) manifest.maxMemoryCacheSize = limitMemory(require, Math.min(memoryLimit, manifest.maxMemoryCacheSize));
 if (storeSocket) shareCache(require, manifest, (onForget) => openStore(storeSocket, onForget));
 const control = connect(controlSocket);
 const send = (message) => {

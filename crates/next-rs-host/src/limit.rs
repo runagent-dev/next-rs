@@ -1,0 +1,205 @@
+//! Keeps the pages and values that the workers wrote below a limit on disk (CAC-6). Next.js has no such limit, so
+//! this does nothing until the config asks for it.
+//!
+//! What the build made is not counted and stays: the server sends those files itself, and the app may have no
+//! other way to make them.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use next_rs_supervisor::{Supervisor, log};
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
+
+const LOOK: Duration = Duration::from_secs(5);
+/// A look at many files takes this part of the time at most.
+const SHARE: u32 = 50;
+
+/// The folders where the workers of one app write (`getFilePath` in
+/// `server/lib/incremental-cache/file-system-cache.ts`).
+pub struct Folders {
+    pub supervisor: Arc<Supervisor>,
+    /// `.next` in the build.
+    pub dist: PathBuf,
+}
+
+/// One page or value: the files that belong together.
+#[derive(Default)]
+struct Entry {
+    size: u64,
+    /// Of the last write.
+    time: Option<SystemTime>,
+    files: Vec<PathBuf>,
+}
+
+/// Which page a file of `route-cache` belongs to: its path without the ending. The segments of a page have a folder.
+fn page_of(file: &Path) -> PathBuf {
+    for folder in file.ancestors().skip(1) {
+        if folder.extension().is_some_and(|end| end == "segments") {
+            return folder.with_extension("");
+        }
+    }
+    match file.extension().and_then(|end| end.to_str()) {
+        Some("html" | "rsc" | "json" | "body" | "meta") => file.with_extension(""),
+        _ => file.to_owned(),
+    }
+}
+
+fn files_in(folder: PathBuf) -> Vec<(PathBuf, fs::Metadata)> {
+    let (mut folders, mut files) = (vec![folder], vec![]);
+    while let Some(folder) = folders.pop() {
+        // Missing until a worker writes something.
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            // Not through links: what is there can belong to somebody else.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                folders.push(entry.path());
+            } else if meta.is_file() {
+                files.push((entry.path(), meta));
+            }
+        }
+    }
+    files
+}
+
+/// The pages that the build made. When a worker writes one, it notes the time (`routeCacheLastModified`).
+fn made_by_build(dist: &Path) -> HashSet<PathBuf> {
+    let files = files_in(dist.join("server/route-cache")).into_iter();
+    let metas = files.filter(|(path, _)| path.extension().is_some_and(|end| end == "meta"));
+    metas
+        .filter(|(path, _)| {
+            let text = fs::read_to_string(path);
+            text.is_ok_and(|text| !text.contains("\"routeCacheLastModified\""))
+        })
+        .map(|(path, _)| page_of(&path))
+        .collect()
+}
+
+/// Deletes the oldest entries, so that the rest fits.
+fn clean(dists: &[PathBuf], made: &HashSet<PathBuf>, limit: u64) {
+    let mut entries: HashMap<PathBuf, Entry> = HashMap::new();
+    for dist in dists {
+        let pages = files_in(dist.join("server/route-cache")).into_iter();
+        let pages = pages.map(|(path, meta)| (page_of(&path), path, meta));
+        let values = files_in(dist.join("cache/fetch-cache")).into_iter();
+        let values = values.map(|(path, meta)| (path.clone(), path, meta));
+        for (name, path, meta) in pages
+            .chain(values)
+            .filter(|(name, ..)| !made.contains(name))
+        {
+            let entry = entries.entry(name).or_default();
+            entry.size += meta.len();
+            entry.time = entry.time.max(meta.modified().ok());
+            entry.files.push(path);
+        }
+    }
+    let mut total: u64 = entries.values().map(|entry| entry.size).sum();
+    if total <= limit {
+        return;
+    }
+    let mut entries: Vec<_> = entries.into_values().collect();
+    entries.sort_by_key(|entry| entry.time);
+    for mut entry in entries {
+        // A little more, or the next write is too much again.
+        if total <= limit / 10 * 9 {
+            return;
+        }
+        // Without its first file, Next.js sees no page, and never a part of one.
+        entry.files.sort_by_key(|file| {
+            let end = file.extension().and_then(|end| end.to_str());
+            !matches!(end, Some("html" | "body"))
+        });
+        for file in entry.files {
+            if let Err(e) = fs::remove_file(&file) {
+                let file = file.display();
+                log::error(format_args!("the cache keeps {file}: {e}"));
+            }
+        }
+        total -= entry.size;
+    }
+}
+
+/// Watches the folders of all apps, which have one limit together.
+pub async fn watch(apps: Vec<Folders>, limit: u64) {
+    let dists: Arc<[PathBuf]> = apps.iter().map(|app| app.dist.clone()).collect();
+    let all = Arc::clone(&dists);
+    let made = spawn_blocking(move || all.iter().flat_map(|dist| made_by_build(dist)).collect());
+    // An error is a panic, which has printed itself.
+    let Ok(made) = made.await else { return };
+    let made = Arc::new(made);
+    let mut is_first = true;
+    let mut pause = LOOK;
+    loop {
+        // Only a worker writes. The last look at one is after its end.
+        let was_running = apps.iter().any(|app| app.supervisor.current().is_some());
+        if was_running || is_first {
+            let begin = Instant::now();
+            let (dists, made) = (Arc::clone(&dists), Arc::clone(&made));
+            if spawn_blocking(move || clean(&dists, &made, limit))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            pause = LOOK.max(begin.elapsed() * SHARE);
+        }
+        is_first = was_running;
+        sleep(pause).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cac_6_the_oldest_entries_go_as_a_whole_and_those_of_the_build_stay() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let dist = folder.path().to_owned();
+        let mut age = 100;
+        let mut write = |name: &str, content: &str| {
+            let path = dist.join(name);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("makes");
+            fs::write(&path, content).expect("writes");
+            age -= 1;
+            let time = SystemTime::now() - Duration::from_secs(age);
+            let file = fs::File::options().write(true).open(&path).expect("opens");
+            file.set_modified(time).expect("a time");
+        };
+        let own = r#"{"routeCacheLastModified":1}"#;
+        let pages = "server/route-cache/APP_PAGE/0a/$";
+        write(&format!("{pages}/built.html"), &"b".repeat(5000));
+        write(&format!("{pages}/built.meta"), "{}");
+        write(&format!("{pages}/v1.0.html"), &"1".repeat(400));
+        write(&format!("{pages}/v1.0.meta"), own);
+        write(
+            &format!("{pages}/v1.0.segments/_tree.segment.rsc"),
+            &"1".repeat(400),
+        );
+        write("cache/fetch-cache/00ff", &"2".repeat(400));
+        write(&format!("{pages}/new.body"), &"3".repeat(400));
+        write(&format!("{pages}/new.meta"), own);
+        let made = made_by_build(&dist);
+        let left = || {
+            let mut names: Vec<_> = files_in(dist.clone())
+                .into_iter()
+                .map(|(path, _)| path.file_name().expect("a name").to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let all = left();
+        clean(std::slice::from_ref(&dist), &made, 2000);
+        assert_eq!(left(), all);
+        clean(std::slice::from_ref(&dist), &made, 1000);
+        assert_eq!(
+            left(),
+            ["00ff", "built.html", "built.meta", "new.body", "new.meta"]
+        );
+        clean(std::slice::from_ref(&dist), &made, 0);
+        assert_eq!(left(), ["built.html", "built.meta"]);
+    }
+}

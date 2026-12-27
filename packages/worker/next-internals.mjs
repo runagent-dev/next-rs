@@ -123,6 +123,15 @@ export async function runMiddleware(require, projectDir, manifest, { req, res, u
   return { status, headers: [...others, ...cookies.map((cookie) => ['set-cookie', cookie])], body, inferred: result.rewriteLocaleWasInferred === true };
 }
 
+/** Gives the caches in memory a limit, before a handler does it with the one of next.config. Gives the limit. */
+export function limitMemory(require, bytes) {
+  // With 0 it makes none, and the handlers do not ask for it.
+  if (bytes > 0) require('next/dist/server/lib/incremental-cache/memory-cache.external.js').getMemoryCache(bytes);
+  const { createDefaultCacheHandler } = require('next/dist/server/lib/cache-handlers/default.js');
+  globalThis[Symbol.for('@next/cache-handlers')] = { DefaultCache: createDefaultCacheHandler(bytes) };
+  return bytes;
+}
+
 /** As `unstable_cache` and pages without a timer have no end. The server has the same limit. */
 const MONTH = 30 * 24 * 60 * 60;
 

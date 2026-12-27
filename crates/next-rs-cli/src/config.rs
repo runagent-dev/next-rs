@@ -78,6 +78,23 @@ impl TryFrom<String> for RedisAddress {
     }
 }
 
+impl Mebibytes {
+    pub fn bytes(self) -> u64 {
+        u64::from(self.0) << 20
+    }
+}
+
+/// `[cache]`: what Next.js keeps of the pages and values that the running apps make. Without a limit, it is
+/// as in Next.js.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cache {
+    /// Of all apps together.
+    pub disk_limit: Option<Mebibytes>,
+    /// Of each worker.
+    pub memory_limit: Option<Mebibytes>,
+}
+
 fn split_unit<T: std::str::FromStr>(text: &str) -> (Option<T>, &str) {
     let digits = text.find(|c: char| !c.is_ascii_digit());
     let (number, unit) = text.split_at(digits.unwrap_or(text.len()));
@@ -91,6 +108,8 @@ struct File {
     server: Server,
     #[serde(default)]
     defaults: Defaults,
+    #[serde(default)]
+    cache: Cache,
     apps: Vec<AppTable>,
 }
 
@@ -151,6 +170,7 @@ struct AppTable {
 pub struct Config {
     pub server: Server,
     pub drain_timeout: Duration,
+    pub cache: Cache,
     pub apps: Vec<App>,
 }
 
@@ -185,7 +205,7 @@ pub fn load(file: &Path) -> Result<Config, String> {
 }
 
 /// What an error can name.
-const SETTINGS: [&str; 20] = [
+const SETTINGS: [&str; 23] = [
     "server",
     "defaults",
     "apps",
@@ -206,6 +226,9 @@ const SETTINGS: [&str; 20] = [
     "queue_limit",
     "extras",
     "redis",
+    "cache",
+    "disk_limit",
+    "memory_limit",
 ];
 
 /// Without the text of the line, which can be a secret (SEC-1). Of that, only the name of a setting.
@@ -235,6 +258,7 @@ fn parse(text: &str, folder: &Path) -> Result<Config, String> {
     let File {
         mut server,
         defaults,
+        cache,
         apps,
     } = toml::from_str(text).map_err(|e| describe(text, &e))?;
     if apps.is_empty() {
@@ -268,6 +292,7 @@ fn parse(text: &str, folder: &Path) -> Result<Config, String> {
     Ok(Config {
         server,
         drain_timeout: drain.unwrap_or(Duration::from_secs(30)),
+        cache,
         apps: checked,
     })
 }
@@ -455,6 +480,20 @@ mod tests {
     }
 
     #[test]
+    fn cac_6_the_cache_has_a_limit_only_when_the_file_has_one() {
+        let app = "[[apps]]\nname = 'a'\nbuild = 'a'\nhosts = ['a.test']\n";
+        let cache = |own: &str| parse(&format!("{own}{app}"), Path::new("/")).map(|c| c.cache);
+        let none = cache("").expect("parses");
+        assert_eq!((none.disk_limit, none.memory_limit), (None, None));
+        let both = "[cache]\ndisk_limit = '5GiB'\nmemory_limit = '64MiB'\n";
+        let both = cache(both).expect("parses");
+        assert_eq!(both.disk_limit.map(Mebibytes::bytes), Some(5 << 30));
+        assert_eq!(both.memory_limit.map(Mebibytes::bytes), Some(64 << 20));
+        let error = cache("[cache]\ndisk_limit = 5\n").expect_err("no unit");
+        assert!(error.starts_with("line 2: `disk_limit`"), "{error}");
+    }
+
+    #[test]
     fn app_1_an_app_can_say_a_host_twice() {
         let one = "\"jobs.example.com\"";
         let text = TWO.replace(one, &format!("{one}, \"Jobs.example.com.\""));
@@ -494,7 +533,7 @@ mod tests {
                 "idle_timout",
             ),
             ("queue_limit = 7", "max_workers = 2", "max_workers"),
-            ("[defaults]", "[cache]", "cache"),
+            ("[defaults]", "[deploys]", "deploys"),
             ("queue_limit = 7", "queue_limit = 0", "nonzero"),
             ("queue_limit = 7", "queue_limit = -7", "`queue_limit`"),
             (

@@ -127,6 +127,16 @@ describe('the extra redis', { concurrency: 3 }, () => {
       const app = await build('fixtures/apps/cache-redis', plain(config));
       const store = await redis(t);
       const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+      const raw = await client(t, store);
+      /** Next.js answers before it stores the value (`pendingRevalidates` in web/spec-extension/unstable-cache.ts). */
+      const isShared = async (text) => {
+        const [time] = /\d+(?=;)/.exec(text);
+        for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 10))) {
+          const entries = (await raw.keys('*')).filter((key) => !key.endsWith(':news')).map((key) => raw.hGet(key, 'value'));
+          if ((await Promise.all(entries)).some((value) => value?.includes(time))) return;
+          assert.ok(Date.now() < end, `${text} is not in Redis`);
+        }
+      };
       const now = {};
       for (const [path, renew] of ways(paths)) {
         let last = await shown(a, path);
@@ -136,6 +146,7 @@ describe('the extra redis', { concurrency: 3 }, () => {
           // Its own visitors see it at once, as under `next start`.
           const own = await shown(from, path);
           assert.notEqual(own, last, `${path}: the server itself is still old`);
+          await isShared(own);
           last = await changed(to, path, last, `${path}: the other server is still old`);
           assert.equal(last, own, `${path}: two versions`);
         }

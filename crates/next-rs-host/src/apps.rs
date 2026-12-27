@@ -145,6 +145,8 @@ impl Site {
                         service.replaced(name);
                     }
                 }
+                // Only the workers have it.
+                What::Data(_) => {}
             };
             let run = log::of(Arc::clone(&name), Arc::clone(&shared).run(heard));
             (shared, AbortOnDropHandle::new(tokio::spawn(run)))

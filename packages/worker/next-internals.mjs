@@ -184,8 +184,8 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
     return entry;
   };
   const nameOf = (kind, key) => `${kind === 'FETCH' ? 'fetch' : 'page'}:${key}`;
-  const share = (key, isFetch, { lastModified, cacheControl, value }) =>
-    store.put(nameOf(isFetch && 'FETCH', key), lastModified, cacheControl?.expire ?? MONTH, { lastModified, cacheControl, value });
+  const share = (key, isFetch, { lastModified, cacheControl, value }, isAsked) =>
+    store.put(nameOf(isFetch && 'FETCH', key), lastModified, cacheControl?.expire ?? MONTH, { lastModified, cacheControl, value }, isAsked);
   /** Next.js puts bytes into these keys, and such a text has no UTF-8 (`encodeFormData` in server/use-cache). JSON does. */
   const valueName = (key) => `value:${JSON.stringify(key)}`;
 
@@ -195,13 +195,18 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
     return areTagsExpired(tags, lastModified);
   };
 
-  const drafts = notFoundKeys(require, distDir);
+  const manifest = prerenders(distDir);
+  const drafts = notFoundKeys(require, distDir, manifest);
+  /** Whether `res.revalidate()` made this request: `checkIsOnDemandRevalidate` in server/api-utils/index.ts. */
+  const isOnDemand = (headers) => Boolean(manifest) && headers?.['x-prerender-revalidate'] === manifest.preview.previewModeId;
 
   class FetchCache {
     #local;
     /** The page that was not found when this request asked, and whether another server has a page there. */
     #missing;
+    #isAsked;
     constructor(ctx) {
+      this.#isAsked = isOnDemand(ctx._requestHeaders);
       // A page of the build has no time but that of its file, and that can be when somebody copied the build.
       const stat = async (file) => ({ mtime: new Date(Math.min((await ctx.fs.stat(file)).mtime.getTime(), builtAt)) });
       this.#local = new FileSystemCache({ ...ctx, fs: { ...ctx.fs, stat } });
@@ -279,7 +284,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       const own = entry?.value === data ? entry : undefined;
       const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
       const lastModified = own?.lastModified ?? Date.now();
-      const isNewest = await share(key, ctx.fetchCache, { lastModified, cacheControl, value: data });
+      const isNewest = await share(key, ctx.fetchCache, { lastModified, cacheControl, value: data }, this.#isAsked);
       if (own && isNewest && changes === before) pages.add(own);
     }
   }
@@ -294,21 +299,23 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
     if (values.size > 50_000) values.clear();
     values.add(short(key));
   };
-  const shareValue = (name, { value, ...entry }, bytes) =>
-    store.put(name, entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } });
+  const shareValue = (name, { value, ...entry }, bytes, isAsked) =>
+    store.put(name, entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } }, isAsked);
+  /** Only pages and routes of the app folder have such values. */
+  const isAskedNow = () => Boolean(require('next/dist/server/app-render/work-async-storage.external.js').workAsyncStorage.getStore()?.isOnDemandRevalidate);
   const DefaultCache = {
     async get(key) {
       const name = valueName(key);
       const own = await local.get(key);
       if (own && values.has(short(name))) return own;
       const before = changes;
-      const { status, value: remote } = await store.get(name, own?.timestamp ?? 0);
+      const { status, replaced, value: remote } = await store.get(name, own?.timestamp ?? 0);
       // What this server made while it asked can be newer.
       const latest = await local.get(key);
       if (latest && latest.timestamp > Math.max(own?.timestamp ?? 0, remote?.value.timestamp ?? 0)) return latest;
       if (!remote) {
         // A tag of it can be old since we asked.
-        if (own && areTagsExpired(own.tags, own.timestamp)) return undefined;
+        if (own && (own.timestamp < replaced || areTagsExpired(own.tags, own.timestamp))) return undefined;
         if (!own || status !== BEHIND) return own;
         // As for a page: Redis was away when we made it, or lost it. With an old tag it is nothing for the others.
         const [mine, other] = own.value.tee();
@@ -329,6 +336,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
     },
     async set(key, pending) {
       const before = changes;
+      const isAsked = isAskedNow();
       const both = pending.then((entry) => {
         const [mine, other] = entry.value.tee();
         return { mine: { ...entry, value: mine }, other: { ...entry, value: other } };
@@ -341,7 +349,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
         await saved;
         // It is made again for each request.
         if (entry.expire === 0) return;
-        const isNewest = await shareValue(valueName(key), entry, bytes);
+        const isNewest = await shareValue(valueName(key), entry, bytes, isAsked);
         if (isNewest && changes === before) know(valueName(key));
       } catch {
         // The function failed, and Next.js says so. There is nothing to share.
@@ -355,15 +363,17 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
   globalThis[Symbol.for('@next/cache-handlers')] = { FetchCache, DefaultCache };
 }
 
-/** The keys of the pages that said "not found" during the build: `isRouteCacheOwner` in server/lib/route-cache-key.ts. */
-function notFoundKeys(require, distDir) {
-  let manifest;
+function prerenders(distDir) {
   try {
-    manifest = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8'));
+    return JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8'));
   } catch {
-    return new Set(); // An app with only files has none.
+    // An app with only files has none.
   }
-  if (!manifest.notFoundRoutes?.length) return new Set();
+}
+
+/** The keys of the pages that said "not found" during the build: `isRouteCacheOwner` in server/lib/route-cache-key.ts. */
+function notFoundKeys(require, distDir, manifest) {
+  if (!manifest?.notFoundRoutes?.length) return new Set();
   const { getRouteCacheKey } = require('next/dist/server/lib/route-cache-key.js');
   const { normalizeLocalePath } = require('next/dist/shared/lib/i18n/normalize-locale-path.js');
   const { i18n } = JSON.parse(readFileSync(join(distDir, 'required-server-files.json'), 'utf8')).config;
@@ -458,7 +468,7 @@ async function lookUp(require, routeModule, { req, nextConfig, cacheKey, isFallb
   // `unstable_cache` in an API route uses the last one that this makes, so it must not get ours.
   const last = globalThis.__incrementalCache;
   const cache = await routeModule.getIncrementalCache(req, nextConfig, previewProps, prerenderManifest, isMinimalMode);
-  if (globalThis.__incrementalCache === cache) globalThis.__incrementalCache = last;
+  if (last && globalThis.__incrementalCache === cache) globalThis.__incrementalCache = last;
   const handler = cache.cacheHandler;
   let raw, key;
   if (handler) {

@@ -250,13 +250,26 @@ describe('the extra redis', { concurrency: 3 }, () => {
     });
   }
 
-  test('CAC-8 a break of Redis for one server only leaves no old page on the others', { skip }, async (t) => {
+  for (const [name, config, all] of [
+    ['', {}, ['/made', '/late/1', '/late/data', '/item/1', '/fixed']],
+    [", also with 'use cache'", { cacheComponents: true }, ['/made', '/']],
+  ]) test(`CAC-8 a break of Redis for one server only leaves no old page on the others${name}`, { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', {
       prepare(dir) {
-        plain({}).prepare(dir);
+        plain(config).prepare(dir);
+        mkdirSync(join(dir, 'pages/api'), { recursive: true });
+        writeFileSync(join(dir, 'pages/api/late.js'), "export default async (req, res) => {\n  await res.revalidate(req.query.path);\n  res.end('done');\n};\n");
+        if (config.cacheComponents) return;
         mkdirSync(join(dir, 'pages/late'), { recursive: true });
         writeFileSync(join(dir, 'pages/late/[id].jsx'), "export const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = () => ({ props: { made: Date.now() } });\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n");
-        writeFileSync(join(dir, 'pages/api/late.js'), "export default async (req, res) => {\n  await res.revalidate('/late/1');\n  res.end('done');\n};\n");
+        const read = "import { unstable_cache } from 'next/cache';\nconst read = unstable_cache(async (id) => Date.now(), ['read'], { revalidate: 3600 });\n";
+        // With data that the page keeps longer than itself.
+        writeFileSync(join(dir, 'pages/late/data.jsx'), `${read}export const getStaticProps = async () => ({ props: { made: Date.now(), posts: await read('pages') } });\nexport default ({ made, posts }) => <p>{\`page=${'${made}'} posts=${'${posts}'};\`}</p>;\n`);
+        // The same for pages of the App Router, in the build and later.
+        for (const [name, before] of [['item/[id]', 'export const generateStaticParams = () => [];\n'], ['fixed', '']]) {
+          mkdirSync(join(dir, 'app', name), { recursive: true });
+          writeFileSync(join(dir, 'app', name, 'page.jsx'), `${read}${before}export default async () => <p>{\`page=${'${Date.now()}'} posts=${'${await read(' + `'${name}'` + ')}'};\`}</p>;\n`);
+        }
       },
     });
     const store = await redis(t);
@@ -277,7 +290,7 @@ describe('the extra redis', { concurrency: 3 }, () => {
     t.after(() => (between.close(), open.forEach((socket) => socket.destroy())));
     const [a, b] = await Promise.all([way, store.socket].map((socket, n) => nextRs(copy(t, nextRs, app, n), withRedis({ socket }))));
     // One page of the build, and one that came later.
-    const paths = [['/made', '/api/made'], ['/late/1', '/api/late']];
+    const paths = all.map((path) => [path, `/api/late?path=${path}`]);
     const old = {};
     for (const [path, renew] of paths) {
       // So the worker of each server has a copy, also of the page that Rust sends.
@@ -288,13 +301,26 @@ describe('the extra redis', { concurrency: 3 }, () => {
     isBroken = true;
     for (const socket of open) socket.destroy();
     for (const end = Date.now() + 10_000; !/Redis does not work/.test(a.log); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, a.log);
+    const now = {};
     for (const [path, renew] of paths) {
       assert.equal((await fetchRaw(a, renew)).status, 200);
       assert.equal(await shown(b, path), old[path]);
+      now[path] = await shown(a, path);
+      assert.notEqual(now[path], old[path], path);
     }
     isBroken = false;
-    // Nobody visits the first server.
-    for (const [path] of paths) await changed(b, path, old[path], `${path}: the old page stays`);
+    const posts = (text) => Number(/posts=(\d+)/.exec(text)?.[1] ?? 0);
+    for (const [path] of paths) {
+      // Nobody visits the first server.
+      const last = await changed(b, path, old[path], `${path}: the old page stays`);
+      assert.ok(posts(last) >= posts(now[path]), `${path}: a new page with old data`);
+      for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+        const [one, two] = [await shown(a, path), await shown(b, path)];
+        assert.ok(posts(one) >= posts(now[path]), `${path}: the old data is back`);
+        if (one === two) break;
+        assert.ok(Date.now() < end, `${path}: two versions`);
+      }
+    }
     assert.doesNotMatch(b.log, /Redis/);
   });
 

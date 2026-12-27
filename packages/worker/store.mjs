@@ -76,16 +76,19 @@ export function openStore(path, onForget) {
   return {
     /**
      * The value of a key if it is not older than `than`: `{ status, replaced, value }`. `replaced` is the time when a page
-     * of the build got its last other version, wherever that is now.
+     * of the build, or what the app wanted to be new, got its last other version, wherever that is now.
      */
     async get(key, than) {
       const { status, replaced, value } = await ask([Buffer.from([0]), time(than), Buffer.from(key)]);
       return { status, replaced, value: status === YES ? unpack(value) : undefined };
     },
-    /** Shares a value for `age` seconds. Gives whether it is the newest now. */
-    async put(key, at, age, value) {
+    /**
+     * Shares a value for `age` seconds. Gives whether it is the newest now. With `isAsked` the app wanted a new one, so
+     * the others must not use what they have, also when Redis is away now.
+     */
+    async put(key, at, age, value, isAsked) {
       const name = Buffer.from(key);
-      const { status } = await ask([Buffer.from([1]), time(at), number(Math.min(Math.max(Math.ceil(age) || 0, 1), 0xffffffff)), number(name.length), name, ...pack(value)]);
+      const { status } = await ask([Buffer.from([isAsked ? 2 : 1]), time(at), number(Math.min(Math.max(Math.ceil(age) || 0, 1), 0xffffffff)), number(name.length), name, ...pack(value)]);
       return status === YES;
     },
   };

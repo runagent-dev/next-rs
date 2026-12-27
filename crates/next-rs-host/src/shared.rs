@@ -94,6 +94,9 @@ pub enum What {
     Tag(Tag),
     /// A page has a newer version, and those that the others have are old: its key, without `page:`.
     Page(String),
+    /// The same for other things that the app wanted to be new (`res.revalidate()`) while Redis was away: the data in
+    /// a page, for example. The whole key.
+    Data(String),
 }
 
 impl What {
@@ -102,6 +105,8 @@ impl What {
         match self {
             Self::Tag(tag) => format!("tag:{}", tag.tag),
             Self::Page(path) => format!("page:{path}"),
+            // Before those of pages, so that nobody makes a new page from old data.
+            Self::Data(key) => format!("data:{key}"),
         }
     }
 }
@@ -162,8 +167,6 @@ struct Known {
 /// Another one for each change of what is in Redis (`pack` in packages/worker/store.mjs, and `News`). A server of
 /// another version must not read it.
 const FORMAT: &[u8] = b"1 ";
-/// How the key of a page of the Pages Router begins. See `path_of`.
-const PAGES_ROUTER: &str = "page:/route-cache/PAGES/";
 
 /// Milliseconds on the way to the other servers, after which a tag is late.
 const LATE: f64 = 1000.0;
@@ -523,12 +526,15 @@ impl Shared {
         known.all.insert(field.clone(), news);
         drop(known);
         heard(&what, at);
-        if let What::Page(_) = what {
-            // The one who made it may not have reached Redis, and then no `Message::Entry` came. An error means that
-            // there is no worker.
-            let by = String::new();
-            let _ = self.forget.send(Forget::Key { by, key: field });
-        }
+        // The one who made it may not have reached Redis, and then no `Message::Entry` came.
+        let key = match what {
+            What::Tag(_) => return,
+            What::Page(_) => field,
+            What::Data(key) => key,
+        };
+        // An error means that there is no worker.
+        let by = String::new();
+        let _ = self.forget.send(Forget::Key { by, key });
     }
 
     /// Answers one worker at a time, until the task is dropped. `pages` has the pages of the build.
@@ -633,11 +639,11 @@ impl Asker {
     async fn answer(&self, question: &[u8]) -> (Status, f64, Vec<u8>) {
         match Question::read(question) {
             Some(Question::Get { key, than }) => {
-                let replaced = key.strip_prefix("page:").map_or(0.0, |page| {
+                let replaced = {
                     let known = self.shared.known();
-                    let news = known.all.get(&What::Page(page.to_owned()).field());
+                    let news = known.all.get(&what_of(key).field());
                     news.map_or(0.0, |news| news.at)
-                });
+                };
                 let (status, value) = self.get(key, than, replaced).await;
                 (status, replaced, value)
             }
@@ -646,16 +652,16 @@ impl Asker {
                 at,
                 age,
                 value,
+                is_asked,
             }) => {
                 let status = self.put(key, at, age, value).await;
                 // Also when it is not in Redis: the others must not show that of the build any more.
                 let is_built =
                     path_of(key).is_some_and(|path| self.pages.contains_key(&*readable(path)));
-                // Of the others that Redis did not get, only these can be new without a tag that says so
-                // (`res.revalidate()`).
-                let is_lost = status == Status::NoRedis && key.starts_with(PAGES_ROUTER);
-                if let Some(page) = key.strip_prefix("page:").filter(|_| is_built || is_lost) {
-                    self.shared.tell(What::Page(page.to_owned()), at);
+                // The others hear of the rest from Redis, or make it again when its time is over or a tag says so.
+                let is_lost = status == Status::NoRedis && is_asked;
+                if is_built || is_lost {
+                    self.shared.tell(what_of(key), at);
                 }
                 (status, 0.0, vec![])
             }
@@ -724,6 +730,14 @@ impl Asker {
     }
 }
 
+/// What the news say when a worker made something new for its key.
+fn what_of(key: &str) -> What {
+    match key.strip_prefix("page:") {
+        Some(page) => What::Page(page.to_owned()),
+        None => What::Data(key.to_owned()),
+    }
+}
+
 /// The path of a page in its key: `page:/route-cache/<kind>/<hash>/$/index` (`getRouteCacheKey` in
 /// `server/lib/route-cache-key.ts`).
 pub fn path_of(key: &str) -> Option<&str> {
@@ -738,12 +752,13 @@ enum Question<'a> {
     /// 0, the time as `f64`, the key: the value, if it is not older.
     Get { key: &'a str, than: f64 },
     /// 1, the time as `f64`, the seconds until nobody needs it any more as `u32`, the length of the key as `u32`,
-    /// the key, the value.
+    /// the key, the value. Or 2, when the app wanted a new one.
     Put {
         key: &'a str,
         at: f64,
         age: u32,
         value: &'a [u8],
+        is_asked: bool,
     },
 }
 
@@ -764,6 +779,7 @@ impl<'a> Question<'a> {
             at: time,
             age: u32::from_be_bytes(*age),
             value,
+            is_asked: *kind == 2,
         })
     }
 }
@@ -928,7 +944,7 @@ mod tests {
         assert_eq!((field.as_str(), news.at >= started), ("tag:b", true));
         let time = |(what, _): &(What, f64)| match what {
             What::Tag(tag) => tag.expired.expect("a time"),
-            What::Page(_) => 0.0,
+            What::Page(_) | What::Data(_) => 0.0,
         };
         let heard = heard.lock().expect("a list");
         assert_eq!((heard[0].clone(), heard[1].1), ((tag("a"), 1.0), 2.0));
@@ -961,6 +977,7 @@ mod tests {
             at: 7.0,
             age: 60,
             value: b"value",
+            is_asked: false,
         };
         assert_eq!(Question::read(&put), Some(expected));
         for length in 0..20 {

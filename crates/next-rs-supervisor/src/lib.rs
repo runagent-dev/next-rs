@@ -110,6 +110,8 @@ pub struct Config {
     pub start_timeout: Duration,
     /// `NEXT_MANUAL_SIG_HANDLE`: after a signal the app itself ends the worker.
     pub manual_signals: bool,
+    /// Whether the next run of the server knows what the app revalidated. `next start` forgets it.
+    pub keep_revalidations: bool,
 }
 
 impl Config {
@@ -380,7 +382,9 @@ impl Supervisor {
             sockets::remove_abandoned(parent);
         }
         let shared = Arc::new(Shared::new(config, Box::new(on_tag)));
-        earlier_tags(&shared);
+        if shared.config.keep_revalidations {
+            earlier_tags(&shared);
+        }
         let stop = CancellationToken::new();
         let name = Arc::clone(&shared.config.name);
         let task = tokio::spawn(log::of(name, run(Arc::clone(&shared), stop.clone())));
@@ -1470,6 +1474,7 @@ mod tests {
             env: vec![],
             start_timeout: Duration::ZERO,
             manual_signals: false,
+            keep_revalidations: false,
         };
         let shared = Shared::new(config, Box::new(|_| {}));
         shared.latest.store(2, Ordering::Relaxed);

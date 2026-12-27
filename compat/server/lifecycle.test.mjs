@@ -392,24 +392,36 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.deepEqual([again.status, again.headers.etag, again.body], [200, now.headers.etag, now.body]);
   });
 
-  test('CAC-3 a revalidation that nobody saw yet is still there after a restart', { skip }, async (t) => {
-    // By hand: `next start` has its map of tags only in memory (tags-manifest.external.ts), and shows the old
-    // version again. The PRD asks for more here.
+  /** What the timer made and what `unstable_cache` has. */
+  const seen = async (server) => [/built at \d+/.exec((await fetchRaw(server, '/isr')).body)[0], /stamp (<!-- -->)?\d+/.exec((await fetchRaw(server, '/cached')).body)[0]];
+
+  test('CAC-3 without extras a restart forgets a revalidation that nobody saw yet, as next start does', { skip }, async (t) => {
+    for (const [start, app] of [[nextStart, cpNext(t)], [nextRs, copyBuild(t)]]) {
+      const first = await start(app);
+      const old = await seen(first);
+      for (const path of ['/isr', '/cached']) assert.equal((await fetchRaw(first, `/api/revalidate?path=${path}`, { method: 'POST' })).status, 200);
+      await first.stop();
+      assert.deepEqual(await seen(await start(app)), old, start.name);
+    }
+  });
+
+  test('CAC-3 with keep-revalidations a revalidation that nobody saw yet is still there after a restart', { skip }, async (t) => {
+    // By hand: this is more than `next start` does, and the PRD asks for it.
+    const args = ['--extras', 'keep-revalidations'];
     for (const signal of ['SIGTERM', 'SIGKILL']) {
       const copy = copyBuild(t);
-      const seen = async (server) => [/built at \d+/.exec((await fetchRaw(server, '/isr')).body)[0], /stamp (<!-- -->)?\d+/.exec((await fetchRaw(server, '/cached')).body)[0]];
-      const first = await nextRs(copy);
+      const first = await nextRs(copy, { args });
       const old = await seen(first);
       for (const path of ['/isr', '/cached']) assert.equal((await fetchRaw(first, `/api/revalidate?path=${path}`, { method: 'POST' })).status, 200);
       if (signal === 'SIGKILL') await pause(500);
       await first.stop(signal);
-      const second = await nextRs(copy);
+      const second = await nextRs(copy, { args });
       const now = await seen(second);
       for (const i of [0, 1]) assert.notEqual(now[i], old[i], signal);
       // Once is enough: the new version is the one that the next server finds.
       assert.deepEqual(await seen(second), now, signal);
       await second.stop();
-      assert.deepEqual(await seen(await nextRs(copy)), now, signal);
+      assert.deepEqual(await seen(await nextRs(copy, { args })), now, signal);
     }
   });
 

@@ -40,6 +40,8 @@ relative path starts at the folder of the file:
   memory_profile = \"balanced\"   # or \"compact\" or \"performance\"
   max_heap = \"2GiB\"             # for compact and balanced; Bun has no limit
   queue_limit = 256             # the requests that can wait for a worker; others get 503
+  extras = []                   # what Next.js does not do, or \"all\". There is \"keep-revalidations\":
+                                # what the app revalidated is still there after a restart
 
   [[apps]]
   name = \"shop\"
@@ -197,6 +199,7 @@ fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
     worker.name = Arc::from(app.name);
     worker.start_timeout = app.start_timeout;
     worker.queue_limit = Some(app.queue_limit);
+    worker.keep_revalidations = app.extras.keep_revalidations;
     worker.sleep = if app.always_on {
         Sleep::AlwaysOn { drain }
     } else {

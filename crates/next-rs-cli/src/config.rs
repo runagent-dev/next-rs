@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::extras::Extras;
 use crate::start::Profile;
 
 pub const DEFAULT_FILE: &str = "next-rs.toml";
@@ -105,6 +106,7 @@ struct Defaults {
     memory_profile: Option<Profile>,
     max_heap: Option<Mebibytes>,
     queue_limit: Option<NonZeroUsize>,
+    extras: Option<Extras>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +124,7 @@ struct AppTable {
     memory_profile: Option<Profile>,
     max_heap: Option<Mebibytes>,
     queue_limit: Option<NonZeroUsize>,
+    extras: Option<Extras>,
 }
 
 /// The whole file, checked and with the defaults in each app.
@@ -147,6 +150,7 @@ pub struct App {
     /// In MiB.
     pub max_heap: u32,
     pub queue_limit: usize,
+    pub extras: Extras,
 }
 
 /// Reads the file. Its relative paths start at its own folder.
@@ -160,7 +164,7 @@ pub fn load(file: &Path) -> Result<Config, String> {
 }
 
 /// What an error can name.
-const SETTINGS: [&str; 18] = [
+const SETTINGS: [&str; 19] = [
     "server",
     "defaults",
     "apps",
@@ -179,6 +183,7 @@ const SETTINGS: [&str; 18] = [
     "memory_profile",
     "max_heap",
     "queue_limit",
+    "extras",
 ];
 
 /// Without the text of the line, which can be a secret (SEC-1). Of that, only the name of a setting.
@@ -281,6 +286,7 @@ fn check(app: AppTable, defaults: &Defaults, folder: &Path) -> Result<App, Strin
             .queue_limit
             .or(defaults.queue_limit)
             .map_or(256, usize::from),
+        extras: app.extras.or(defaults.extras).unwrap_or_default(),
         name: app.name,
     })
 }
@@ -366,6 +372,31 @@ mod tests {
         assert_eq!(config.apps[0].idle_timeout, Duration::from_mins(10));
         assert_eq!(config.apps[0].memory_profile, Profile::Balanced);
         assert_eq!(config.server.listen, "0.0.0.0:3000");
+    }
+
+    #[test]
+    fn cac_3_an_app_selects_its_extras_and_has_none_by_default() {
+        let app =
+            |own: &str| format!("[[apps]]\nname = 'a'\nbuild = 'a'\nhosts = ['a.test']\n{own}");
+        let kept = |text: &str| {
+            let config = parse(text, Path::new("/"));
+            config.map(|config| config.apps[0].extras.keep_revalidations)
+        };
+        let all = "[defaults]\nextras = 'all'\n";
+        assert_eq!(kept(&app("")), Ok(false));
+        assert_eq!(kept(&app("extras = 'all'")), Ok(true));
+        assert_eq!(kept(&app("extras = ['keep-revalidations']")), Ok(true));
+        assert_eq!(kept(&format!("{all}{}", app(""))), Ok(true));
+        // Its own word counts.
+        assert_eq!(kept(&format!("{all}{}", app("extras = []"))), Ok(false));
+        for bad in ["'hunter2'", "['hunter2']", "7"] {
+            let error = kept(&app(&format!("extras = {bad}"))).expect_err(bad);
+            assert!(error.starts_with("line 5: `extras`: "), "{error}");
+            assert!(
+                !error.contains("hunter2") && error.contains("all"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

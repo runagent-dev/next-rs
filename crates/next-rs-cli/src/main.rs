@@ -5,6 +5,7 @@ mod analyze;
 mod build;
 mod config;
 mod env_file;
+mod extras;
 mod filter;
 mod optimize;
 mod serve;

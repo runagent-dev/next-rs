@@ -11,6 +11,7 @@ use next_rs_supervisor::{Config, Heap, Sleep, log};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use crate::build::worker_script;
+use crate::extras::Extras;
 
 pub const USAGE: &str = "\
 usage: next-rs start [<build>] [options]
@@ -32,7 +33,10 @@ files and prerendered pages need no JavaScript; the first other request starts t
   --drain-timeout <s>      the time that open requests get after SIGTERM or SIGINT (default: 30).
                            Keep it below the time after which your process manager kills
   --trusted-proxy <range>  believe the x-forwarded-* headers of this address or range, for example
-                           10.0.0.0/8. Repeat it for more. Default: believe nobody";
+                           10.0.0.0/8. Repeat it for more. Default: believe nobody
+  --extras <names>         what Next.js does not do, with commas between them, or all. Default: none
+                           keep-revalidations: a page that the app revalidated does not come back
+                           old when the server restarts before the next visit";
 
 struct Args {
     build: PathBuf,
@@ -44,6 +48,7 @@ struct Args {
     request_timeout: Duration,
     drain_timeout: Duration,
     trusted_proxies: Vec<Network>,
+    extras: Extras,
 }
 
 /// How a worker trades CPU for memory (RUN-3). Compact and balanced start with a small heap, and
@@ -98,6 +103,7 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
         request_timeout: Duration::from_mins(5),
         drain_timeout: Duration::from_secs(30),
         trusted_proxies: vec![],
+        extras: Extras::default(),
     };
     let mut build = None;
     let mut args = args.iter();
@@ -129,6 +135,7 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
                 let network = value()?.parse().map_err(|e| format!("{name}: {e}"))?;
                 out.trusted_proxies.push(network);
             }
+            "--extras" => out.extras = Extras::parse(value()?)?,
             _ if name.starts_with('-') => return Err(format!("unknown option {name}")),
             _ if build.is_some() => return Err(format!("unexpected argument {arg}")),
             _ => build = Some(PathBuf::from(arg)),
@@ -194,6 +201,7 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         ));
     }
     let mut worker = worker(&build, args.runtime, args.profile, args.max_heap);
+    worker.keep_revalidations = args.extras.keep_revalidations;
     // One app: our environment is its environment, except for what is only for us.
     worker.env = std::env::vars_os()
         .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
@@ -253,6 +261,7 @@ pub fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -
         build: build.to_owned(),
         env: vec![],
         start_timeout: Duration::from_secs(30),
+        keep_revalidations: false,
         manual_signals: std::env::var_os("NEXT_MANUAL_SIG_HANDLE").is_some_and(|v| !v.is_empty()),
     }
 }
@@ -325,6 +334,7 @@ mod tests {
             &["--trusted-proxy", "x"],
             &["--memory-profile", "tiny"],
             &["--drain-timeout", "soon"],
+            &["--extras", "no-such"],
         ] {
             assert!(parse(bad, None).is_err(), "{bad:?}");
         }

@@ -79,6 +79,8 @@ as in `next start`. Files keep their address.
   it goes to `/`, and `next start` sends an empty address, which a browser takes as the same page again.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
   In what it hears of the path, a `?` of a value is `%3F` here, and `?` in `next start`.
+- Another server gets the parameters in the order of the client. `next start` puts names that are numbers first:
+  `?2=x&b=1` for `?b=1&2=x`.
 - With `i18n` and `assetPrefix: '/cdn'`, the page for the 404 of `/cdn/fr/a` is in French, and in `next start` in the
   default language.
 - A rewrite to `/file.:path*` leads to `/file.a/b` for two segments, and in `next start` to `/file.a.b`. The build does not

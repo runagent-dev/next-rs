@@ -157,10 +157,14 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
     // A page of the app itself takes 1 to 2 s to render such a query, also with `next start`.
     for (const path of paths.filter((path) => !path.startsWith('/search-in'))) {
-      const start = performance.now();
-      await fetchRaw(servers[1], path);
-      const took = Math.round(performance.now() - start);
-      // It is about 50 ms. It was 8000 ms when each value looked through all others.
+      // It is about 50 ms. It was 8000 ms when each value looked through all others. A busy machine only adds time, so
+      // the fastest of some tries counts.
+      let took = Infinity;
+      for (let i = 0; i < 5 && took >= 1000; i += 1) {
+        const start = performance.now();
+        await fetchRaw(servers[1], path);
+        took = Math.min(took, Math.round(performance.now() - start));
+      }
       assert.ok(took < 1000, `${path.slice(0, 20)} took ${took} ms`);
     }
   });

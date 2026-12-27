@@ -480,6 +480,10 @@ async function write(ctx, out) {
     if (isStatic && parent.kind === 'appPage' && o.pathname.endsWith('.rsc')) delete headers['cache-control'];
     // Next.js does not send it with a part of a page.
     if (o.pathname.endsWith('.segment.rsc')) delete headers['x-nextjs-stale-time'];
+    // The client router compares it with its own, and loads the page again after a deploy (`pages-handler`,
+    // `app-page-runtime`).
+    const isPageData = o.pathname.startsWith(dataPrefix) && !/^\/(_error|500)$/.test(withoutLocale(parent.pathname).slice(config.basePath.length));
+    if (config.deploymentId && (isPageData || (parent.kind === 'appPage' && o.pathname.endsWith('.rsc')))) headers['x-nextjs-deployment-id'] = [config.deploymentId];
     // No cache keeps a page for errors (`pages-handler`).
     if (parent.kind === 'pages' && ['/404', '/500'].includes(withoutLocale(parent.pathname).slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
     // The data of a page that says "not found" has its status; a redirect is part of the data

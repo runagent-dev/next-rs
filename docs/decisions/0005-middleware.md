@@ -83,6 +83,12 @@ as in `next start`. Files keep their address.
   it goes to `/`, and `next start` sends an empty address, which a browser takes as the same page again.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
   In what it hears of the path, a `?` of a value is `%3F` here, and `?` in `next start`.
+- The same for text before the list: `/mix/:path*` to `/a?q=x-:path*` gives the page `x-a/b` here and `x-ab` in `next start`.
+- A redirect or a header with `:path` for a `:path*` of the source works here.
+  `next start` answers 500 as soon as the request has a part there, so no working app has it.
+- When a rule sets cookies as `Set-Cookie` and others as `set-cookie`, we send all. `next start` sends only the last group.
+- A rewrite to `/a?q=:id#part` does not add `id` to the query here. `next start` does.
+- With `experimental.runtimeServerDeploymentId`, the data that the build made has no `x-nextjs-deployment-id`.
 - Another server gets the parameters in the order of the client. `next start` puts names that are numbers first:
   `?2=x&b=1` for `?b=1&2=x`.
 - With `i18n` and `assetPrefix: '/cdn'`, the page for the 404 of `/cdn/fr/a` is in French, and in `next start` in the

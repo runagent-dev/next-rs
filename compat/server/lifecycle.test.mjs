@@ -521,7 +521,7 @@ describe('lifecycle', { concurrency: 4 }, () => {
     assert.equal((await fetchRaw(server, '/api/tags?n=600&size=1000', { method: 'POST' })).status, 200);
     await pause(300);
     await fetchRaw(server, '/api/crash', { method: 'POST' });
-    await pause(100);
+    await crashed(server);
     assert.equal((await fetchRaw(server, '/dash')).status, 200, server.log.slice(-500));
   });
 

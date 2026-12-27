@@ -2,7 +2,7 @@
 // run at the same time.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -135,8 +135,8 @@ describe('lifecycle', { concurrency: 4 }, () => {
   test('CAC-1 no worker starts for files and prerenders', { skip }, async () => {
     const server = await nextRs(dir);
     const src = /\/_next\/static\/chunks\/[^"]+\.js/.exec((await fetchRaw(server, '/')).body)[0];
-    for (const path of [src, '/hi.txt', '/docs/a', '/plain', '/old/1', '/nope', '/dash/']) await fetchRaw(server, path);
-    await fetchRaw(server, '/?_rsc', { headers: { rsc: '1' } });
+    for (const path of [src, '/hi.txt', '/docs/a', '/plain', '/old/1', '/nope', '/dash/', '/isr']) await fetchRaw(server, path);
+    for (const path of ['/?_rsc', '/isr?_rsc']) await fetchRaw(server, path, { headers: { rsc: '1' } });
     assert.deepEqual(await workers(server), []);
     // And many requests at once start exactly one.
     const all = await Promise.all(Array.from({ length: 50 }, () => fetchRaw(server, '/dash')));
@@ -390,6 +390,45 @@ describe('lifecycle', { concurrency: 4 }, () => {
     const second = await nextRs(copy);
     const again = await fetchRaw(second, '/time', { headers: { 'if-none-match': old.headers.etag[0] } });
     assert.deepEqual([again.status, again.headers.etag, again.body], [200, now.headers.etag, now.body]);
+  });
+
+  test('CAC-2 one refresh runs for a page whose time is over, however many requests arrive', { skip }, async () => {
+    // The refresh waits for a file, so that it cannot end before all have asked.
+    const page = "import { existsSync } from 'node:fs';\nexport const revalidate = 3600;\nexport default async () => {\n  const gate = process.env.GATE;\n  while (gate && !existsSync(/* turbopackIgnore: true */ gate)) await new Promise((r) => setTimeout(r, 20));\n  globalThis.renders = (globalThis.renders ?? 0) + 1;\n  return <p>{`t=${Date.now()} n=${globalThis.renders};`}</p>;\n};\n";
+    const app = await build('fixtures/apps/app-only', {
+      prepare(folder) {
+        mkdirSync(join(folder, 'app/timed'));
+        writeFileSync(join(folder, 'app/timed/page.jsx'), page);
+      },
+    });
+    for (const start of [nextStart, nextRs]) {
+      // Two hours ago, for the file system cache of Next.js and for us.
+      const cache = join(app, start === nextRs ? '.next-rs/files' : '.next');
+      const old = new Date(Date.now() - 7_200_000);
+      const files = readdirSync(cache, { recursive: true }).filter((file) => /route-cache.*\/timed\.(html|rsc|meta)$/.test(file));
+      assert.ok(files.length >= 3, files.join());
+      for (const file of files) utimesSync(join(cache, file), old, old);
+      const gate = join(app, `gate-${start.name}`);
+      const server = await start(app, { env: { GATE: gate } });
+      const ask = async (headers) => {
+        const { headers: own, body } = await fetchRaw(server, headers ? '/timed?_rsc' : '/timed', { headers });
+        return [own['x-nextjs-cache'][0], own['cache-control'][0], /t=\d+ n=\d+/.exec(body)[0]].join('|');
+      };
+      const first = new Set(await Promise.all(Array.from({ length: 100 }, () => ask())));
+      assert.equal(first.size, 1, [...first].join('\n'));
+      const [stale] = first;
+      assert.match(stale, /^STALE\|s-maxage=3600, stale-while-revalidate=31532400\|/);
+      writeFileSync(gate, '');
+      let now = stale;
+      for (const end = Date.now() + 20_000; now.startsWith('STALE'); await pause(50)) {
+        assert.ok(Date.now() < end, 'no refresh');
+        now = await ask();
+      }
+      // The first render of this process, and the only one. The data of the page has the same version.
+      assert.match(now, /^HIT\|.* n=1$/, start.name);
+      assert.notEqual(now.split('|')[2], stale.split('|')[2]);
+      assert.deepEqual(new Set(await Promise.all(Array.from({ length: 20 }, (_, i) => ask(i % 2 ? { rsc: '1' } : undefined)))), new Set([now]), start.name);
+    }
   });
 
   /** What the timer made and what `unstable_cache` has. */

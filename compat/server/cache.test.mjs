@@ -1,10 +1,10 @@
 // As responses.test.mjs, for apps that change how Next.js caches.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare, methods } from './compare.mjs';
-import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
+import { build, cleanup, fetchRaw, nextRs, nextStart, skip, workers } from './harness.mjs';
 
 after(cleanup);
 
@@ -22,6 +22,31 @@ describe('caches', { concurrency: 4 }, () => {
       ...['/shop/en/1', '/shop/en/2', '/shop/de/2', '/shop/en/%5Bitem%5D'].map((path) => ['GET', path]),
       ...['/shop/en/3', '/shop/de/3'].map((path) => ['GET', `${path}?_rsc`, rsc]),
     ]);
+  });
+
+  test('CAC-2 what has a timer equals next start while it is new, and needs no worker', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/app-only', {
+      prepare(folder) {
+        const files = {
+          'next.config.mjs': 'export default { expireTime: 7200 };',
+          // Shorter than `expireTime`, the same, and longer.
+          ...Object.fromEntries([3600, 7200, 9000].map((time) => [`app/timed/${time}/page.jsx`, `export const revalidate = ${time};\nexport default () => <p>{Date.now()}</p>;`])),
+          'app/timed/route/route.js': "export const revalidate = 3600;\nexport const GET = () => Response.json({ at: Date.now() }, { status: 201, headers: { 'x-own': '1' } });",
+          'app/timed/away/page.jsx': "import { redirect } from 'next/navigation';\nexport const revalidate = 3600;\nexport default () => redirect('/');",
+          'app/timed/gone/page.jsx': "import { notFound } from 'next/navigation';\nexport const revalidate = 3600;\nexport default () => notFound();",
+          'app/timed/of/[id]/page.jsx': "export const revalidate = 3600;\nexport const generateStaticParams = () => [{ id: 'a' }];\nexport default async ({ params }) => <p>{(await params).id} {Date.now()}</p>;",
+        };
+        for (const [file, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(folder, file)), { recursive: true });
+          writeFileSync(join(folder, file), text);
+        }
+      },
+    });
+    const servers = await Promise.all([nextStart(app), nextRs(app)]);
+    const paths = ['3600', '7200', '9000', 'route', 'away', 'gone', 'of/a'].map((name) => `/timed/${name}`);
+    await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ['HEAD', path], ['GET', `${path}?_rsc`, { rsc: '1' }]]));
+    assert.deepEqual(await workers(servers[1]), []);
+    await compare(t, app, servers, paths.map((path) => ['POST', path]));
   });
 
   test('CAC-1 a page that expires is not a file for ever', { skip }, async () => {

@@ -10,7 +10,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 /// The manifest version that this server reads (BLD-4).
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,6 +222,9 @@ pub struct Prerender {
     /// `generateETag` of the file as the build wrote it, when a worker can write it again.
     #[serde(default)]
     pub hash: Option<String>,
+    /// How many seconds after the file was written the worker has to look at the page.
+    #[serde(default)]
+    pub revalidate: Option<u64>,
     /// The value of the draft mode cookie.
     pub bypass_token: Option<String>,
 }

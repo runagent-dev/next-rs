@@ -5,7 +5,8 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
 ## The order
 
 1. What the app revalidates survives a restart, when the config asks for it (CAC-3). Done.
-2. Timed revalidation from Rust: one refresh for each page, however many requests arrive (CAC-2).
+2. Timed revalidation: one refresh for each page, however many requests arrive (CAC-2). Done. Rust sends the build's
+   version while it is new. What the worker makes later still comes from the worker.
 3. The app's own `cacheHandler` and `cacheHandlers`, tested with Redis (CAC-4).
 4. The extra `redis`: a shared cache in Redis from one line in the config, without a `cacheHandler` in the app.
    When Redis is down, the app works without it. Each app and each build has keys of its own.
@@ -14,6 +15,15 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
 
 To run on other platforms, such as Cloudflare Workers, is not a goal. "Other backends" means other stores for the
 cache. Decided by the owner of the project on 2026-12-27.
+
+## Pages with a timer
+
+Rust sends the version of the build, without a worker, until its time is over. Then the worker answers, and Next.js
+does the rest: the old version for everybody, and one refresh. From then on the worker has the page.
+
+Rust does not read what the worker wrote. `FileSystemCache.set` writes the HTML, the data and the headers of a page
+over the old files, at the same time and not in one step, so a reader can get a part of one or two versions.
+To send those from Rust too, the worker has to say when a version is whole.
 
 ## Revalidated tags are on disk
 

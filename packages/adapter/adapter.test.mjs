@@ -50,7 +50,7 @@ test('BLD-2 RUN-1 a package has no other files for Bun than the build found for 
 test('BLD-1 an unmodified app gives a manifest with every kind of output', { skip }, () => {
   assert.equal(basic.code, 0, basic.log);
   const m = JSON.parse(readFileSync(join(basic.out, 'next-rs-manifest.json'), 'utf8'));
-  assert.equal(m.schemaVersion, 3);
+  assert.equal(m.schemaVersion, 4);
   assert.equal(m.nextVersion, '16.5.3');
   const { outputs } = m;
   assert.deepEqual(outputs['/_next/image'], { type: 'image' });

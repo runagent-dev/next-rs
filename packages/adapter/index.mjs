@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 /** Increase it when an older server cannot read the manifest (BLD-4). */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /** As `handleNextImageRequest`: only with the default loader. */
 const usesOptimizer = ({ images }) => !images.unoptimized && images.loader === 'default';
@@ -461,11 +461,14 @@ async function write(ctx, out) {
     }
     if ((isDynamic(parent.pathname) || (hasPages && outputs.appPages.length > 0)) && isHidden(o.pathname)) continue;
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
-    // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
-    // its own cache, until the cache moves to the server (Phase 3).
-    // Without a timer, a page can still become too old to show (`cacheLife`).
+    // Complete, so the server can send it. Without a timer, a page can still become too old to show (`cacheLife`).
     const expires = f?.initialExpiration < 31_536_000;
-    const isStatic = Boolean(file) && f.initialRevalidate === false && !expires && !f.postponedState && !isDynamic(o.pathname);
+    const isComplete = Boolean(file) && !f.postponedState && !isDynamic(o.pathname);
+    // With a timer only as long as it is new: then Next.js makes the next version, and sends that from its own cache.
+    // The pages for errors have rules of their own, and `cacheLife` has more than one time.
+    const isError = ['/404', '/500', '/_error', '/_not-found'].includes(withoutLocale(parent.pathname).slice(config.basePath.length));
+    const revalidate = isComplete && f.initialRevalidate > 0 && !config.cacheComponents && !isError ? f.initialRevalidate : undefined;
+    const isStatic = isComplete && ((f.initialRevalidate === false && !expires) || revalidate !== undefined);
     const headers = Object.fromEntries(Object.entries(f?.initialHeaders ?? {}).map(([k, v]) => [k, [v].flat()]));
     if (parent.kind === 'pages') {
       // The build adds the headers of the App Router to every prerender.
@@ -486,6 +489,11 @@ async function write(ctx, out) {
     if (config.deploymentId && (isPageData || (parent.kind === 'appPage' && o.pathname.endsWith('.rsc')))) headers['x-nextjs-deployment-id'] = [config.deploymentId];
     // No cache keeps a page for errors (`pages-handler`).
     if (parent.kind === 'pages' && ['/404', '/500'].includes(withoutLocale(parent.pathname).slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
+    if (revalidate !== undefined) {
+      // `getCacheControlHeader` (server/lib/cache-control.ts).
+      const { initialExpiration: expire = config.expireTime } = f;
+      headers['cache-control'] = [`s-maxage=${revalidate}${revalidate < expire ? `, stale-while-revalidate=${expire - revalidate}` : ''}`];
+    }
     // The data of a page that says "not found" has its status; a redirect is part of the data
     // (`app-page-runtime`). With Cache Components the data always has 200.
     const status = f?.initialStatus ?? (parent.kind === 'appPage' && !config.cacheComponents && o.config.renderingMode !== 'PARTIALLY_STATIC' && errorStatus(o.pathname));
@@ -513,6 +521,7 @@ async function write(ctx, out) {
           // Next.js sends no ETag with RSC data and with the answer of a route handler.
           ...(parent.kind !== 'appRoute' && /^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: pageEtag(file) }),
           hash: etagOf(file),
+          revalidate,
           bypassToken: o.config.bypassToken,
         },
       }),

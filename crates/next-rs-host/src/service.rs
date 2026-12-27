@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::uri::PathAndQuery;
@@ -91,13 +91,24 @@ const ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
 
 /// What a page file has.
 enum Version {
-    /// What the build wrote.
-    Build,
+    /// What the build wrote. With a timer, it answers until this time.
+    Build(Option<SystemTime>),
     /// The worker may write to the file now. Until it is done, this copy of the build's version answers,
     /// for the number of revalidations that run.
     Held(Bytes, usize),
     /// Something newer. The worker answers.
     Newer,
+}
+
+impl Version {
+    /// Whether the build's version answers.
+    fn answers(&self) -> bool {
+        match self {
+            Self::Build(until) => until.is_none_or(|until| SystemTime::now() < until),
+            Self::Held(..) => true,
+            Self::Newer => false,
+        }
+    }
 }
 
 /// The files that the worker may write while it makes a page again.
@@ -522,15 +533,14 @@ impl Service {
         // A path that is not UTF-8 is an error of the client, also for a page that is only a file.
         let is_text = !matches!(params, Some(Err(_)));
         let run = run.or(self.manifest.error.run.as_ref().filter(|_| !is_text));
-        // Without a function, the page of the build is the only answer.
-        if let Some(page) = variant
-            && is_text
-            && (run.is_none()
-                || (readable
-                    && !must_run
-                    && self.is_current(page, request.headers())
-                    && self.is_from_build(page).await))
-        {
+        let answers = match variant {
+            Some(page) if is_text && run.is_some() => {
+                readable && !must_run && self.answers(name, page, request.headers()).await
+            }
+            // Without a function, the page of the build is the only answer.
+            _ => is_text,
+        };
+        if let Some(page) = variant.filter(|_| answers) {
             let page = Page {
                 prerender: page,
                 status,
@@ -869,6 +879,18 @@ impl Service {
                 .any(|tag| revalidated.contains(tag))
     }
 
+    /// Whether the build's version of the page `name` still answers. When its time is over, it never does again.
+    async fn answers(&self, name: &str, page: &Prerender, headers: &HeaderMap) -> bool {
+        if !self.is_current(page, headers) {
+            return false;
+        }
+        let answers = self.is_from_build(page).await;
+        if !answers && page.revalidate.is_some() {
+            self.expire(name, page);
+        }
+        answers
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, Version>> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -918,7 +940,7 @@ impl Service {
             match files.get_mut(&page.file) {
                 Some(Version::Held(_, count)) => *count += 1,
                 Some(Version::Newer) => continue,
-                Some(Version::Build) | None => {
+                Some(Version::Build(_)) | None => {
                     files.insert(page.file.clone(), Version::Held(content.into(), 1));
                 }
             }
@@ -969,16 +991,37 @@ impl Service {
             return true;
         };
         if let Some(version) = self.lock().get(&page.file) {
-            return !matches!(version, Version::Newer);
+            return version.answers();
         }
         let same = tokio::fs::read(&page.file)
             .await
             .is_ok_and(|content| etag::generate(&content) == *hash);
-        let version = if same { Version::Build } else { Version::Newer };
+        let made = tokio::fs::metadata(&page.file).await;
+        let made = made.and_then(|meta| meta.modified());
+        let version = match (same, page.revalidate) {
+            (true, None) => Version::Build(None),
+            // As `FileSystemCache.get`: a file of the build has no other time. After `calculateRevalidate`.
+            (true, Some(seconds)) => made.map_or(Version::Newer, |made| {
+                Version::Build(made.checked_add(Duration::from_secs(seconds)))
+            }),
+            (false, _) => Version::Newer,
+        };
         // `replace` may have been here meanwhile, and it knows better.
         let mut files = self.lock();
         let version = files.entry(page.file.clone()).or_insert(version);
-        !matches!(version, Version::Newer)
+        version.answers()
+    }
+
+    /// The time of a page is over: the worker answers, and may write to its files. So from now on none of them
+    /// is the build's, also when it looks new again.
+    fn expire(&self, name: &str, page: &Prerender) {
+        let mut files = self.lock();
+        for page in self.pages_of(name).into_iter().chain([page]) {
+            // `replace` says itself what comes after it.
+            if !matches!(files.get(&page.file), Some(Version::Held(..))) {
+                files.insert(page.file.clone(), Version::Newer);
+            }
+        }
     }
 
     /// The build's version of a page, whole. `None` when a newer one came meanwhile.
@@ -988,7 +1031,7 @@ impl Service {
         match self.lock().get(&page.file) {
             Some(Version::Held(copy, _)) => Ok(Some(copy.clone())),
             Some(Version::Newer) => Ok(None),
-            Some(Version::Build) | None => content.map(|content| Some(content.into())),
+            Some(Version::Build(_)) | None => content.map(|content| Some(content.into())),
         }
     }
 
@@ -1023,8 +1066,10 @@ impl Service {
                 headers.append(header::VARY, vary);
             }
         }
-        if let (Kind::Pages, Some(value)) = (kind, config_headers.get(header::CACHE_CONTROL)) {
-            // `pages-handler` keeps what is set already.
+        if let Some(value) = config_headers.get(header::CACHE_CONTROL)
+            && (kind == Kind::Pages || page.revalidate.is_some())
+        {
+            // `pages-handler` keeps what is set already, and `sendRenderResult` with the time of a page.
             headers.insert(header::CACHE_CONTROL, value.clone());
         }
         if kind == Kind::AppRoute {

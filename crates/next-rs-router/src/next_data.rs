@@ -27,8 +27,8 @@ impl Router {
 
     /// Data of another build, or an address there that names no data. No page answers for it, also when a route
     /// for all addresses matches (`handleNextDataRequest` in `base-server.ts`).
-    pub(crate) fn is_other_data(&self, url: &Url) -> bool {
-        let path = url.path().strip_prefix(&self.base_path);
+    pub(crate) fn is_other_data(&self, path: &str) -> bool {
+        let path = path.strip_prefix(&self.base_path);
         let asked = path.and_then(|path| path.strip_prefix("/_next/data/"));
         let asked = asked.map(|rest| rest.strip_suffix('/').unwrap_or(rest));
         asked.filter(|rest| !rest.is_empty()).is_some_and(|rest| {

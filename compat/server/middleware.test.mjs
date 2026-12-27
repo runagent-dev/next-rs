@@ -291,6 +291,24 @@ describe('middleware', { concurrency: 4 }, () => {
     });
   }
 
+  for (const more of [{}, { BASE: '/base' }, { PROXY: '0' }, { BASE: '/base', PROXY: '0' }]) {
+    test(`RTE-6 a rule for data of another build applies ${JSON.stringify(more)}`, { skip, concurrency: 8 }, async (t) => {
+      const base = more.BASE ?? '';
+      const app = await build('fixtures/apps/middleware', {
+        env: { BUILD_NAME: 'newest' },
+        prepare(dir) {
+          configure(dir, `generateBuildId: () => 'newest'${base && `, basePath: '${base}'`}`);
+          if (more.PROXY) rmSync(join(dir, 'proxy.js'));
+          mkdirSync(join(dir, 'pages/wide'), { recursive: true });
+          writeFileSync(join(dir, 'pages/wide/[...rest].jsx'), 'export const getServerSideProps = ({ params }) => ({ props: { params } });\nexport default ({ params }) => <p>{JSON.stringify(params)}</p>;');
+        },
+      });
+      const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+      const paths = ['kept', 'moved', 'api', 'again', 'older'].flatMap((name) => ['old/1', 'wide/a/b', 'legacy', 'nope'].map((page) => `${base}/_next/data/${name}/${page}.json`));
+      await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ['GET', path, { 'x-nextjs-data': '1' }]]));
+    });
+  }
+
   test('RTE-1 RTE-2 data names the deployment that it is from', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, "deploymentId: 'demo-1'") });
     const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);

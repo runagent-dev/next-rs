@@ -89,6 +89,8 @@ as in `next start`. Files keep their address.
 - When a rule sets cookies as `Set-Cookie` and others as `set-cookie`, we send all. `next start` sends only the last group.
 - A rewrite to `/a?q=:id#part` does not add `id` to the query here. `next start` does.
 - With `experimental.runtimeServerDeploymentId`, the data that the build made has no `x-nextjs-deployment-id`.
+- The value of a header in next.config that has `$1` as text gets the first parameter of the source there. The build does
+  not say which `$1` the app wrote.
 - Another server gets the parameters in the order of the client. `next start` puts names that are numbers first:
   `?2=x&b=1` for `?b=1&2=x`.
 - With `i18n` and `assetPrefix: '/cdn'`, the page for the 404 of `/cdn/fr/a` is in French, and in `next start` in the

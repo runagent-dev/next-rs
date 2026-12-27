@@ -9,7 +9,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use url::Url;
 
 use crate::conditions::{NONE, Sent, check_has, check_missing};
-use crate::destination::{self, Address, Groups, Place, is_external};
+use crate::destination::{self, Address, Found, Groups, Place, is_external};
 use crate::locale::Asked;
 use crate::{Compiled, Paused, Resolution, Router, Step, Target};
 
@@ -164,7 +164,8 @@ fn match_route(
     if !check_missing(&rule.missing, url, sent) {
         return None;
     }
-    let fill_in = |text: &str, place| destination::replace(text, &groups, &captures, place);
+    let found = Found::new(&groups, &captures);
+    let fill_in = |text: &str, place| destination::replace(text, &found, place);
     let fill = |text: &str| fill_in(text, Place::Anywhere);
     let place = if like_next_start {
         Place::Url
@@ -186,9 +187,7 @@ fn match_route(
     let to = to.as_deref();
     let to = to.map(|to| match (&added[..], rule.route.own_query) {
         ([], _) | (_, None) => Cow::Borrowed(to),
-        (added, Some(own)) => {
-            destination::without_absent(to, own, added, &groups, &captures).into()
-        }
+        (added, Some(own)) => destination::without_absent(to, own, added, &found).into(),
     });
     let to = to.as_deref();
     let is_redirect = to.is_none() && rule.route.status.is_some_and(|s| (300..400).contains(&s));
@@ -210,7 +209,7 @@ fn match_route(
         own_query: fill(&own_query.join("&")),
         destination: to.map(|to| {
             if like_next_start && is_external(to) {
-                destination::external(to, &groups, &captures, address, &lists)
+                destination::external(to, &found, address, &lists)
             } else {
                 fill_in(to, place)
             }
@@ -223,10 +222,7 @@ fn match_route(
             .map(|(k, v)| {
                 let is_location = is_redirect && k.eq_ignore_ascii_case("location");
                 if is_location && like_next_start {
-                    return (
-                        k.clone(),
-                        destination::redirect(v, &groups, &captures, address),
-                    );
+                    return (k.clone(), destination::redirect(v, &found, address));
                 }
                 (fill(k), fill(v))
             })

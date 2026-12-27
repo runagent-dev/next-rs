@@ -9,6 +9,7 @@ const page = process.env.LANGS === '1' ? '/view' : '/query';
 export default {
   basePath: process.env.BASE,
   trailingSlash: process.env.SLASH === '1',
+  skipTrailingSlashRedirect: process.env.AS_IS === '1',
   i18n: process.env.LANGS === '1' ? { locales: ['en', 'fr'], defaultLocale: 'en', localeDetection: false } : undefined,
   headers: async () => [{ source: '/:path*', headers: [{ key: 'x-config', value: 'yes' }] }],
   redirects: async () => [
@@ -58,6 +59,10 @@ export default {
       { source: '/pick/:path*', destination: '/pick-next' },
       { source: '/pick-next', has: [{ type: 'query', key: 'path', value: 'sale' }], destination: `${page}?chosen=sale` },
       { source: '/pick-next', destination: `${page}?chosen=all` },
+      { source: '/sort/:path*', destination: '/sort-next' },
+      { source: '/sort-next', has: [{ type: 'query', key: 'path' }], destination: '/chain-next' },
+      { source: '/sort-as/:path*', destination: '/sort-as-next' },
+      { source: '/sort-as-next', has: [{ type: 'query', key: 'path', value: '(?<last>.*)' }], destination: `${to}/sorted/:last` },
       { source: '/chain/:path*', destination: '/chain-next' },
       { source: '/chain-next', destination: `${to}/chained` },
       { source: '/chain-in/:path*', destination: '/chain-own?kept=:path*' },

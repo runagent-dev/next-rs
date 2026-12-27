@@ -1,6 +1,6 @@
 //! Destinations of rewrites and redirects (`destination.ts`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use regress::Match;
@@ -93,25 +93,57 @@ pub const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
 /// What would end the parameter or change in it: the page gets the value as the path has it.
 const IN_QUERY: &AsciiSet = &CONTROLS.add(b'&').add(b'+').add(b'#').add(b'%').add(b'?');
 
-/// `replaceDestination`: fills `$1` and `$name` in one pass, so that captured text such as `$2` is
-/// never filled again. The longest name wins; `$1` does not match in `$12`.
-pub fn replace(destination: &str, groups: &Groups, captures: &Captures, place: Place) -> String {
-    let mut keys: Vec<String> = captures.keys().cloned().collect();
-    keys.extend((1..=groups.numbered.len()).map(|n| n.to_string()));
-    keys.extend(groups.named.keys().cloned());
-    keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+/// What a rule found in a request. A request can have thousands of values, so this is made once for a rule.
+pub struct Found<'a> {
+    pub groups: &'a Groups,
+    pub captures: &'a Captures,
+    /// The length of the longest name.
+    longest: usize,
+}
 
+impl<'a> Found<'a> {
+    pub fn new(groups: &'a Groups, captures: &'a Captures) -> Self {
+        let names = captures.keys().chain(groups.named.keys());
+        let number = groups.numbered.len().to_string().len();
+        Self {
+            groups,
+            captures,
+            longest: names.map(String::len).fold(number, usize::max),
+        }
+    }
+
+    fn is_name(&self, key: &str) -> bool {
+        // `$01` is not `$1`.
+        let is_number = key.starts_with(|c: char| ('1'..='9').contains(&c));
+        self.captures.contains_key(key)
+            || self.groups.named.contains_key(key)
+            || (is_number && self.groups.has(key))
+    }
+
+    /// The name that `text` begins with. The longest wins; `$1` does not match in `$12`.
+    fn name_in<'t>(&self, text: &'t str) -> Option<&'t str> {
+        let lengths = (0..=self.longest.min(text.len())).rev();
+        let mut names = lengths.filter_map(|length| text.split_at_checked(length));
+        names.find_map(|(key, tail)| {
+            let is_number = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
+            let is_cut = is_number && tail.starts_with(|c: char| c.is_ascii_digit());
+            (!is_cut && self.is_name(key)).then_some(key)
+        })
+    }
+}
+
+/// `replaceDestination`: fills `$1` and `$name` in one pass, so that captured text such as `$2` is
+/// never filled again.
+pub fn replace(destination: &str, found: &Found<'_>, place: Place) -> String {
+    let Found {
+        groups, captures, ..
+    } = *found;
     let mut out = String::with_capacity(destination.len());
     let mut rest = destination;
     while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        let key = keys.iter().find(|key| {
-            after.strip_prefix(key.as_str()).is_some_and(|tail| {
-                let is_number = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
-                !(is_number && tail.starts_with(|c: char| c.is_ascii_digit()))
-            })
-        });
+        let key = found.name_in(after);
         if let Some((key, value)) = key.and_then(|k| Some((k, groups.get(k, captures)?))) {
             // The question mark of the destination itself: that of a value is encoded.
             let in_query = out.contains('?');
@@ -149,9 +181,11 @@ pub fn without_absent(
     destination: &str,
     own_query: usize,
     added: &[String],
-    groups: &Groups,
-    captures: &Captures,
+    found: &Found<'_>,
 ) -> String {
+    let Found {
+        groups, captures, ..
+    } = *found;
     let Some((path, query)) = destination.split_once('?') else {
         return destination.to_owned();
     };
@@ -203,38 +237,29 @@ pub struct Address<'a> {
 
 /// Where a redirect of next.config goes (`prepareDestination`, `stringifyQuery` and `url.format`, as
 /// `resolve-routes.ts` and `router-server.ts` use them). A value cannot change the host.
-pub fn redirect(
-    template: &str,
-    groups: &Groups,
-    captures: &Captures,
-    request: Address<'_>,
-) -> String {
-    let change_path = without_repeated_slashes;
-    prepare(template, groups, captures, request, &[], change_path)
+pub fn redirect(template: &str, found: &Found<'_>, request: Address<'_>) -> String {
+    prepare(template, found, request, &[], without_repeated_slashes)
 }
 
 /// The same for a rewrite to another server. It keeps repeated slashes. Of `lists`, which are parameters such
 /// as `:path*`, each segment is a value.
 pub fn external(
     template: &str,
-    groups: &Groups,
-    captures: &Captures,
+    found: &Found<'_>,
     request: Address<'_>,
     lists: &[String],
 ) -> String {
-    let change_path = str::to_owned;
-    prepare(template, groups, captures, request, lists, change_path)
+    prepare(template, found, request, lists, str::to_owned)
 }
 
 fn prepare(
     template: &str,
-    groups: &Groups,
-    captures: &Captures,
+    found: &Found<'_>,
     request: Address<'_>,
     lists: &[String],
     change_path: impl Fn(&str) -> String,
 ) -> String {
-    let fill = |text: &str, place| replace(text, groups, captures, place);
+    let fill = |text: &str, place| replace(text, found, place);
     let (head, hash) = split(template, '#');
     let (head, own) = split(head, '?');
     let site = if is_external(head) {
@@ -261,8 +286,8 @@ fn prepare(
         first,
         lists: earlier,
     } = request;
-    let mut query = lists_of(url);
-    for (_, values) in query.iter_mut().filter(|(key, _)| earlier.contains(key)) {
+    let mut query = Query::of(url);
+    for (_, values) in query.0.iter_mut().filter(|(key, _)| earlier.contains(key)) {
         *values = values
             .iter()
             .flat_map(|v| v.split('/'))
@@ -272,17 +297,16 @@ fn prepare(
     let mut own_keys = BTreeSet::new();
     for (key, value) in form_urlencoded::parse(own.unwrap_or_default().as_bytes()) {
         let value = fill(&value, Place::Anywhere);
-        let filled = if lists.iter().any(|list| *list == key) {
+        let filled: Vec<_> = if lists.iter().any(|list| *list == key) {
             value.split('/').map(str::to_owned).collect()
         } else {
             vec![value]
         };
-        let is_first = own_keys.insert(key.clone());
-        match query.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, values)) if is_first => *values = filled,
-            Some((_, values)) => values.extend(filled),
-            None => query.push((key.into_owned(), filled)),
+        let values = query.values(&key);
+        if own_keys.insert(key) {
+            values.clear();
         }
+        values.extend(filled);
     }
     let query = stringify(&query, first);
     let mut out = fill(site, Place::Host) + &path;
@@ -297,27 +321,45 @@ fn prepare(
     out
 }
 
-/// The query as `url.parse` gives it: the values of one name are together.
-fn lists_of(url: &Url) -> Vec<(String, Vec<String>)> {
-    let mut query: Vec<(String, Vec<String>)> = vec![];
-    for (key, value) in url.query_pairs().into_owned() {
-        match query.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, values)) => values.push(value),
-            None => query.push((key, vec![value])),
+/// The query as `url.parse` gives it: the values of one name are together. With the place of each name.
+#[derive(Default)]
+struct Query(Vec<(String, Vec<String>)>, HashMap<String, usize>);
+
+impl Query {
+    fn of(url: &Url) -> Self {
+        let mut query = Self::default();
+        for (key, value) in url.query_pairs() {
+            query.values(&key).push(value.into_owned());
         }
+        query
     }
-    query
+
+    /// The values of a name, which gets a place when it has none.
+    fn values(&mut self, key: &str) -> &mut Vec<String> {
+        let Self(pairs, places) = self;
+        let at = places.get(key).copied().unwrap_or_else(|| {
+            places.insert(key.to_owned(), pairs.len());
+            pairs.push((key.to_owned(), vec![]));
+            pairs.len() - 1
+        });
+        &mut pairs[at].1
+    }
 }
 
 /// `stringifyQuery` (`server/server-route-utils.ts`). Only what the request had (`before`) is encoded
 /// again: the other values are parts of its path, which are encoded, or text of next.config.
-fn stringify(query: &[(String, Vec<String>)], before: &[(String, String)]) -> String {
+fn stringify(query: &Query, before: &[(String, String)]) -> String {
+    let known: HashSet<&str> = before.iter().flat_map(|(k, v)| [&**k, &**v]).collect();
     let encode = |text: &str| {
-        let is_known = before.iter().any(|(k, v)| k == text || v == text);
-        let set = if is_known { COMPONENT } else { IN_LOCATION };
+        let set = if known.contains(text) {
+            COMPONENT
+        } else {
+            IN_LOCATION
+        };
         utf8_percent_encode(text, set).to_string()
     };
     let pairs: Vec<_> = query
+        .0
         .iter()
         .flat_map(|(key, values)| values.iter().map(move |value| (key, value)))
         .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
@@ -329,7 +371,7 @@ fn stringify(query: &[(String, Vec<String>)], before: &[(String, String)]) -> St
 /// (`proxyRequest` in `server/lib/router-utils/proxy-request.ts`).
 pub fn encode_query(to: &mut Url, request: &Url) {
     let before: Vec<(String, String)> = request.query_pairs().into_owned().collect();
-    let query = stringify(&lists_of(to), &before);
+    let query = stringify(&Query::of(to), &before);
     to.set_query(Some(query.as_str()).filter(|q| !q.is_empty()));
 }
 
@@ -472,7 +514,7 @@ mod tests {
                 lists: &BTreeSet::new(),
             };
             assert_eq!(
-                redirect(to, &groups, &captures, address),
+                redirect(to, &Found::new(&groups, &captures), address),
                 location,
                 "{to} {request}"
             );

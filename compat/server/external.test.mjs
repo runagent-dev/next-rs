@@ -76,6 +76,7 @@ const queries = [
   // Reviewed difference: the `kept` of `/chain-in` alone (decision 0005).
   '/chain', '/chain-list', ...['/chain', '/chain-in', '/chain-list'].flatMap((path) => ['/a', '/a/b', '/a/b?path=c&z=1'].map((rest) => path + rest)),
   ...['', '/a', '/sale', '/men/sale', '/sale/men', '/men/sale?path=x'].map((rest) => `/pick${rest}`), '/note-as', '/note-slash', '/note.txt',
+  ...['/sort', '/sort-as'].flatMap((path) => ['', '/a', '/a/b', '/a/b?path=c'].map((rest) => path + rest)),
   '/shop-two/end', '/shop-two/a/end', '/shop-two/a/b/end', '/shop-two/a/end/x', '/by-host', '/by-host?tenant=other', '/by-host/x', '/by-host-only', '/by-host-name', '/by-header', '/by-header/x',
   ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
 ];
@@ -140,6 +141,29 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
       await compare(t, dir, both, [...absent, ...queries, ...tags].flatMap(at).map((path) => ['GET', path, headers]));
     });
   }
+
+  test('RTE-1 a file has its address also with a slash at the end', { skip }, async (t) => {
+    const own = { ...env, AS_IS: '1' };
+    const dir = await build('fixtures/apps/external', { env: own });
+    const both = await Promise.all([nextStart(dir, { hostname, env: own }), nextRs(dir, { hostname, env: own })]);
+    await compare(t, dir, both, ['/note.txt', '/note.txt/', '/note.txt/?a=1', '/note.txt//', '/none.txt/', '/query/', '/query/a/'].map((path) => ['GET', path]));
+  });
+
+  test('SEC-8 RTE-6 a long query costs little', { skip }, async (t) => {
+    // As much as fits into the headers that Node takes: one name with many values, many values, and many names.
+    const names = Array.from({ length: 2400 }, (_, i) => `k${i.toString(36)}`);
+    const long = ['tag&'.repeat(3800), names.map((name) => `tag=${name}`).join('&').slice(0, 15_000), `tag=1&${names.join('=&')}`];
+    const paths = long.flatMap((query) => ['/search', '/search-in', '/tags', '/up/a'].map((path) => `${path}?${query}`));
+    await compare(t, app, servers, paths.map((path) => ['GET', path]));
+    // A page of the app itself takes 1 to 2 s to render such a query, also with `next start`.
+    for (const path of paths.filter((path) => !path.startsWith('/search-in'))) {
+      const start = performance.now();
+      await fetchRaw(servers[1], path);
+      const took = Math.round(performance.now() - start);
+      // It is about 50 ms. It was 8000 ms when each value looked through all others.
+      assert.ok(took < 1000, `${path.slice(0, 20)} took ${took} ms`);
+    }
+  });
 
   test('RTE-6 the client router hears of a rewrite of middleware only when the page is on this site', { skip, concurrency: 8 }, async (t) => {
     const far = { 'x-far': '1' };

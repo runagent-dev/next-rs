@@ -38,6 +38,9 @@ pub enum FromWorker {
     /// The app revalidated a cache tag (`revalidateTag`, `revalidatePath`).
     #[serde(rename = "cache.revalidateTag")]
     RevalidateTag(Tag),
+    /// The worker has the tags up to the one with this number (`Tags`).
+    #[serde(rename = "tags.heard")]
+    TagsHeard { number: u64 },
     /// The app has no handler of its own for the signal, so nothing in it will end the worker.
     #[serde(rename = "signal.unhandled")]
     SignalUnhandled,
@@ -54,7 +57,12 @@ pub enum FromWorker {
 pub enum ToWorker {
     /// What other workers of this server revalidated: this one must not serve it.
     #[serde(rename = "tags")]
-    Tags { tags: Vec<Tag> },
+    Tags {
+        tags: Vec<Tag>,
+        /// The worker says when it has them, if there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+    },
     /// Accept requests.
     #[serde(rename = "start")]
     Start,

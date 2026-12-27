@@ -306,6 +306,8 @@ struct Shared {
     tags: std::sync::Mutex<Tags>,
     /// The number of the last tag from a worker that was already replaced. Its successor runs.
     late_tag: watch::Sender<u64>,
+    /// The number of the last tag that the current worker has for sure.
+    heard: watch::Sender<u64>,
     /// The generation that started last.
     latest: AtomicU64,
     demand: Notify,
@@ -345,6 +347,7 @@ impl Shared {
             on_tag,
             tags: std::sync::Mutex::default(),
             late_tag: watch::channel(0).0,
+            heard: watch::channel(0).0,
             latest: AtomicU64::new(0),
             demand: Notify::new(),
             lost: watch::channel(0).0,
@@ -424,6 +427,22 @@ impl Supervisor {
     /// Tells the workers, now and later, of a tag that the app revalidated on another server.
     pub fn hear(&self, tag: &Tag) {
         revalidated(&self.shared, tag, 0);
+    }
+
+    /// The same, and waits until the worker that runs now has it. One that is stuck gets a second.
+    pub async fn hear_now(&self, tag: &Tag) {
+        let number = revalidated(&self.shared, tag, 0);
+        let mut heard = self.shared.heard.subscribe();
+        let mut status = self.shared.status.subscribe();
+        // The next worker gets it before its first request.
+        let is_gone = |status: &Status| !matches!(status.state, State::Starting | State::Ready(_));
+        let done = async {
+            tokio::select! {
+                _ = heard.wait_for(|heard| *heard >= number) => {}
+                _ = status.wait_for(is_gone) => {}
+            }
+        };
+        let _ = timeout(Duration::from_secs(1), done).await;
     }
 
     /// Says that a request needs the worker, until the result is dropped.
@@ -641,7 +660,11 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
             // An error means that the worker is gone; its exit comes next.
             let tags = tags_after(shared, running.tags, generation);
             running.tags = tags.0;
-            for message in tag_messages(tags.1) {
+            let end = ToWorker::Tags {
+                tags: vec![],
+                number: Some(tags.0),
+            };
+            for message in tag_messages(tags.1).into_iter().chain([end]) {
                 let _ = running.control.send(message);
             }
         }
@@ -700,14 +723,17 @@ fn tag_messages(tags: Vec<Tag>) -> Vec<ToWorker> {
         };
         if size + length > TAGS_PER_MESSAGE && !part.is_empty() {
             let tags = std::mem::take(&mut part);
-            messages.push(ToWorker::Tags { tags });
+            messages.push(ToWorker::Tags { tags, number: None });
             size = 0;
         }
         size += length;
         part.push(tag);
     }
     if !part.is_empty() {
-        messages.push(ToWorker::Tags { tags: part });
+        messages.push(ToWorker::Tags {
+            tags: part,
+            number: None,
+        });
     }
     messages
 }
@@ -1219,6 +1245,7 @@ async fn start(
     match result {
         Ok((reader, control, pid, tags)) => {
             shared.activity.started(generation);
+            has_heard(shared, tags);
             unfinished.0 = None;
             Ok(Running {
                 worker: Arc::new(Worker {
@@ -1322,6 +1349,7 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
                     revalidated(&shared, &tag, generation);
                     (shared.on_tag)(&tag, Origin::Worker);
                 }
+                Ok(Some(FromWorker::TagsHeard { number })) => has_heard(&shared, number),
                 Ok(Some(FromWorker::SignalUnhandled)) => {
                     let after = Some(AfterSignal::Unhandled);
                     shared.after_signal.send_replace(after);
@@ -1368,7 +1396,7 @@ fn earlier_tags(shared: &Shared) {
 /// The other way round there is no message: a replaced worker only finishes the requests that it has.
 /// The last message wins, as in the one map of `next start`. The times in it do not tell the order:
 /// `expired` can be in the future.
-fn revalidated(shared: &Shared, tag: &Tag, generation: u64) {
+fn revalidated(shared: &Shared, tag: &Tag, generation: u64) -> u64 {
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
     tags.last += 1;
     let number = tags.last;
@@ -1393,6 +1421,13 @@ fn revalidated(shared: &Shared, tag: &Tag, generation: u64) {
     if generation < shared.latest.load(Ordering::Relaxed) {
         shared.late_tag.send_replace(number);
     }
+    number
+}
+
+fn has_heard(shared: &Shared, number: u64) {
+    shared
+        .heard
+        .send_modify(|heard| *heard = number.max(*heard));
 }
 
 /// The next message, or `None` when the worker closed the socket.

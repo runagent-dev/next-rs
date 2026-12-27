@@ -6,10 +6,12 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
+use std::time::SystemTime;
 
 use http::{Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use next_rs_protocol::Manifest;
+use next_rs_protocol::control::Tag;
 use next_rs_router::Router;
 use next_rs_supervisor::{Origin, Supervisor, log};
 use tokio::sync::Semaphore;
@@ -29,6 +31,7 @@ pub struct Site {
     service: Arc<Service>,
     pub supervisor: Arc<Supervisor>,
     pub requests: AtomicU64,
+    note: Arc<dyn Fn(&str) + Send + Sync>,
     /// The cache that the app has together with other servers.
     shared: Option<(Arc<Shared>, AbortOnDropHandle<()>)>,
 }
@@ -74,7 +77,7 @@ impl Site {
         let revalidated = Revalidated::default();
         // An app can revalidate any number of names. Only those of our pages mean something here.
         let known = service::tags(&manifest);
-        let note = {
+        let note: Arc<dyn Fn(&str) + Send + Sync> = {
             let revalidated = Arc::clone(&revalidated);
             Arc::new(move |tag: &str| {
                 if known.contains(tag) {
@@ -117,6 +120,7 @@ impl Site {
         let service = Arc::new(service);
         let shared = shared.map(|shared| {
             let (service, supervisor) = (Arc::clone(&service), Arc::clone(&supervisor));
+            let note = Arc::clone(&note);
             let heard = move |what: &What| match what {
                 What::Tag(tag) => {
                     supervisor.hear(tag);
@@ -136,9 +140,35 @@ impl Site {
             hosts: app.hosts,
             service,
             supervisor,
+            note,
             shared,
             requests: AtomicU64::new(0),
         })
+    }
+
+    /// Makes everything with a cache tag old, as `revalidateTag(tag, { expire: 0 })` in the app does.
+    pub async fn purge_tag(&self, tag: &str) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let tag = Tag {
+            tag: service::header_safe(tag),
+            stale: None,
+            expired: Some(now.unwrap_or_default().as_secs_f64() * 1000.0),
+        };
+        self.supervisor.hear_now(&tag).await;
+        (self.note)(&tag.tag);
+        if let Some((shared, _)) = &self.shared {
+            shared.tell_tag(&tag);
+        }
+    }
+
+    /// Makes a page old, by the path that the app knows: `revalidatePath`, or `res.revalidate()` for a page of
+    /// the Pages Router, which has no tag.
+    pub async fn purge_path(&self, path: &str) -> Result<(), String> {
+        let answer = self.service.purge(path);
+        for tag in log::of(Arc::clone(&self.name), answer).await? {
+            self.purge_tag(&tag).await;
+        }
+        Ok(())
     }
 
     pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {

@@ -154,8 +154,20 @@ impl Socket {
 }
 
 async fn answer<T>(request: &http::Request<T>, apps: Arc<Apps>) -> Response<Body> {
-    if (request.method(), request.uri().path()) != (&Method::GET, "/status") {
-        return plain(StatusCode::NOT_FOUND, "Not Found");
+    match (request.method(), request.uri().path()) {
+        (&Method::GET, "/status") => {}
+        (&Method::POST, "/purge") => {
+            let query = request.uri().query().unwrap_or_default();
+            return match purge(query, &apps).await {
+                Ok(()) => plain(StatusCode::OK, "OK"),
+                Err((status, why)) => {
+                    let mut response = Response::new(body::full(why));
+                    *response.status_mut() = status;
+                    response
+                }
+            };
+        }
+        _ => return plain(StatusCode::NOT_FOUND, "Not Found"),
     }
     // It reads files of /proc.
     let Ok(status) = spawn_blocking(move || status(&apps)).await else {
@@ -165,6 +177,25 @@ async fn answer<T>(request: &http::Request<T>, apps: Arc<Apps>) -> Response<Body
     let json = HeaderValue::from_static("application/json");
     response.headers_mut().insert(header::CONTENT_TYPE, json);
     response
+}
+
+/// `app`, and `tag` or `path`.
+async fn purge(query: &str, apps: &Apps) -> Result<(), (StatusCode, String)> {
+    let query: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let value = |name| query.iter().find(|(own, _)| own == name).map(|(_, v)| &**v);
+    let bad = |why: &str| (StatusCode::BAD_REQUEST, why.to_owned());
+    let name = value("app").ok_or_else(|| bad("no app"))?;
+    let site = apps.all().iter().find(|site| *site.name == *name);
+    let site = site.ok_or_else(|| (StatusCode::NOT_FOUND, format!("there is no app `{name}`")))?;
+    let result = match (value("tag"), value("path")) {
+        (Some(tag), None) => {
+            site.purge_tag(tag).await;
+            Ok(())
+        }
+        (None, Some(path)) => site.purge_path(path).await,
+        _ => return Err(bad("expected a tag or a path")),
+    };
+    result.map_err(|why| (StatusCode::UNPROCESSABLE_ENTITY, why))
 }
 
 fn status(apps: &Apps) -> Value {

@@ -47,7 +47,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     }
     let status = socket
         .map_or_else(|| socket_of(file), Ok)
-        .and_then(|s| ask(&s));
+        .and_then(|s| state(&s));
     match status {
         Ok(status) if is_json => print(&format!("{status:#}\n")),
         Ok(status) => print(&table(&status)),
@@ -64,31 +64,43 @@ fn print(text: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn socket_of(file: &str) -> Result<PathBuf, String> {
+pub fn socket_of(file: &str) -> Result<PathBuf, String> {
     let socket = config::load(file.as_ref())?.server.admin_socket;
     socket.ok_or_else(|| {
         format!("{file} has no admin_socket. Add one to its [server] table and restart the server")
     })
 }
 
-fn ask(socket: &Path) -> Result<Value, String> {
+fn state(socket: &Path) -> Result<Value, String> {
+    let (status, body) = ask(socket, "GET /status")?;
+    let body = serde_json::from_str(&body).ok();
+    body.filter(|_| status == 200).ok_or_else(|| other(socket))
+}
+
+fn other(socket: &Path) -> String {
+    let shown = socket.display();
+    format!("what answers at {shown} is not `next-rs serve` of this version")
+}
+
+/// Asks the server for something, such as `GET /status`. Gives the status and the text of the answer.
+pub fn ask(socket: &Path, what: &str) -> Result<(u16, String), String> {
     let shown = socket.display();
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("no server answers at {shown}: {e}. Does `next-rs serve` run?"))?;
     let mut answer = String::new();
-    let limit = Some(Duration::from_secs(10));
+    // An app that sleeps may have to start and to render.
+    let limit = Some(Duration::from_mins(1));
     stream
         .set_read_timeout(limit)
         // HTTP/1.0, so that the end of the answer is the end of the connection.
-        .and_then(|()| stream.write_all(b"GET /status HTTP/1.0\r\n\r\n"))
+        .and_then(|()| stream.write_all(format!("{what} HTTP/1.0\r\n\r\n").as_bytes()))
         .and_then(|()| stream.read_to_string(&mut answer))
         .map_err(|e| format!("the server at {shown} does not answer: {e}"))?;
-    let body = answer.split_once("\r\n\r\n").map(|(head, body)| {
-        let is_ok = head.split(' ').nth(1) == Some("200");
-        is_ok.then(|| serde_json::from_str(body).ok()).flatten()
+    let parts = answer.split_once("\r\n\r\n").and_then(|(head, body)| {
+        let status = head.split(' ').nth(1)?.parse().ok()?;
+        Some((status, body.to_owned()))
     });
-    body.flatten()
-        .ok_or_else(|| format!("what answers at {shown} is not `next-rs serve` of this version"))
+    parts.ok_or_else(|| other(socket))
 }
 
 /// One line for each app.

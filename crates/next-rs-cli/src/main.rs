@@ -8,6 +8,7 @@ mod env_file;
 mod extras;
 mod filter;
 mod optimize;
+mod purge;
 mod serve;
 mod start;
 mod status;
@@ -24,6 +25,7 @@ usage: next-rs <command> [options]
   start <build>    serve a build, as a replacement for `next start`
   serve            serve many builds, each at its own host names, as next-rs.toml says
   status           show the state and the resource use of each app of `serve`
+  purge <app>      make a page, or all with a cache tag, of an app of `serve` new
   analyze <dir>    show which execution tier each route can use
 
 next-rs <command> --help prints the options of a command.";
@@ -41,6 +43,7 @@ fn main() -> ExitCode {
         Some(&"build") => (build::run, build::USAGE),
         Some(&"start") => (start::run, start::USAGE),
         Some(&"serve") => (serve::run, serve::USAGE),
+        Some(&"purge") => (purge::run, purge::USAGE),
         Some(&"status") => (status::run, status::USAGE),
         // Not in the usage: `start` runs it, once for each image.
         Some(&next_rs_image::COMMAND) => return optimize::run(&args[1..]),

@@ -11,7 +11,10 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
    are, and the build brings their packages.
 4. The extra `redis`: a shared cache in Redis from one line in the config, without a `cacheHandler` in the app
    (CAC-8). Done, see below.
-5. `next-rs purge <app> --tag/--path`, to refresh pages without code in the app.
+5. `next-rs purge <app> --tag/--path`, to refresh pages without code in the app (CAC-9). Done, for the apps of
+   `next-rs serve`: `start` has no admin socket to ask. A page of the App Router is made again on its next visit, one
+   of the Pages Router at once, as with `revalidatePath` and `res.revalidate()`. The command ends when the worker
+   knows, so the next visit is new for sure.
 6. Limits, keys and the explanation of each result (CAC-5, CAC-6, OBS-2).
 
 To run on other platforms, such as Cloudflare Workers, is not a goal. "Other backends" means other stores for the

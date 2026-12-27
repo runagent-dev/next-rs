@@ -1,11 +1,13 @@
 // Apps that share their cache through Redis: with a handler of their own (CAC-4, two servers for each side), and
-// with the extra `redis` of next-rs (CAC-8). Next.js has nothing like that one, so there the tests say what is right.
+// with the extra `redis` of next-rs (CAC-8). And `next-rs purge` (CAC-9). Next.js has nothing like that one, so there the tests say what is right.
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, describe, test } from 'node:test';
-import { build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
+import { after, before, describe, test } from 'node:test';
+import { promisify } from 'node:util';
+import { binary, build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
 import { client, redis } from './redis.mjs';
 
 after(cleanup);
@@ -236,4 +238,67 @@ describe('the extra redis', { concurrency: 3 }, () => {
     // Nothing stays for ever when a build is gone.
     for (const key of keys) assert.ok((await reader.ttl(key)) > 0, key);
   });
+});
+
+describe('next-rs purge', { concurrency: 2 }, () => {
+  const purge = (server, ...args) => promisify(execFile)(binary, ['purge', ...args, '-c', join(server.folder, 'next-rs.toml')]);
+  const app = () => build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      mkdirSync(join(dir, 'app/blog/[slug]'), { recursive: true });
+      writeFileSync(join(dir, 'app/blog/[slug]/page.jsx'), "export const generateStaticParams = () => [{ slug: 'a' }, { slug: 'é' }];\nexport default async ({ params }) => {\n  await params;\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
+      writeFileSync(join(dir, 'pages/throws.jsx'), 'export const getStaticProps = () => {\n  if (process.env.THROWS) throw new Error("on purpose");\n  return { props: { made: Date.now() } };\n};\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n');
+    },
+  });
+
+  test('CAC-9 the next visit gets a new page, also of an app that sleeps', { skip }, async (t) => {
+    const apps = ['one', 'two'].map((name, i) => ({ name, build: join(copy(t, nextRs, dir, name), '.next-rs'), hosts: [name], env: i === 0 ? { THROWS: '1' } : {} }));
+    const server = await nextRsServe(apps);
+    const of = (host) => ({ host });
+    const ways = [
+      ['/', '--tag', 'posts'],
+      ['/', '--path', '/'],
+      ['/timed', '--path', '/timed/'],
+      ['/made', '--path', '/made'],
+      ['/blog/a', '--path', '/blog/a'],
+      ['/blog/%C3%A9', '--path', '/blog/é'],
+      ['/blog/a', '--path', '/blog/[slug]'],
+    ];
+    const other = await Promise.all(ways.map(([path]) => shown(server, path, of('two'))));
+    // Once while it sleeps, and then while its worker runs.
+    for (const [path, ...what] of [...ways, ...ways]) {
+      const old = await shown(server, path, of('one'));
+      await purge(server, 'one', ...what);
+      assert.notEqual(await shown(server, path, of('one')), old, what.join(' '));
+    }
+    assert.deepEqual(await Promise.all(ways.map(([path]) => shown(server, path, of('two')))), other, 'the other app');
+    // It says what does not work.
+    const old = await shown(server, '/throws', of('one'));
+    for (const [args, why] of [
+      [['none', '--tag', 'a'], /no app `none`/],
+      [['one', '--path', '/nope'], /no such page/],
+      [['one', '--path', 'nope'], /starts with a slash/],
+      [['one', '--path', '/api/made'], /API route/],
+      [['one', '--path', '/throws'], /answered 500/],
+    ]) await assert.rejects(purge(server, ...args), ({ code, stderr }) => code === 1 && why.test(stderr), args.join(' '));
+    assert.equal(await shown(server, '/throws', of('one')), old);
+  });
+
+  test('CAC-8 CAC-9 all servers with the same Redis hear of a purge', { skip }, async (t) => {
+    const store = await redis(t);
+    const servers = await Promise.all([1, 2].map((n) => nextRsServe([{ name: 'one', build: join(copy(t, nextRs, dir, n), '.next-rs'), hosts: ['app.test'] }], { defaults: { redis: `unix://${store.socket}` } })));
+    const [a, b] = servers;
+    for (const [path, ...what] of [['/', '--tag', 'posts'], ['/timed', '--path', '/timed'], ['/made', '--path', '/made']]) {
+      const old = await shown(b, path);
+      await purge(a, 'one', ...what);
+      const now = await shown(a, path);
+      assert.notEqual(now, old);
+      assert.equal(await changed(b, path, old, `${path}: the other server is still old`), now);
+    }
+  });
+
+  let dir;
+  before(async () => {
+    if (!skip) dir = await app();
+  }, { timeout: 120_000 });
 });

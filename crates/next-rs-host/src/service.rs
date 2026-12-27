@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use next_rs_image::{Checked, Params};
 use next_rs_protocol::{Kind, Manifest, Output, Prerender};
@@ -456,6 +457,70 @@ impl Service {
                 }
             })
         })
+    }
+
+    /// Makes a page of the Pages Router again. For one of the App Router gives the tags that make it old
+    /// (`revalidatePath` in `server/web/spec-extension/revalidate.ts`).
+    pub async fn purge(self: &Arc<Self>, path: &str) -> Result<Vec<String>, String> {
+        let base = &self.manifest.base_path;
+        let own = path.strip_prefix(base.as_str());
+        let own = own.filter(|own| own.is_empty() || own.starts_with('/'));
+        let own = own.unwrap_or(path).trim_end_matches('/');
+        let path = if own.is_empty() { "/" } else { own };
+        if !path.starts_with('/') {
+            return Err("a path starts with a slash".to_owned());
+        }
+        let nothing = || "the app has no such page".to_owned();
+        let kind_of = |output: &Output| match output {
+            Output::Function { kind, .. } | Output::Prerender { kind, .. } => Some(*kind),
+            _ => None,
+        };
+        // The name of a route stands for all of its pages. `[` can be a part of a path too.
+        let route = self.manifest.outputs.get(&format!("{base}{path}"));
+        if let Some(kind) = route.filter(|_| path.contains('[')).and_then(kind_of) {
+            return match kind {
+                Kind::AppPage => Ok(vec![format!("_N_T_{path}/page")]),
+                Kind::AppRoute => Ok(vec![format!("_N_T_{path}/route")]),
+                _ => Err(
+                    "a route of the Pages Router has no name for all of its pages. Name each page"
+                        .to_owned(),
+                ),
+            };
+        }
+        let request = self.ask_self(&Method::GET, &format!("{base}{path}"));
+        let mut request = request.map_err(|_| nothing())?;
+        let url = url_of(&request).ok_or_else(nothing)?;
+        let target = self.router.page(&url, request.headers()).target;
+        let output = target.and_then(|t| self.manifest.output(&t.pathname).map(|(_, o)| o));
+        match output.and_then(kind_of).ok_or_else(nothing)? {
+            Kind::AppPage | Kind::AppRoute => {
+                let mut tags = vec![format!("_N_T_{path}")];
+                if path == "/" {
+                    tags.push("_N_T_/index".to_owned());
+                }
+                return Ok(tags);
+            }
+            Kind::PagesApi => return Err("an API route has no pages".to_owned()),
+            Kind::Pages => {}
+        }
+        let id = self.manifest.preview_id.as_deref();
+        let id = id.and_then(|id| HeaderValue::from_str(id).ok());
+        let id = id.ok_or("the build has no ID for this. Build the app again")?;
+        request.headers_mut().insert(REVALIDATE, id);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+        let answer = self.answer(request, peer, Asker::Optimizer).await;
+        let answer = answer.map_err(|e| e.to_string())?;
+        // As `res.revalidate()`: a page that is gone is a success too.
+        let (status, cache) = (answer.status(), text(answer.headers(), "x-nextjs-cache"));
+        let is_new = cache == Some("REVALIDATED") || status.is_success();
+        // The new version is whole when its answer is.
+        let end = answer.into_body().collect().await;
+        if !is_new || end.is_err() {
+            return Err(format!(
+                "the app answered {status}, so the old page stays. Its log says why"
+            ));
+        }
+        Ok(vec![])
     }
 
     /// A request for an image of the app, with no header of the client: the result is for everybody. As in
@@ -1323,6 +1388,14 @@ pub fn for_worker(message: &serde_json::Value) -> Result<HeaderValue, Error> {
     let message = utf8_percent_encode(&message.to_string(), ESCAPE).to_string();
     Ok(HeaderValue::from_str(&message)?)
 }
+
+/// `encodeHeaderSafe` (`server/lib/encode-header-safe.ts`): how Next.js keeps a cache tag.
+pub fn header_safe(tag: &str) -> String {
+    percent_encoding::utf8_percent_encode(tag, &OUT_OF_CLASS).to_string()
+}
+
+/// Everything outside ASCII comes on top.
+const OUT_OF_CLASS: AsciiSet = CONTROLS.remove(b'\t');
 
 /// A path without its percent-encoding: Next.js uses both ways.
 pub fn readable(path: &str) -> std::borrow::Cow<'_, str> {

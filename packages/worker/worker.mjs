@@ -381,7 +381,10 @@ control.on('data', (chunk) => {
     const end = 4 + buffer.readUInt32BE(0);
     const message = JSON.parse(buffer.subarray(4, end).toString());
     buffer = buffer.subarray(end);
-    if (message.type === 'tags') addTags(message.tags, revalidated);
+    if (message.type === 'tags') {
+      addTags(message.tags, revalidated);
+      if (message.number) send({ type: 'tags.heard', number: message.number });
+    }
     // The server connects many times at once when it wakes us. The system lowers the number to its own limit.
     if (message.type === 'start') server.listen({ path: httpSocket, backlog: 4096 }, () => send({ type: 'ready' }));
     if (message.type === 'signal') onSignal(message.signal);

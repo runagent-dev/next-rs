@@ -9,7 +9,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use url::Url;
 
 use crate::conditions::{Sent, check_has, check_missing};
-use crate::destination::{self, Groups, Place, is_external};
+use crate::destination::{self, Address, Groups, Place, is_external};
 use crate::locale::Asked;
 use crate::{Compiled, Paused, Resolution, Router, Step, Target};
 
@@ -52,6 +52,9 @@ pub(crate) struct About {
     /// Middleware rewrote the query, and its answer to that wins.
     pub keeps_query: bool,
 }
+
+/// No earlier rewrite added a list.
+static NONE: BTreeSet<String> = BTreeSet::new();
 
 pub const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
 pub const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
@@ -144,6 +147,7 @@ fn only_cookies(headers: &HeaderMap) -> HeaderMap {
 fn match_route(
     rule: &Compiled,
     url: &Url,
+    earlier: &BTreeSet<String>,
     request: &Request<'_>,
     like_next_start: bool,
 ) -> Option<Matched> {
@@ -151,7 +155,11 @@ fn match_route(
         headers: request.headers,
         cookies: &request.about.cookies,
     };
-    let first = &request.about.first_query[..];
+    let address = Address {
+        url,
+        first: &request.about.first_query,
+        lists: earlier,
+    };
     let path = url.path();
     let groups = Groups::new(&rule.regex.find(path)?, path);
     let captures = check_has(&rule.has, url, sent)?;
@@ -204,7 +212,7 @@ fn match_route(
         own_query: fill(&own_query.join("&")),
         destination: to.map(|to| {
             if like_next_start && is_external(to) {
-                destination::external(to, &groups, &captures, (url, first), &lists)
+                destination::external(to, &groups, &captures, address, &lists)
             } else {
                 fill_in(to, place)
             }
@@ -219,7 +227,7 @@ fn match_route(
                 if is_location && like_next_start {
                     return (
                         k.clone(),
-                        destination::redirect(v, &groups, &captures, (url, first)),
+                        destination::redirect(v, &groups, &captures, address),
                     );
                 }
                 (fill(k), fill(v))
@@ -460,7 +468,9 @@ impl Router {
     fn apply_rules(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
             let seen = self.seen_by(rule, state);
-            let Some(matched) = match_route(rule, &seen, request, self.like_next_start) else {
+            let Some(matched) =
+                match_route(rule, &seen, &state.lists, request, self.like_next_start)
+            else {
                 continue;
             };
             set_headers(&mut state.headers, &matched, self.like_next_start);
@@ -534,6 +544,11 @@ impl Router {
         }
         let after = destination::apply(&state.url, to, self.like_next_start);
         let before = std::mem::replace(&mut state.url, after);
+        // A parameter that this rewrite sets is a list only when it says so.
+        let own = to.split_once('?').map_or("", |(_, query)| query);
+        for (name, _) in url::form_urlencoded::parse(own.as_bytes()) {
+            state.lists.remove(&*name);
+        }
         state.lists.extend(matched.lists.iter().cloned());
         state.is_rewritten = true;
         self.enter_rewrite(state, matched.kept_locale.as_deref());
@@ -557,7 +572,13 @@ impl Router {
     /// The `afterFiles` and `fallback` loops: each rewrite is followed by a look at the outputs.
     fn apply_rewrites(&self, rules: &[Compiled], state: &mut State, request: &Request<'_>) -> Flow {
         for rule in rules {
-            let Some(matched) = match_route(rule, &state.url, request, self.like_next_start) else {
+            let Some(matched) = match_route(
+                rule,
+                &state.url,
+                &state.lists,
+                request,
+                self.like_next_start,
+            ) else {
                 continue;
             };
             set_headers(&mut state.headers, &matched, self.like_next_start);
@@ -613,7 +634,7 @@ impl Router {
     ) -> impl Iterator<Item = Matched> + 'a {
         self.dynamic_routes
             .iter()
-            .filter_map(move |rule| match_route(rule, url, request, self.like_next_start))
+            .filter_map(move |rule| match_route(rule, url, &NONE, request, self.like_next_start))
     }
 
     /// `checkDynamicRoutes`, and the last look at dynamic routes in `resolveRoutes`.
@@ -662,7 +683,7 @@ impl Router {
                     lists: BTreeSet::new(),
                 });
             }
-            let matched = match_route(rule, url, request, true)?;
+            let matched = match_route(rule, url, &NONE, request, true)?;
             Some(target(url, &matched, route.to_owned()))
         })
     }
@@ -722,7 +743,9 @@ impl Router {
     /// Sets the target and the headers of `onMatch` rules (`applyOnMatchHeaders`).
     fn set_target(&self, resolution: &mut Resolution, target: Target, request: &Request<'_>) {
         for rule in &self.on_match {
-            if let Some(matched) = match_route(rule, &target.url, request, self.like_next_start) {
+            if let Some(matched) =
+                match_route(rule, &target.url, &NONE, request, self.like_next_start)
+            {
                 set_headers(&mut resolution.headers, &matched, self.like_next_start);
             }
         }

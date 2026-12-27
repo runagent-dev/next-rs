@@ -1,5 +1,6 @@
 // Rewrites to another server, of next.config and of middleware, against `next start`.
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -58,6 +59,21 @@ after(async () => {
 
 const text = { 'content-type': 'text/plain' };
 
+/** Addresses whose rule has parameters that are absent, and that are there. */
+const some = ['/x', '/x?a=1'];
+const rests = { 'vendor-one': some, 'vendor-dot': ['', '?a=1', ...some], top: [...some, '/x/y'] };
+for (const rule of ['vendor', 'vendor-in', 'inside', 'home', 'far', 'docs', 'docs-in', 'away', 'away-top']) rests[rule] = ['', '?a=1', ...some, '/x/y'];
+const absent = Object.entries(rests).flatMap(([rule, all]) => all.map((rest) => `/${rule}${rest}`));
+/** Addresses whose rule changes the query. */
+const queries = [
+  ...['store', 'shop', 'shop-own/acme', 'shop-all'].flatMap((rule) => ['', '?a=1', '?tenant=other', '/x', '/x/y?tenant=other'].map((rest) => `/${rule}/acme${rest}`)),
+  ...['', '?tag=', '?tag=one', '?tag=one&tag=two', '?tag=a%2Fb&x=1&tag=%241&tag=', '?tag=one&tag=one'].flatMap((query) => ['/search', '/search-in', '/search-as'].map((path) => path + query)),
+  // Reviewed difference: the `kept` of `/chain-in` alone (decision 0005).
+  '/chain', '/chain-list', ...['/chain', '/chain-in', '/chain-list'].flatMap((path) => ['/a', '/a/b', '/a/b?path=c&z=1'].map((rest) => path + rest)),
+  '/shop-two/end', '/shop-two/a/end', '/shop-two/a/b/end', '/shop-two/a/end/x', '/by-host', '/by-host?tenant=other', '/by-host/x', '/by-host-only', '/by-host-name', '/by-header', '/by-header/x',
+  ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
+];
+
 describe('rewrites to another server', { concurrency: 8 }, () => {
   test('RTE-6 the other server and the client see the same as with next start', { skip, concurrency: 8 }, async (t) => {
     const paths = [
@@ -86,10 +102,7 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
   });
 
   test('RTE-1 RTE-6 a parameter that is absent takes its slash with it', { skip, concurrency: 8 }, async (t) => {
-    const some = ['/x', '/x?a=1'];
-    const rests = { 'vendor-one': some, 'vendor-dot': ['', '?a=1', ...some], top: [...some, '/x/y'] };
-    for (const rule of ['vendor', 'vendor-in', 'inside', 'home', 'far', 'docs', 'docs-in', 'away', 'away-top']) rests[rule] = ['', '?a=1', ...some, '/x/y'];
-    const paths = Object.entries(rests).flatMap(([rule, all]) => all.map((rest) => `/${rule}${rest}`));
+    const paths = absent;
     // Reviewed difference: for `/home` it tells the client router of an empty path. That is `/`, and we say so.
     await compare(t, app, servers, paths.flatMap((path) => [['GET', path], ...(/^\/home($|\?)/.test(path) ? [] : [['GET', path, { rsc: '1' }]])]));
     assert.equal((await fetchRaw(servers[1], '/home', { headers: { rsc: '1' } })).headers['x-nextjs-rewritten-path'][0], '/');
@@ -100,14 +113,26 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
   });
 
   test('RTE-1 RTE-6 the query of a rewrite depends on the parameters that the request has', { skip, concurrency: 8 }, async (t) => {
-    const paths = [
-      ...['store', 'shop', 'shop-own/acme', 'shop-all'].flatMap((rule) => ['', '?a=1', '?tenant=other', '/x', '/x/y?tenant=other'].map((rest) => `/${rule}/acme${rest}`)),
-      '/shop-two/end', '/shop-two/a/end', '/shop-two/a/b/end', '/shop-two/a/end/x', '/by-host', '/by-host?tenant=other', '/by-host/x', '/by-host-only', '/by-host-name', '/by-header', '/by-header/x',
-      ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
-    ];
+    const paths = queries;
     const headers = { host: 'acme.test', 'x-tenant': 'acme' };
     await compare(t, app, servers, paths.flatMap((path) => [headers, { ...headers, rsc: '1' }, { ...headers, cookie: 'beta=yes' }].map((sent) => ['GET', path, sent])));
   });
+
+  for (const more of [{ LANGS: '1' }, { BASE: '/base', SLASH: '1' }, { LANGS: '1', BASE: '/base' }]) {
+    test(`RTE-1 RTE-6 the same rules with ${Object.keys(more)}`, { skip, concurrency: 8 }, async (t) => {
+      const own = { ...env, ...more };
+      const prepare = (dir) => {
+        mkdirSync(join(dir, 'pages/view'), { recursive: true });
+        writeFileSync(join(dir, 'pages/view/[[...path]].jsx'), 'export default ({ all }) => <p>{all}</p>;\nexport const getServerSideProps = ({ params, query, locale }) => ({ props: { all: JSON.stringify([params ?? null, query, locale]) } });');
+      };
+      const dir = await build('fixtures/apps/external', { env: own, ...(more.LANGS && { prepare }) });
+      const both = await Promise.all([nextStart(dir, { hostname, env: own }), nextRs(dir, { hostname, env: own })]);
+      const headers = { host: 'acme.test', 'x-tenant': 'acme' };
+      const slashed = (path) => path.replace(/(\?.*)?$/, (query) => `/${query}`).replace(/\/$|\/(?=\?)/, '/');
+      const at = (path) => ['', ...(more.LANGS ? ['/fr'] : [])].map((locale) => `${more.BASE ?? ''}${locale}${more.SLASH ? slashed(path) : path}`);
+      await compare(t, dir, both, [...absent, ...queries].flatMap(at).map((path) => ['GET', path, headers]));
+    });
+  }
 
   test('RTE-6 the client router hears of a rewrite of middleware only when the page is on this site', { skip, concurrency: 8 }, async (t) => {
     const far = { 'x-far': '1' };

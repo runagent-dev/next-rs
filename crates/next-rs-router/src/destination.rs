@@ -166,11 +166,39 @@ pub fn without_absent(
     };
     let kept = query.split('&').enumerate();
     let kept = kept.filter(|(i, pair)| *i < own_query || !is_absent(pair));
-    let kept: Vec<_> = kept.map(|(_, pair)| pair).collect();
+    // A condition gives all values of a parameter that the client repeats (`matchHas`).
+    let each = |(i, pair): (usize, &str)| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = value
+            .strip_prefix("%24")
+            .or_else(|| value.strip_prefix('$'));
+        let of = |n: usize| key.map(|key| format!("{key}.{n}"));
+        let of = |n: usize| of(n).filter(|key| i >= own_query && captures.contains_key(key));
+        let mut all: Vec<_> = (0..)
+            .map_while(of)
+            .map(|key| format!("{name}=${key}"))
+            .collect();
+        if all.is_empty() {
+            all.push(pair.to_owned());
+        }
+        all
+    };
+    let kept: Vec<_> = kept.flat_map(each).collect();
     if kept.is_empty() {
         return path.to_owned();
     }
     format!("{path}?{}", kept.join("&"))
+}
+
+/// The address that a rule applies to.
+#[derive(Clone, Copy)]
+pub struct Address<'a> {
+    /// The address after the rewrites so far.
+    pub url: &'a Url,
+    /// The query that the client sent.
+    pub first: &'a [(String, String)],
+    /// The parameters that an earlier rewrite added as lists (`:path*`).
+    pub lists: &'a BTreeSet<String>,
 }
 
 /// Where a redirect of next.config goes (`prepareDestination`, `stringifyQuery` and `url.format`, as
@@ -179,7 +207,7 @@ pub fn redirect(
     template: &str,
     groups: &Groups,
     captures: &Captures,
-    request: (&Url, &[(String, String)]),
+    request: Address<'_>,
 ) -> String {
     let change_path = without_repeated_slashes;
     prepare(template, groups, captures, request, &[], change_path)
@@ -191,7 +219,7 @@ pub fn external(
     template: &str,
     groups: &Groups,
     captures: &Captures,
-    request: (&Url, &[(String, String)]),
+    request: Address<'_>,
     lists: &[String],
 ) -> String {
     let change_path = str::to_owned;
@@ -202,7 +230,7 @@ fn prepare(
     template: &str,
     groups: &Groups,
     captures: &Captures,
-    request: (&Url, &[(String, String)]),
+    request: Address<'_>,
     lists: &[String],
     change_path: impl Fn(&str) -> String,
 ) -> String {
@@ -228,8 +256,19 @@ fn prepare(
     let hash = parts.next().filter(|h| !h.is_empty()).map(ascii);
 
     // The address after the rewrites so far, and the query that the client sent.
-    let (url, first) = request;
+    let Address {
+        url,
+        first,
+        lists: earlier,
+    } = request;
     let mut query = lists_of(url);
+    for (_, values) in query.iter_mut().filter(|(key, _)| earlier.contains(key)) {
+        *values = values
+            .iter()
+            .flat_map(|v| v.split('/'))
+            .map(str::to_owned)
+            .collect();
+    }
     let mut own_keys = BTreeSet::new();
     for (key, value) in form_urlencoded::parse(own.unwrap_or_default().as_bytes()) {
         let value = fill(&value, Place::Anywhere);
@@ -427,8 +466,13 @@ mod tests {
             let groups = Groups::new(&regex.find(url.path()).expect("match"), url.path());
             let captures = Captures::from([("v".to_owned(), captured.to_owned())]);
             let first: Vec<_> = url.query_pairs().into_owned().collect();
+            let address = Address {
+                url: &url,
+                first: &first,
+                lists: &BTreeSet::new(),
+            };
             assert_eq!(
-                redirect(to, &groups, &captures, (&url, &first)),
+                redirect(to, &groups, &captures, address),
                 location,
                 "{to} {request}"
             );

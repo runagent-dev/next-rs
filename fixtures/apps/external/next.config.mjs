@@ -3,7 +3,13 @@ const to = process.env.UPSTREAM;
 // The same server by a name that `clientParamParsingOrigins` does not have.
 const far = to?.replace('127.0.0.1', 'localhost');
 
+// With languages, only the pages folder has them, which the test adds.
+const page = process.env.LANGS === '1' ? '/view' : '/query';
+
 export default {
+  basePath: process.env.BASE,
+  trailingSlash: process.env.SLASH === '1',
+  i18n: process.env.LANGS === '1' ? { locales: ['en', 'fr'], defaultLocale: 'en', localeDetection: false } : undefined,
   headers: async () => [{ source: '/:path*', headers: [{ key: 'x-config', value: 'yes' }] }],
   redirects: async () => [
     { source: '/docs/:path*', destination: '/guide/:path*', permanent: false },
@@ -26,19 +32,30 @@ export default {
       { source: '/home/:path*', destination: '/:path*' },
       // The other parameters go into the query when the request has none of those in the path.
       { source: '/store/:tenant/:path*', destination: `${to}/catalog/:path*` },
-      { source: '/shop/:tenant/:path*', destination: '/query/:path*' },
-      { source: '/shop-own/:tenant/:kind/:path*', destination: '/query/:path*?tenant=own&z=1' },
-      { source: '/shop-all/:tenant/:path*', destination: '/query/:tenant/:path*' },
-      { source: '/shop-two/:list*/end/:path*', destination: '/query/:path*' },
-      { source: '/by-host/:path*', has: [{ type: 'host', value: '(?<tenant>.*)\\.test' }], destination: '/query/:path*' },
-      { source: '/by-host-only', has: [{ type: 'host', value: '(?<tenant>.*)\\.test' }], destination: '/query' },
-      { source: '/by-host-name', has: [{ type: 'host', value: 'acme.test' }], destination: '/query' },
-      { source: '/by-header/:path*', has: [{ type: 'header', key: 'x-tenant' }], destination: '/query/:path*' },
+      { source: '/shop/:tenant/:path*', destination: `${page}/:path*` },
+      { source: '/shop-own/:tenant/:kind/:path*', destination: `${page}/:path*?tenant=own&z=1` },
+      { source: '/shop-all/:tenant/:path*', destination: `${page}/:tenant/:path*` },
+      { source: '/shop-two/:list*/end/:path*', destination: `${page}/:path*` },
+      { source: '/by-host/:path*', has: [{ type: 'host', value: '(?<tenant>.*)\\.test' }], destination: `${page}/:path*` },
+      { source: '/by-host-only', has: [{ type: 'host', value: '(?<tenant>.*)\\.test' }], destination: `${page}` },
+      { source: '/by-host-name', has: [{ type: 'host', value: 'acme.test' }], destination: `${page}` },
+      { source: '/by-header/:path*', has: [{ type: 'header', key: 'x-tenant' }], destination: `${page}/:path*` },
       // Two rules with one source.
       { source: '/help/:path*', has: [{ type: 'cookie', key: 'beta', value: 'yes' }], destination: `${to}/support/:path*?mode=beta` },
       { source: '/help/:path*', destination: `${to}/docs` },
-      { source: '/learn/:path*', has: [{ type: 'cookie', key: 'beta', value: 'yes' }], destination: '/query?mode=beta' },
-      { source: '/learn/:path*', destination: '/query' },
+      { source: '/learn/:path*', has: [{ type: 'cookie', key: 'beta', value: 'yes' }], destination: `${page}?mode=beta` },
+      { source: '/learn/:path*', destination: `${page}` },
+      // A condition keeps all values of a parameter, also the empty ones.
+      { source: '/search', has: [{ type: 'query', key: 'tag' }], destination: `${to}/results` },
+      { source: '/search-in', has: [{ type: 'query', key: 'tag' }], destination: `${page}` },
+      { source: '/search-as', has: [{ type: 'query', key: 'tag', value: '(?<one>.*)' }], destination: `${page}?own=:one` },
+      // One rewrite after another.
+      { source: '/chain/:path*', destination: '/chain-next' },
+      { source: '/chain-next', destination: `${to}/chained` },
+      { source: '/chain-in/:path*', destination: '/chain-own?kept=:path*' },
+      { source: '/chain-own', destination: `${page}?path=own` },
+      { source: '/chain-list/:path*', destination: '/chain-last' },
+      { source: '/chain-last', destination: `${page}` },
       { source: '/hop', destination: '/far/hop?via=hop' },
       { source: '/far/:path*', destination: `${far}/app/:path*` },
       { source: '/nowhere', destination: 'http://127.0.0.1:9/' },

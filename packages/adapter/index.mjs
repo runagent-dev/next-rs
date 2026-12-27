@@ -163,6 +163,8 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     const [{ dest }] = convertRewrites([{ ...rule, destination: '/' }], ['nextInternalLocale']);
     const own = new Set(new URLSearchParams(rule.destination.split('?')[1]).keys());
     const pairs = (safeNames({ ...route, destination: dest }).destination.split('?')[1] ?? '').split('&').filter(Boolean);
+    // The locale is no parameter of the app.
+    own.add('nextInternalLocale');
     const more = pairs.filter((pair) => !own.has(namesOf([pair])[0]) && !groups.includes(/^[^=]*=(?:\$|%24)(\d+)$/.exec(pair)?.[1]));
     if (more.length === 0) return undefined;
     return { groups, query: more.join('&'), added: namesOf(more), lists: namesOf(more).filter(isList) };

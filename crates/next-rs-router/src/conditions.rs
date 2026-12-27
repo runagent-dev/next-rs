@@ -10,6 +10,8 @@ use url::Url;
 
 use crate::{Condition, ConditionKind};
 
+/// By name. A repeated query parameter that a condition without a value found has its last value under its name,
+/// and all of them as `<name>.0`, `<name>.1` and so on: no name has a point.
 pub type Captures = BTreeMap<String, String>;
 
 pub struct Compiled {
@@ -82,6 +84,7 @@ impl Compiled {
             }
             return Some(captures);
         }
+        let mut all = vec![];
         let last = match self.actual(url, sent) {
             Actual::One(value) if !value.is_empty() => value,
             Actual::Many(values) if self.every_value => {
@@ -94,11 +97,18 @@ impl Compiled {
                 };
                 return holds.then(Captures::new);
             }
-            Actual::Many(mut values) => values.pop()?,
+            Actual::Many(values) => {
+                let last = values.last()?.clone();
+                all = values;
+                last
+            }
             _ => return None,
         };
         let Some(pattern) = self.condition.value.as_deref().filter(|v| !v.is_empty()) else {
-            return Some(Captures::from([(key, last)]));
+            let all = all.into_iter().enumerate();
+            let mut captures: Captures = all.map(|(i, v)| (format!("{key}.{i}"), v)).collect();
+            captures.insert(key, last);
+            return Some(captures);
         };
         let m = self.regexes.as_ref()?.0.find(&last)?;
         let mut captures: Captures = m

@@ -186,6 +186,19 @@ describe('middleware', { concurrency: 4 }, () => {
     }
   });
 
+  test('RTE-6 data outside of the base path is not found, also with files on another host', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, "assetPrefix: 'https://cdn.test', basePath: '/base'") });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
+    for (const server of servers) {
+      for (const page of ['legacy', 'old/1']) {
+        // Reviewed difference: the 404 of `next start` is `{}`, and ours is the page for it.
+        assert.equal((await fetchRaw(server, `/_next/data/${buildId}/${page}.json`, { headers: as('nothing') })).status, 404);
+      }
+    }
+    await compare(t, app, servers, ['guard', 'nothing'].flatMap((name) => ['legacy', 'old/1'].map((page) => ['GET', `/base/_next/data/BUILD/${page}.json`, as(name)])));
+  });
+
   test('RTE-6 middleware of an app without a pages folder equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/app-only', { prepare: (dir) => cpSync(join(root, 'fixtures/apps/middleware/proxy.js'), join(dir, 'proxy.js')) });
     const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);

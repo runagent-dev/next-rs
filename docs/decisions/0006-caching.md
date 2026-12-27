@@ -9,8 +9,8 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
    version while it is new. What the worker makes later still comes from the worker.
 3. The app's own `cacheHandler` and `cacheHandlers`, tested with Redis (CAC-4). Done: they run in the worker, as they
    are, and the build brings their packages.
-4. The extra `redis`: a shared cache in Redis from one line in the config, without a `cacheHandler` in the app.
-   When Redis is down, the app works without it. Each app and each build has keys of its own.
+4. The extra `redis`: a shared cache in Redis from one line in the config, without a `cacheHandler` in the app
+   (CAC-8). Done, see below.
 5. `next-rs purge <app> --tag/--path`, to refresh pages without code in the app.
 6. Limits, keys and the explanation of each result (CAC-5, CAC-6, OBS-2).
 
@@ -31,8 +31,35 @@ To send those from Rust too, the worker has to say when a version is whole.
 A `cacheHandler` has all pages, so Rust sends none of them itself: only the handler knows what another server did.
 
 `cacheHandlers` have only the values of `'use cache'`. A static page that shows such a value stays old on every server
-except the one that ran `revalidateTag`, under `next start` too (`shared-cache.test.mjs`). The extra `redis` has to
-tell all servers.
+except the one that ran `revalidateTag`, under `next start` too (`shared-cache.test.mjs`). The extra `redis` tells
+all servers.
+
+## The extra `redis`
+
+`redis = "redis://…"` in `next-rs.toml`, for all apps or for one, or `NEXT_RS_REDIS` in the environment of the server.
+The address is the switch: `extras = "all"` has none, so it does not turn this on. An app with a `cacheHandler` of its
+own keeps that one.
+
+- **The server has the connection, not the app.** The app never sees the address or its password (SEC-1), and an app
+  that sleeps still hears what other servers revalidate. Each worker asks over a socket that is only for its own app.
+- **The caches of Next.js stay in front.** The worker puts ours at `@next/cache-handlers`, the place that Next.js has
+  for a host. They use `FileSystemCache` and the default handler of `'use cache'`, and ask Redis only for what they do
+  not have or what another server changed. Every change goes to all servers, so a hit in memory costs nothing more.
+- **The newest version wins,** on every server, also when two of them make a page at the same time.
+- **Tags and replaced pages stay in Redis,** for servers that start later. If Redis loses them, because it is full or
+  empty after a restart, the servers that run put them back.
+- **Redis can go away.** One request waits up to a second for a Redis that hangs; the others do not wait until it is
+  back. Each server then works alone. What the app revalidates meanwhile reaches the others when Redis is back.
+- **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
+  have to run the same build: build once and copy it. Keys that nobody uses end after 30 days.
+
+Limits: another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
+(NTP), as with every shared cache of Next.js: its entries and its tags have the times of the machines that made them.
+It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
+is not shared.
+
+The build notes when it was made. Without that, a copy of the build with new file times would count as newer than what
+other servers revalidated before the copy.
 
 ## Revalidated tags are on disk
 
@@ -50,7 +77,8 @@ This is the extra `keep-revalidations`. Without it, the server forgets the tags 
 ## What we add is off by default
 
 The default is the behavior of Next.js. Each feature on top of it has a name in `extras`, for all apps or for one, and
-`extras = "all"` turns all of them on, also those of later versions. A command that somebody runs by hand, such as
+`extras = "all"` turns all of them on, also those of later versions. One that needs a value, such as `redis`, has a
+setting of its own instead. A command that somebody runs by hand, such as
 `next-rs purge`, needs no switch. Decided by the owner of the project on 2026-12-27, also for `keep-revalidations`,
 which CAC-3 had for everybody.
 

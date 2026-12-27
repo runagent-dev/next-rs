@@ -122,3 +122,137 @@ export async function runMiddleware(require, projectDir, manifest, { req, res, u
   const others = [...headers].filter(([name]) => name !== 'set-cookie');
   return { status, headers: [...others, ...cookies.map((cookie) => ['set-cookie', cookie])], body, inferred: result.rewriteLocaleWasInferred === true };
 }
+
+/** As `unstable_cache` and pages without a timer have no end. The server has the same limit. */
+const MONTH = 30 * 24 * 60 * 60;
+
+/**
+ * Shares the caches of Next.js with other servers (CAC-8). Its own ones stay in front: they answer for everything that
+ * no other server changed since. An app with a `cacheHandler` of its own does not get here: that one wins.
+ *
+ * `@next/cache-handlers` is where a host can put them (`IncrementalCache` in server/lib/incremental-cache/index.ts,
+ * `initializeCacheHandlers` in server/use-cache/handlers.ts).
+ */
+export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
+  const FileSystemCache = require('next/dist/server/lib/incremental-cache/file-system-cache.js').default;
+  const { areTagsExpired } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js');
+  const { createDefaultCacheHandler } = require('next/dist/server/lib/cache-handlers/default.js');
+  const { streamFromBuffer, streamToBuffer } = require('next/dist/server/stream-utils/node-web-streams-helper.js');
+  /** The entries in our memory that are the newest of all servers. */
+  let pages = new WeakSet();
+  const values = new Set();
+  /** Grows with each message that something changed. An answer from before it may be old. */
+  let changes = 0;
+  const store = open((key) => {
+    changes++;
+    if (key === undefined) {
+      pages = new WeakSet();
+      values.clear();
+    } else if (key.startsWith('value:')) values.delete(key);
+    else {
+      const entry = FileSystemCache.memoryCache?.get(key.slice(key.indexOf(':') + 1));
+      if (entry) pages.delete(entry);
+    }
+  });
+
+  /** Whether an entry of another server is too old to show, as `FileSystemCache.get` sees it. */
+  const isExpired = ({ value, lastModified }, ctx) => {
+    const tags = value?.kind === 'FETCH' ? [...(ctx.tags ?? []), ...(ctx.softTags ?? [])] : value?.headers?.['x-next-cache-tags']?.split(',') ?? [];
+    return areTagsExpired(tags, lastModified);
+  };
+
+  class FetchCache {
+    #local;
+    constructor(ctx) {
+      // A page of the build has no time but that of its file, and that can be when somebody copied the build.
+      const stat = async (file) => ({ mtime: new Date(Math.min((await ctx.fs.stat(file)).mtime.getTime(), builtAt)) });
+      this.#local = new FileSystemCache({ ...ctx, fs: { ...ctx.fs, stat } });
+    }
+    resetRequestCache() {
+      this.#local.resetRequestCache();
+    }
+    revalidateTag(...args) {
+      return this.#local.revalidateTag(...args);
+    }
+    async get(key, ctx) {
+      const local = await this.#local.get(key, ctx);
+      if (local && pages.has(local)) return local;
+      const before = changes;
+      const { status, replaced, value: remote } = await store.get(`${ctx.kind === 'FETCH' ? 'fetch' : 'page'}:${key}`, local?.lastModified ?? 0);
+      if (remote && !isExpired(remote, ctx)) {
+        FileSystemCache.memoryCache?.set(key, remote);
+        if (changes === before) pages.add(remote);
+        return remote;
+      }
+      // Another server made a newer version, which is lost.
+      if (!local || local.lastModified < replaced) return null;
+      if (status === 0 && changes === before) pages.add(local);
+      return local;
+    }
+    async set(key, data, ctx) {
+      const before = changes;
+      await this.#local.set(key, data, ctx);
+      const entry = FileSystemCache.memoryCache?.get(key);
+      const own = entry?.value === data ? entry : undefined;
+      const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
+      const lastModified = own?.lastModified ?? Date.now();
+      const isNewest = await store.put(`${ctx.fetchCache ? 'fetch' : 'page'}:${key}`, lastModified, cacheControl?.expire ?? MONTH, { lastModified, cacheControl, value: data });
+      if (own && isNewest && changes === before) pages.add(own);
+    }
+  }
+
+  const local = createDefaultCacheHandler(maxMemoryCacheSize);
+  const know = (key) => {
+    // The names of values that nobody asks for any more. To forget all costs one question for each.
+    if (values.size > 50_000) values.clear();
+    values.add(key);
+  };
+  const DefaultCache = {
+    async get(key) {
+      const name = `value:${key}`;
+      const own = await local.get(key);
+      if (own && values.has(name)) return own;
+      const before = changes;
+      const { status, value: remote } = await store.get(name, own?.timestamp ?? 0);
+      if (!remote) {
+        if (own && status === 0 && changes === before) know(name);
+        return own;
+      }
+      const { bytes, ...entry } = remote.value;
+      const copy = () => Promise.resolve({ ...entry, value: streamFromBuffer(bytes) });
+      // The handler of Next.js knows what is too old, but it may have no memory, or not enough.
+      const judge = createDefaultCacheHandler(Number.MAX_SAFE_INTEGER);
+      await judge.set(key, copy());
+      const found = await judge.get(key);
+      if (!found) return own;
+      await local.set(key, copy());
+      if (changes === before) know(name);
+      return found;
+    },
+    async set(key, pending) {
+      const before = changes;
+      const both = pending.then((entry) => {
+        const [mine, other] = entry.value.tee();
+        return { mine: { ...entry, value: mine }, other: { ...entry, value: other } };
+      });
+      // At once: whoever asks for the key now waits for it.
+      const saved = local.set(key, both.then(({ mine }) => mine));
+      try {
+        const { value, ...entry } = (await both).other;
+        const bytes = await streamToBuffer(value);
+        await saved;
+        // It is made again for each request.
+        if (entry.expire === 0) return;
+        const isNewest = await store.put(`value:${key}`, entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } });
+        if (isNewest && changes === before) know(`value:${key}`);
+      } catch {
+        // The function failed, and Next.js says so. There is nothing to share.
+        await saved;
+      }
+    },
+    refreshTags: () => local.refreshTags(),
+    getExpiration: (tags) => local.getExpiration(tags),
+    updateTags: (tags, durations) => local.updateTags(tags, durations),
+  };
+  globalThis[Symbol.for('@next/cache-handlers')] = { FetchCache, DefaultCache };
+}

@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +16,9 @@ export async function redis(t) {
   let child;
   const server = {
     socket,
+    /** It keeps its connections and says nothing any more, until `resume`. */
+    pause: () => child.kill('SIGSTOP'),
+    resume: () => child.kill('SIGCONT'),
     async start() {
       child = spawn(program, ['--port', '0', '--unixsocket', socket, '--save', '', '--appendonly', 'no', '--dir', folder], { stdio: 'ignore' });
       for (const end = Date.now() + 20_000; !existsSync(socket); await new Promise((resolve) => setTimeout(resolve, 20))) {
@@ -34,4 +38,15 @@ export async function redis(t) {
   });
   await server.start();
   return server;
+}
+
+/** A connection to look into it. */
+export async function client(t, { socket }) {
+  const { createClient } = createRequire(join(root, 'compat/oracle/package.json'))('redis');
+  const own = createClient({ socket: { path: socket } });
+  // The Redis of the test can end before it.
+  own.on('error', () => {});
+  await own.connect();
+  t.after(() => own.destroy());
+  return own;
 }

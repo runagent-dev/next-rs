@@ -1,0 +1,809 @@
+//! The extra `redis` (CAC-8): the servers of an app share its cache, without code in the app
+//! (docs/decisions/0006-caching.md).
+//!
+//! Only this process talks to Redis, so the app never sees its address (SEC-1). A worker asks over a socket
+//! of its own, and the memory of each worker comes first: it asks only for what it does not know, or what
+//! another server changed meanwhile. Whoever changes something tells everybody.
+//!
+//! Without Redis each server works alone, as under `next start`. What it revalidates meanwhile reaches the
+//! others when Redis is back.
+//!
+//! In Redis, everything of one build starts with `next-rs:<app>:<hash of the build>:`
+//!
+//! - `<sha-256>`: a page or a value: a hash with `at`, its time, and `value`;
+//! - `news`: a hash with each revalidated tag and each page of the build that has a newer version. For the
+//!   servers that start later. It is also the name of the channel that tells the others.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use next_rs_protocol::control::Tag;
+use next_rs_supervisor::log;
+use redis::aio::MultiplexedConnection;
+use redis::{
+    AsyncConnectionConfig, Client, IntoConnectionInfo as _, ProtocolVersion, PushInfo, PushKind,
+    RedisError, Script, Value,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+
+use crate::service::readable;
+
+/// A request waits this long for Redis, once: then we go on without it until it answers again.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How long a new connection can take, with all that we ask first.
+const CONNECT: Duration = Duration::from_secs(5);
+/// How often we look whether Redis is still there. A connection can end without a word.
+const LOOK: Duration = Duration::from_secs(5);
+const AGAIN: Duration = Duration::from_secs(1);
+/// Nobody deletes the keys of a build that is gone. In seconds.
+const MOST_AGE: u32 = 30 * 24 * 60 * 60;
+/// The longest message of a worker.
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// How many questions of one worker wait for Redis at a time.
+const MOST_QUESTIONS: usize = 64;
+
+/// The address of a Redis, or of what speaks its language, such as Valkey.
+#[derive(Clone)]
+pub struct Redis(Client);
+
+/// Without the address, which can have a password (SEC-1).
+impl std::fmt::Debug for Redis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Redis")
+    }
+}
+
+impl std::str::FromStr for Redis {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        // Without the text and without the error, which can have a part of it (SEC-1).
+        let error = "expected the address of a Redis, such as redis://127.0.0.1:6379, rediss://user:password@host or unix:///run/redis.sock";
+        let info = text.into_connection_info().map_err(|_| error)?;
+        // It can tell us something while we ask for something else, on one connection.
+        let settings = info.redis_settings().clone();
+        let settings = settings.set_protocol(ProtocolVersion::RESP3);
+        let client = Client::open(info.set_redis_settings(settings));
+        client.map(Self).map_err(|_| error)
+    }
+}
+
+/// Something that all servers of the app have to know.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct News {
+    /// Milliseconds since 1970. The newest wins.
+    at: f64,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum What {
+    /// The app revalidated it.
+    Tag(Tag),
+    /// A page that the build made has a newer version. As Next.js calls it: `/index`.
+    Page(String),
+}
+
+impl What {
+    /// Its name in `news`.
+    fn field(&self) -> String {
+        match self {
+            Self::Tag(tag) => format!("tag:{}", tag.tag),
+            Self::Page(path) => format!("page:{path}"),
+        }
+    }
+}
+
+/// What goes through the channel.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Message {
+    News(News),
+    /// A worker put something new under this key.
+    Entry {
+        /// Which worker. It knows that itself.
+        by: String,
+        key: String,
+    },
+}
+
+/// What a worker must not take from its own memory any more, without a look here.
+#[derive(Clone)]
+enum Forget {
+    Key { by: String, key: String },
+    All,
+}
+
+/// Keeps what is newer, and tells the others. Two servers can make the same page at the same time, and then
+/// all have to end with the same one.
+static PUT: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        "local at = redis.call('HGET', KEYS[1], 'at')
+        if at and tonumber(at) >= tonumber(ARGV[1]) then return 0 end
+        redis.call('HSET', KEYS[1], 'at', ARGV[1], 'value', ARGV[2])
+        redis.call('EXPIRE', KEYS[1], ARGV[3])
+        redis.call('PUBLISH', KEYS[2], ARGV[4])
+        return 1",
+    )
+});
+
+static TELL: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        "local known = redis.call('HGET', KEYS[1], ARGV[1])
+        if known and cjson.decode(known).at >= tonumber(ARGV[2]) then return 0 end
+        redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+        redis.call('EXPIRE', KEYS[1], ARGV[4])
+        redis.call('PUBLISH', KEYS[1], ARGV[5])
+        return 1",
+    )
+});
+
+/// The newest news of each name, and those that Redis does not have yet.
+#[derive(Default)]
+struct Known {
+    all: HashMap<String, News>,
+    unsent: BTreeMap<String, News>,
+}
+
+pub struct Shared {
+    client: Client,
+    /// What every key of this build starts with.
+    prefix: String,
+    /// `None` while Redis does not answer.
+    link: watch::Sender<Option<MultiplexedConnection>>,
+    /// Somebody waited for an answer in vain.
+    doubt: Notify,
+    known: Mutex<Known>,
+    has_news: Notify,
+    /// Whether the first try to connect is over, however it ended.
+    tried: watch::Sender<bool>,
+    forget: broadcast::Sender<Forget>,
+    /// Different for each run of a server.
+    id: String,
+    workers: AtomicU64,
+}
+
+fn now() -> f64 {
+    let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    time.unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+impl Shared {
+    /// # Errors
+    ///
+    /// Returns an error when the manifest of the build cannot be read.
+    pub fn new(Redis(client): Redis, name: &str, build: &Path) -> io::Result<Self> {
+        // It has the time of the build and the hashes of its pages, so each build has another one.
+        let manifest = std::fs::read(build.join("next-rs-manifest.json"))?;
+        let hash = hex(&Sha256::digest(manifest)[..16]);
+        let random = tempfile::Builder::new().rand_bytes(16).tempfile()?;
+        Ok(Self {
+            client,
+            prefix: format!("next-rs:{name}:{hash}:"),
+            link: watch::Sender::new(None),
+            doubt: Notify::new(),
+            known: Mutex::default(),
+            has_news: Notify::new(),
+            tried: watch::Sender::new(false),
+            forget: broadcast::Sender::new(1024),
+            id: random
+                .path()
+                .file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
+            workers: AtomicU64::new(0),
+        })
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn news_key(&self) -> String {
+        format!("{}news", self.prefix)
+    }
+
+    /// Tells all servers that the app revalidated a tag here.
+    pub fn tell_tag(&self, tag: &Tag) {
+        self.tell(What::Tag(tag.clone()), now());
+    }
+
+    fn tell(&self, what: What, at: f64) {
+        let field = what.field();
+        let mut known = self.known();
+        // The clock can go back, and one millisecond can have two of them. The last one is right.
+        let at = match known.all.get(&field) {
+            Some(last) if last.at >= at && matches!(what, What::Tag(_)) => last.at + 0.01,
+            Some(last) if last.at >= at => return,
+            _ => at,
+        };
+        let news = News { at, what };
+        known.all.insert(field.clone(), news.clone());
+        known.unsent.insert(field, news);
+        drop(known);
+        self.has_news.notify_one();
+    }
+
+    /// Waits until the news of the others are here, or until it is clear that they do not come now.
+    pub async fn ready(&self) {
+        // An error is impossible: we have the sender.
+        let _ = self.tried.subscribe().wait_for(|tried| *tried).await;
+    }
+
+    /// Waits a moment until the others know what happened here last.
+    pub async fn finish(&self) {
+        let all_sent = async {
+            while !self.known().unsent.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        if self.link.borrow().is_some() {
+            let _ = timeout(PATIENCE, all_sent).await;
+        }
+    }
+
+    /// Stays connected to Redis. `heard` gets what other servers did.
+    pub async fn run(self: Arc<Self>, heard: impl Fn(&What) + Send) {
+        let mut is_told = false;
+        loop {
+            let (sender, mut pushes) = mpsc::unbounded_channel();
+            let error = match timeout(CONNECT, self.connect(sender, &heard)).await {
+                Ok(Ok(connection)) => {
+                    self.tried.send_replace(true);
+                    if std::mem::take(&mut is_told) {
+                        log::info(format_args!("Redis works again"));
+                    }
+                    self.stay(connection, &mut pushes, &heard).await
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "no answer".to_owned(),
+            };
+            self.link.send_replace(None);
+            self.tried.send_replace(true);
+            if !is_told {
+                is_told = true;
+                log::error(format_args!(
+                    "Redis does not work, so the cache is not shared until it does: {error}"
+                ));
+            }
+            sleep(AGAIN).await;
+        }
+    }
+
+    async fn connect(
+        &self,
+        pushes: mpsc::UnboundedSender<PushInfo>,
+        heard: &(impl Fn(&What) + Send),
+    ) -> Result<MultiplexedConnection, RedisError> {
+        let config = AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(PATIENCE))
+            // Of everything but the questions of workers, which do not wait as long.
+            .set_response_timeout(Some(CONNECT))
+            .set_push_sender(pushes);
+        let client = &self.client;
+        let mut connection = client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await?;
+        // First this one: what comes meanwhile is in one of them or in both.
+        connection.subscribe(self.news_key()).await?;
+        let mut all = redis::cmd("HGETALL");
+        all.arg(self.news_key());
+        let all: HashMap<String, Vec<u8>> = all.query_async(&mut connection).await?;
+        for news in all.values() {
+            if let Ok(news) = serde_json::from_slice(news) {
+                self.hear(news, heard);
+            }
+        }
+        // What others made while we did not listen. An error means that there is no worker.
+        let _ = self.forget.send(Forget::All);
+        self.send_news(&mut connection).await?;
+        self.link.send_replace(Some(connection.clone()));
+        Ok(connection)
+    }
+
+    /// Until the connection ends. Gives the reason.
+    async fn stay(
+        &self,
+        mut connection: MultiplexedConnection,
+        pushes: &mut mpsc::UnboundedReceiver<PushInfo>,
+        heard: &(impl Fn(&What) + Send),
+    ) -> String {
+        let mut looks = interval(LOOK);
+        looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let result = tokio::select! {
+                push = pushes.recv() => match push {
+                    Some(PushInfo { kind: PushKind::Message, data }) => {
+                        self.receive(&data, heard);
+                        Ok(())
+                    }
+                    Some(PushInfo { kind: PushKind::Disconnection, .. }) | None => {
+                        return "the connection ended".to_owned();
+                    }
+                    Some(_) => Ok(()),
+                },
+                () = self.has_news.notified() => self.send_news(&mut connection).await,
+                () = self.doubt.notified() => self.look(&mut connection).await,
+                _ = looks.tick() => self.look(&mut connection).await,
+            };
+            if let Err(error) = result {
+                return error.to_string();
+            }
+        }
+    }
+
+    /// Asks Redis for a sign of life, and keeps the news there as long as somebody needs them.
+    async fn look(&self, connection: &mut MultiplexedConnection) -> Result<(), RedisError> {
+        let mut keep = redis::cmd("EXPIRE");
+        keep.arg(self.news_key()).arg(MOST_AGE);
+        let is_there: bool = keep.query_async(connection).await?;
+        if !is_there {
+            // A Redis that is full can throw them away, and one that started again is empty.
+            let mut known = self.known();
+            known.unsent = known.all.clone().into_iter().collect();
+        }
+        self.send_news(connection).await?;
+        self.link.send_if_modified(|link| {
+            let is_back = link.is_none();
+            link.get_or_insert_with(|| connection.clone());
+            is_back
+        });
+        Ok(())
+    }
+
+    async fn send_news(&self, connection: &mut MultiplexedConnection) -> Result<(), RedisError> {
+        loop {
+            let next = self
+                .known()
+                .unsent
+                .first_key_value()
+                .map(|(f, n)| (f.clone(), n.clone()));
+            let Some((field, news)) = next else {
+                return Ok(());
+            };
+            let mut tell = TELL.key(self.news_key());
+            tell.arg(&field).arg(news.at).arg(json(&news)).arg(MOST_AGE);
+            tell.arg(json(&Message::News(news.clone())));
+            let _: bool = tell.invoke_async(connection).await?;
+            let mut known = self.known();
+            // Unless there is a newer one already.
+            if known.unsent.get(&field) == Some(&news) {
+                known.unsent.remove(&field);
+            }
+        }
+    }
+
+    fn receive(&self, data: &[Value], heard: &impl Fn(&What)) {
+        let [_, Value::BulkString(text)] = data else {
+            return;
+        };
+        match serde_json::from_slice(text) {
+            Ok(Message::News(news)) => self.hear(news, heard),
+            // An error means that there is no worker.
+            Ok(Message::Entry { by, key }) => drop(self.forget.send(Forget::Key { by, key })),
+            // Of a later version, for example.
+            Err(_) => {}
+        }
+    }
+
+    fn hear(&self, news: News, heard: &impl Fn(&What)) {
+        let field = news.what.field();
+        let mut known = self.known();
+        // Also our own.
+        if known.all.get(&field).is_some_and(|own| own.at >= news.at) {
+            return;
+        }
+        known.unsent.remove(&field);
+        let what = news.what.clone();
+        known.all.insert(field, news);
+        drop(known);
+        heard(&what);
+    }
+
+    /// Answers one worker at a time, until the task is dropped. `pages` has the pages of the build.
+    pub fn serve(
+        self: &Arc<Self>,
+        listener: UnixListener,
+        pages: &Arc<HashMap<String, String>>,
+    ) -> JoinHandle<()> {
+        let (shared, pages) = (Arc::clone(self), Arc::clone(pages));
+        tokio::spawn(log::of(log::app(), async move {
+            // Dropped with this task, and then they end too.
+            let mut workers = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (shared, pages) = (Arc::clone(&shared), Arc::clone(&pages));
+                let number = shared.workers.fetch_add(1, Ordering::Relaxed);
+                let by = format!("{}-{number}", shared.id);
+                workers.spawn(log::of(log::app(), async move {
+                    let worker = Asker { shared, by, pages };
+                    if let Err(error) = Arc::new(worker).answer_all(stream).await {
+                        log::error(format_args!("the worker's cache socket: {error}"));
+                    }
+                }));
+            }
+        }))
+    }
+}
+
+/// How an answer to a worker begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Nothing newer is there. Or: what the worker sent is not the newest.
+    No = 0,
+    Yes = 1,
+    /// Nobody knows.
+    NoRedis = 2,
+    /// Not an answer: a key to forget, or all of them without one.
+    Forget = 3,
+}
+
+/// One worker. Each frame has its length and a number in front, both with 4 bytes. `packages/worker/store.mjs`
+/// is the other side.
+struct Asker {
+    shared: Arc<Shared>,
+    by: String,
+    pages: Arc<HashMap<String, String>>,
+}
+
+impl Asker {
+    async fn answer_all(self: Arc<Self>, stream: UnixStream) -> io::Result<()> {
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut forget = self.shared.forget.subscribe();
+        let (answers, mut ready) = mpsc::channel::<Vec<u8>>(MOST_QUESTIONS);
+        let slots = Arc::new(Semaphore::new(MOST_QUESTIONS));
+        let mut questions = JoinSet::new();
+        // Both end with this future, however it ends.
+        let write = async {
+            loop {
+                let frame = tokio::select! {
+                    Some(answer) = ready.recv() => answer,
+                    change = forget.recv() => match change {
+                        Ok(Forget::Key { by, .. }) if by == self.by => continue,
+                        Ok(Forget::Key { key, .. }) => frame(0, Status::Forget, 0.0, key.as_bytes()),
+                        // Too many to follow.
+                        Ok(Forget::All) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            frame(0, Status::Forget, 0.0, b"")
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return io::Result::Ok(()),
+                    },
+                };
+                writer.write_all(&frame).await?;
+            }
+        };
+        let read = async {
+            while let Some((number, body)) = read_frame(&mut reader).await? {
+                let slot = Arc::clone(&slots).acquire_owned().await;
+                let (asker, answers) = (Arc::clone(&self), answers.clone());
+                questions.spawn(async move {
+                    let (status, replaced, value) = asker.answer(&body).await;
+                    drop(body);
+                    // An error means that the worker is gone.
+                    let _ = answers.send(frame(number, status, replaced, &value)).await;
+                    drop(slot);
+                });
+                while questions.try_join_next().is_some() {}
+            }
+            Ok(())
+        };
+        tokio::select! {
+            result = read => result,
+            result = write => match result {
+                // The worker ended.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                result => result,
+            },
+        }
+    }
+
+    /// Gives how the answer begins, when the page got a newer version than that of the build, and the value.
+    async fn answer(&self, question: &[u8]) -> (Status, f64, Vec<u8>) {
+        match Question::read(question) {
+            Some(Question::Get { key, than }) => {
+                let replaced = path_of(key).map_or(0.0, |path| {
+                    let known = self.shared.known();
+                    let news = known.all.get(&What::Page(path.to_owned()).field());
+                    news.map_or(0.0, |news| news.at)
+                });
+                let (status, value) = self.get(key, than).await;
+                (status, replaced, value)
+            }
+            Some(Question::Put {
+                key,
+                at,
+                age,
+                value,
+            }) => {
+                let status = self.put(key, at, age, value).await;
+                // Also when it is not in Redis: the others must not show that of the build any more.
+                let path = path_of(key);
+                if let Some(path) = path.filter(|p| self.pages.contains_key(&*readable(p))) {
+                    self.shared.tell(What::Page(path.to_owned()), at);
+                }
+                (status, 0.0, vec![])
+            }
+            None => (Status::NoRedis, 0.0, vec![]),
+        }
+    }
+
+    fn key(&self, key: &str) -> String {
+        // A worker chooses it, with any length.
+        format!("{}{}", self.shared.prefix, hex(&Sha256::digest(key)))
+    }
+
+    /// Runs `ask` with the connection. `None` when Redis does not answer in time: then nobody else waits for it
+    /// until it does.
+    async fn ask<T>(
+        &self,
+        ask: impl AsyncFnOnce(&mut MultiplexedConnection) -> Result<T, RedisError>,
+    ) -> Option<T> {
+        let mut connection = self.shared.link.borrow().clone()?;
+        if let Ok(Ok(answer)) = timeout(PATIENCE, ask(&mut connection)).await {
+            return Some(answer);
+        }
+        self.shared.link.send_replace(None);
+        self.shared.doubt.notify_one();
+        None
+    }
+
+    async fn get(&self, key: &str, than: f64) -> (Status, Vec<u8>) {
+        let key = self.key(key);
+        let answer = self.ask(async |connection| {
+            // The time first: most of the time the worker has the same version.
+            let mut at = redis::cmd("HGET");
+            let at: Option<f64> = at.arg(&key).arg("at").query_async(connection).await?;
+            if at.is_none_or(|at| at <= than) {
+                return Ok(None);
+            }
+            let mut value = redis::cmd("HGET");
+            let value = value.arg(&key).arg("value").query_async(connection);
+            value.await
+        });
+        match answer.await {
+            Some(Some(value)) => (Status::Yes, value),
+            Some(None) => (Status::No, vec![]),
+            None => (Status::NoRedis, vec![]),
+        }
+    }
+
+    async fn put(&self, key: &str, at: f64, age: u32, value: &[u8]) -> Status {
+        let message = json(&Message::Entry {
+            by: self.by.clone(),
+            key: key.to_owned(),
+        });
+        let mut put = PUT.key(self.key(key));
+        put.key(self.shared.news_key()).arg(at).arg(value);
+        put.arg(age.clamp(1, MOST_AGE)).arg(message);
+        let answer = self.ask(async |connection| put.invoke_async(connection).await);
+        match answer.await {
+            Some(true) => Status::Yes,
+            Some(false) => Status::No,
+            None => Status::NoRedis,
+        }
+    }
+}
+
+/// The path of a page in its key: `page:/route-cache/<kind>/<hash>/$/index` (`getRouteCacheKey` in
+/// `server/lib/route-cache-key.ts`).
+fn path_of(key: &str) -> Option<&str> {
+    let (_, path) = key.strip_prefix("page:")?.split_once("/$/")?;
+    // With its slash.
+    key.get(key.len() - path.len() - 1..)
+}
+
+/// What a worker asks. The numbers are big-endian.
+#[derive(Debug, PartialEq)]
+enum Question<'a> {
+    /// 0, the time as `f64`, the key: the value, if it is newer.
+    Get { key: &'a str, than: f64 },
+    /// 1, the time as `f64`, the seconds until nobody needs it any more as `u32`, the length of the key as `u32`,
+    /// the key, the value.
+    Put {
+        key: &'a str,
+        at: f64,
+        age: u32,
+        value: &'a [u8],
+    },
+}
+
+impl<'a> Question<'a> {
+    fn read(body: &'a [u8]) -> Option<Self> {
+        let (kind, rest) = body.split_first()?;
+        let (time, rest) = rest.split_first_chunk()?;
+        let time = Some(f64::from_be_bytes(*time)).filter(|time| time.is_finite())?;
+        if *kind == 0 {
+            let key = std::str::from_utf8(rest).ok()?;
+            return Some(Self::Get { key, than: time });
+        }
+        let (age, rest) = rest.split_first_chunk()?;
+        let (length, rest) = rest.split_first_chunk()?;
+        let (key, value) = rest.split_at_checked(u32::from_be_bytes(*length) as usize)?;
+        Some(Self::Put {
+            key: std::str::from_utf8(key).ok()?,
+            at: time,
+            age: u32::from_be_bytes(*age),
+            value,
+        })
+    }
+}
+
+async fn read_frame(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> io::Result<Option<(u32, Vec<u8>)>> {
+    let length = match reader.read_u32().await {
+        Ok(length) => length as usize,
+        // The worker ended.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if length > MAX_FRAME {
+        return Err(io::Error::other(format!("a message of {length} bytes")));
+    }
+    let number = reader.read_u32().await?;
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await?;
+    Ok(Some((number, body)))
+}
+
+/// The length of what follows the number, the number, how the answer begins, the time, the value.
+fn frame(number: u32, status: Status, replaced: f64, value: &[u8]) -> Vec<u8> {
+    // Redis has no value of more than 512 MB.
+    let length = u32::try_from(value.len() + 9).unwrap_or(u32::MAX);
+    let mut frame = Vec::with_capacity(value.len() + 17);
+    frame.extend(length.to_be_bytes());
+    frame.extend(number.to_be_bytes());
+    frame.push(status as u8);
+    frame.extend(replaced.to_be_bytes());
+    frame.extend(value);
+    frame
+}
+
+fn json<T: Serialize>(value: &T) -> String {
+    // Only a map with other keys than texts, or an own `Serialize`, can fail.
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(name: &str) -> What {
+        What::Tag(Tag {
+            tag: name.to_owned(),
+            stale: None,
+            expired: Some(1.0),
+        })
+    }
+
+    fn shared(build: &Path, name: &str) -> Shared {
+        let redis = "redis://127.0.0.1:1".parse().expect("an address");
+        Shared::new(redis, name, build).expect("a build")
+    }
+
+    #[test]
+    fn cac_8_sec_1_an_error_does_not_show_the_address() {
+        for bad in [
+            "",
+            "my-secret",
+            "http://my-secret@host",
+            "redis://:my-secret@host:x",
+        ] {
+            let error = bad.parse::<Redis>().expect_err(bad);
+            assert!(!error.contains("my-secret"), "{error}");
+        }
+        let redis: Redis = "redis://:my-secret@host".parse().expect("an address");
+        assert!(!format!("{redis:?}").contains("my-secret"));
+    }
+
+    #[tokio::test]
+    async fn cac_8_an_address_with_tls_speaks_tls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let first = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            stream.read_u8().await.expect("a byte")
+        });
+        let redis: Redis = format!("rediss://127.0.0.1:{port}")
+            .parse()
+            .expect("an address");
+        let config = AsyncConnectionConfig::new().set_connection_timeout(Some(PATIENCE));
+        let connection = redis
+            .0
+            .get_multiplexed_async_connection_with_config(&config);
+        assert!(connection.await.is_err());
+        // The first byte of a TLS handshake. A password must not go out without it.
+        assert_eq!(first.await.expect("no panic"), 0x16);
+    }
+
+    #[test]
+    fn cac_8_each_app_and_each_build_has_its_own_keys() {
+        let (one, two) = (tempfile::tempdir(), tempfile::tempdir());
+        let (one, two) = (one.expect("a folder"), two.expect("a folder"));
+        for (folder, text) in [(&one, "1"), (&two, "2")] {
+            std::fs::write(folder.path().join("next-rs-manifest.json"), text).expect("writes");
+        }
+        let prefix = |folder: &tempfile::TempDir, name| shared(folder.path(), name).prefix;
+        let first = prefix(&one, "shop");
+        assert_eq!(first, prefix(&one, "shop"));
+        assert_ne!(first, prefix(&two, "shop"));
+        assert_ne!(first, prefix(&one, "blog"));
+    }
+
+    #[test]
+    fn cac_8_the_newest_news_win() {
+        let build = tempfile::tempdir().expect("a folder");
+        std::fs::write(build.path().join("next-rs-manifest.json"), "{}").expect("writes");
+        let shared = shared(build.path(), "");
+        let heard = Mutex::new(vec![]);
+        let hear = |at, what| {
+            let note = |what: &What| heard.lock().expect("a list").push(what.field());
+            shared.hear(News { at, what }, &note);
+        };
+        hear(5.0, tag("a"));
+        hear(4.0, tag("a"));
+        hear(5.0, tag("a"));
+        hear(5.0, What::Page("a".to_owned()));
+        hear(6.0, tag("a"));
+        assert_eq!(*heard.lock().expect("a list"), ["tag:a", "page:a", "tag:a"]);
+        // Our own ones come last, whatever our clock says. Those of the others do not go out again.
+        shared.tell(tag("a"), 1.0);
+        let known = shared.known();
+        assert!(known.all["tag:a"].at > 6.0);
+        assert_eq!(known.unsent.keys().collect::<Vec<_>>(), ["tag:a"]);
+    }
+
+    #[test]
+    fn cac_8_the_path_of_a_page() {
+        let of = |path: &str| format!("page:/route-cache/PAGES/0a/${path}");
+        assert_eq!(path_of(&of("/index")), Some("/index"));
+        assert_eq!(path_of(&of("/a/$/b")), Some("/a/$/b"));
+        assert_eq!(path_of("fetch:0a"), None);
+        assert_eq!(path_of("value:/$/a"), None);
+    }
+
+    #[test]
+    fn cac_8_a_question_that_is_cut_is_not_read() {
+        let mut put = vec![1];
+        put.extend(7f64.to_be_bytes());
+        put.extend(60u32.to_be_bytes());
+        put.extend(3u32.to_be_bytes());
+        put.extend(b"keyvalue");
+        let expected = Question::Put {
+            key: "key",
+            at: 7.0,
+            age: 60,
+            value: b"value",
+        };
+        assert_eq!(Question::read(&put), Some(expected));
+        for length in 0..20 {
+            assert_eq!(Question::read(&put[..length]), None, "{length}");
+        }
+    }
+}

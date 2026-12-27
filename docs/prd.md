@@ -199,7 +199,7 @@ P0 is needed by the end of Phase 2, P1 by 1.0, and P2 comes later. R marks resea
 | CAC-5 | P1 | Build cache keys from the manifest’s allowed query and headers | Personalized responses never reach another user |
 | CAC-6 | P1 | Limit disk and memory cache size | Eviction keeps both under the configured limits |
 | CAC-7 | P1 | Provide `/_next/image` in Rust | Image tests pass and only configured sources are fetched |
-| CAC-8 | P1 | Extra `redis`: share the cache of an app through Redis without code in the app | Two servers show the same page after a revalidation; without Redis the app still answers; two apps never share a key |
+| CAC-8 | P1 | Extra: with `redis` in the config, the servers of an app share its cache through Redis without code in the app | Two servers show the same page after a revalidation; without Redis the app still answers; two apps never share a key |
 | CAC-9 | P1 | `next-rs purge` refreshes a path or a tag of a running app | The next visit gets a new page |
 
 ### Multi-app lifecycle

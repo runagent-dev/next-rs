@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use next_rs_host::Redis;
 use serde::Deserialize;
 
 use crate::extras::Extras;
@@ -61,6 +62,22 @@ impl TryFrom<String> for Mebibytes {
     }
 }
 
+/// Where apps share their cache. An empty text is nowhere, for one app of many.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RedisAddress(pub Option<Redis>);
+
+impl TryFrom<String> for RedisAddress {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, &'static str> {
+        if text.is_empty() {
+            return Ok(Self(None));
+        }
+        text.parse().map(|redis| Self(Some(redis)))
+    }
+}
+
 fn split_unit<T: std::str::FromStr>(text: &str) -> (Option<T>, &str) {
     let digits = text.find(|c: char| !c.is_ascii_digit());
     let (number, unit) = text.split_at(digits.unwrap_or(text.len()));
@@ -107,6 +124,7 @@ struct Defaults {
     max_heap: Option<Mebibytes>,
     queue_limit: Option<NonZeroUsize>,
     extras: Option<Extras>,
+    redis: Option<RedisAddress>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +143,7 @@ struct AppTable {
     max_heap: Option<Mebibytes>,
     queue_limit: Option<NonZeroUsize>,
     extras: Option<Extras>,
+    redis: Option<RedisAddress>,
 }
 
 /// The whole file, checked and with the defaults in each app.
@@ -151,6 +170,8 @@ pub struct App {
     pub max_heap: u32,
     pub queue_limit: usize,
     pub extras: Extras,
+    /// `None` when the file does not say it.
+    pub redis: Option<RedisAddress>,
 }
 
 /// Reads the file. Its relative paths start at its own folder.
@@ -164,7 +185,7 @@ pub fn load(file: &Path) -> Result<Config, String> {
 }
 
 /// What an error can name.
-const SETTINGS: [&str; 19] = [
+const SETTINGS: [&str; 20] = [
     "server",
     "defaults",
     "apps",
@@ -184,6 +205,7 @@ const SETTINGS: [&str; 19] = [
     "max_heap",
     "queue_limit",
     "extras",
+    "redis",
 ];
 
 /// Without the text of the line, which can be a secret (SEC-1). Of that, only the name of a setting.
@@ -287,6 +309,7 @@ fn check(app: AppTable, defaults: &Defaults, folder: &Path) -> Result<App, Strin
             .or(defaults.queue_limit)
             .map_or(256, usize::from),
         extras: app.extras.or(defaults.extras).unwrap_or_default(),
+        redis: app.redis.or_else(|| defaults.redis.clone()),
         name: app.name,
     })
 }
@@ -397,6 +420,38 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn cac_8_an_app_selects_its_redis_and_has_none_by_default() {
+        let app =
+            |own: &str| format!("[[apps]]\nname = 'a'\nbuild = 'a'\nhosts = ['a.test']\n{own}");
+        // Whether the file says something, and whether that is an address.
+        let redis = |text: &str| {
+            let config = parse(text, Path::new("/"))?;
+            Ok(config.apps[0]
+                .redis
+                .as_ref()
+                .map(|address| address.0.is_some()))
+        };
+        let all = "[defaults]\nredis = 'redis://10.0.0.1'\n";
+        assert_eq!(redis(&app("")), Ok(None));
+        assert_eq!(
+            redis(&app("redis = 'rediss://u:p@host:7/1'")),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            redis(&app("redis = 'unix:///run/redis.sock'")),
+            Ok(Some(true))
+        );
+        assert_eq!(redis(&format!("{all}{}", app(""))), Ok(Some(true)));
+        assert_eq!(
+            redis(&format!("{all}{}", app("redis = ''"))),
+            Ok(Some(false))
+        );
+        let error: String = redis(&app("redis = 'hunter2'")).expect_err("not an address");
+        assert!(error.starts_with("line 5: `redis`: expected"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]

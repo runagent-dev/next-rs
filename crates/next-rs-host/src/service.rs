@@ -1015,8 +1015,21 @@ impl Service {
     /// The time of a page is over: the worker answers, and may write to its files. So from now on none of them
     /// is the build's, also when it looks new again.
     fn expire(&self, name: &str, page: &Prerender) {
+        self.give_up(self.pages_of(name).into_iter().chain([page]));
+    }
+
+    /// Another server made a newer version of a page. The worker knows where to get it.
+    pub fn replaced(&self, name: &str) {
+        let not_found = match &self.manifest.not_found {
+            Output::Prerender { page, .. } if self.error_pages.contains(name) => page.as_ref(),
+            _ => None,
+        };
+        self.give_up(self.pages_of(name).into_iter().chain(not_found));
+    }
+
+    fn give_up<'a>(&self, pages: impl Iterator<Item = &'a Prerender>) {
         let mut files = self.lock();
-        for page in self.pages_of(name).into_iter().chain([page]) {
+        for page in pages {
             // `replace` says itself what comes after it.
             if !matches!(files.get(&page.file), Some(Version::Held(..))) {
                 files.insert(page.file.clone(), Version::Newer);
@@ -1309,6 +1322,35 @@ fn locale_of(request: &Request<RequestBody>) -> Option<&str> {
 pub fn for_worker(message: &serde_json::Value) -> Result<HeaderValue, Error> {
     let message = utf8_percent_encode(&message.to_string(), ESCAPE).to_string();
     Ok(HeaderValue::from_str(&message)?)
+}
+
+/// A path without its percent-encoding: Next.js uses both ways.
+pub fn readable(path: &str) -> std::borrow::Cow<'_, str> {
+    percent_encoding::percent_decode_str(path).decode_utf8_lossy()
+}
+
+/// The names of the pages that the build made, by the path that Next.js has in the key of its cache
+/// (`normalizePagePath` in `shared/lib/page-path/normalize-page-path.ts`).
+pub fn pages(manifest: &Manifest) -> HashMap<String, String> {
+    let base = &manifest.base_path;
+    let data = format!("{base}/_next/data/");
+    let made = manifest.outputs.iter().filter(|(name, output)| {
+        !name.starts_with(&data) && matches!(output, Output::Prerender { page: Some(_), .. })
+    });
+    let names = made.map(|(name, _)| name.clone());
+    let not_found = format!("{base}/_not-found");
+    names
+        .chain([not_found])
+        .map(|name| {
+            let path = name.strip_prefix(base).unwrap_or(&name);
+            let path = match path {
+                "" | "/" => "/index".to_owned(),
+                path if path == "/index" || path.starts_with("/index/") => format!("/index{path}"),
+                path => path.to_owned(),
+            };
+            (readable(&path).into_owned(), name)
+        })
+        .collect()
 }
 
 /// The cache tags of the pages that the build made.

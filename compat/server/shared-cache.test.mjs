@@ -1,26 +1,29 @@
-// Apps that share their cache through Redis, with a handler of their own (CAC-4). Two servers for each side.
+// Apps that share their cache through Redis: with a handler of their own (CAC-4, two servers for each side), and
+// with the extra `redis` of next-rs (CAC-8). Next.js has nothing like that one, so there the tests say what is right.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
-import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
-import { redis } from './redis.mjs';
+import { build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
+import { client, redis } from './redis.mjs';
 
 after(cleanup);
 
-/** Two servers with builds of their own, as on two machines, and one Redis. */
+/** A build of its own, as on another machine. With `times: false` its files are as new as the copy. */
+function copy(t, start, app, name, { times = true } = {}) {
+  // Only our build, and far from the packages of the app: it has to bring those of the handler.
+  const other = start === nextRs ? mkdtempSync(join(tmpdir(), 'next-rs-test-')) : `${app}-${name}`;
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  const [from, to] = start === nextRs ? [join(app, '.next-rs'), join(other, '.next-rs')] : [app, other];
+  cpSync(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: times });
+  return other;
+}
+
+/** Two servers and one Redis. */
 async function two(t, start, app) {
   const { socket } = await redis(t);
-  const copies = [1, 2].map((n) => {
-    // Only our build, and far from the packages of the app: it has to bring those of the handler.
-    const other = start === nextRs ? mkdtempSync(join(tmpdir(), 'next-rs-test-')) : `${app}-${n}`;
-    t.after(() => rmSync(other, { recursive: true, force: true }));
-    const [from, to] = start === nextRs ? [join(app, '.next-rs'), join(other, '.next-rs')] : [app, other];
-    cpSync(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
-    return other;
-  });
-  return Promise.all(copies.map((dir) => start(dir, { env: { REDIS_SOCKET: socket } })));
+  return Promise.all([1, 2].map((n) => start(copy(t, start, app, n), { env: { REDIS_SOCKET: socket } })));
 }
 
 /** What a page shows: `page=1 posts=2`. */
@@ -86,5 +89,151 @@ describe('a cache in Redis', { concurrency: 2 }, () => {
       await changed(a, '/', old, start.name);
       assert.equal(await shown(b, '/'), old, start.name);
     }
+  });
+});
+
+/** The app without a handler, with a page that only `res.revalidate()` changes. */
+const plain = (config) => ({
+  prepare(dir) {
+    writeFileSync(join(dir, 'next.config.mjs'), `export default ${JSON.stringify(config)};\n`);
+    mkdirSync(join(dir, 'pages/api'), { recursive: true });
+    writeFileSync(join(dir, 'pages/made.jsx'), 'export const getStaticProps = () => ({ props: { made: Date.now() } });\nexport default ({ made }) => <p>{`page=${made};`}</p>;\n');
+    writeFileSync(join(dir, 'pages/api/made.js'), "export default async (req, res) => {\n  await res.revalidate('/made');\n  res.end('done');\n};\n");
+    if (!config.cacheComponents) return;
+    rmSync(join(dir, 'app/timed'), { recursive: true });
+    writeFileSync(join(dir, 'app/posts.js'), "import { cacheTag } from 'next/cache';\n\nexport async function posts() {\n  'use cache';\n  cacheTag('posts');\n  return Date.now();\n}\n");
+    writeFileSync(join(dir, 'app/page.jsx'), "import { posts } from './posts';\nexport default async () => <p>{`posts=${await posts()};`}</p>;\n");
+  },
+});
+const withRedis = ({ socket }) => ({ env: { NEXT_RS_REDIS: `unix://${socket}` } });
+const refreshMade = async (server) => assert.equal((await fetchRaw(server, '/api/made')).status, 200);
+
+/** Each path with what refreshes it. */
+const ways = (paths) => [['/', 'tag=posts'], ['/data', 'tag=posts'], ['/timed', 'path=/timed'], ['/made']]
+  .filter(([path]) => paths.includes(path))
+  .map(([path, query]) => [path, (server) => (query ? refresh(server, query) : refreshMade(server))]);
+
+describe('the extra redis', { concurrency: 3 }, () => {
+  for (const [name, config, paths] of [
+    ['pages and data', {}, ['/', '/data', '/timed', '/made']],
+    ['pages and data without memory', { cacheMaxMemorySize: 0 }, ['/', '/data', '/timed', '/made']],
+    ["the values of 'use cache'", { cacheComponents: true }, ['/', '/data', '/made']],
+  ]) {
+    test(`CAC-8 two servers show the same after a revalidation: ${name}`, { skip }, async (t) => {
+      const app = await build('fixtures/apps/cache-redis', plain(config));
+      const store = await redis(t);
+      const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+      const now = {};
+      for (const [path, renew] of ways(paths)) {
+        let last = await shown(a, path);
+        assert.equal(await shown(b, path), last, `${path}: not shared`);
+        for (const [from, to] of [[a, b], [b, a], [b, a]]) {
+          await renew(from);
+          // Its own visitors see it at once, as under `next start`.
+          const own = await shown(from, path);
+          assert.notEqual(own, last, `${path}: the server itself is still old`);
+          last = await changed(to, path, last, `${path}: the other server is still old`);
+          assert.equal(last, own, `${path}: two versions`);
+        }
+        now[path] = last;
+      }
+      // A server that starts later, on a machine where the files of the build look newer than all of this.
+      const c = await nextRs(copy(t, nextRs, app, 3, { times: false }), withRedis(store));
+      for (const path of paths) assert.equal(await shown(c, path), await shown(a, path), `${path}: a new server is old`);
+      assert.doesNotMatch(a.log + b.log + c.log, /error|redis/i);
+    });
+  }
+
+  test('CAC-8 without Redis the app still answers, and the servers agree when it is back', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+    const old = {};
+    for (const [path] of ways(['/', '/data', '/timed', '/made'])) old[path] = await shown(b, path);
+    await store.stop();
+    // One that starts now does not wait for it.
+    const c = await nextRs(copy(t, nextRs, app, 3), withRedis(store));
+    for (const [path, renew] of ways(['/', '/data', '/timed', '/made'])) {
+      await renew(a);
+      await changed(a, path, old[path], `${path}: old on the server that made it again`);
+      for (const server of [b, c]) await shown(server, path);
+    }
+    for (const { log } of [a, b, c]) assert.equal(log.match(/Redis/g)?.length, 1, log);
+    // It comes back empty.
+    await store.start();
+    for (const path of ['/', '/data', '/timed', '/made']) for (const server of [b, c]) await changed(server, path, old[path], `${path}: did not hear of it`);
+    // And from now on they share again.
+    await refresh(c, 'tag=posts');
+    const last = await shown(c, '/');
+    for (const server of [a, b]) {
+      for (const end = Date.now() + 10_000; (await shown(server, '/')) !== last; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'does not share again');
+    }
+  });
+
+  test('CAC-8 nobody waits for a Redis that hangs, except the first ones', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+    const old = await shown(b, '/');
+    await shown(a, '/data');
+    store.pause();
+    const begin = Date.now();
+    // Each of them has something to ask and to share.
+    for (let i = 0; i < 20; i++) await refresh(a, 'tag=posts').then(() => shown(a, '/'));
+    // One second for each question would be more than 20.
+    assert.ok(Date.now() - begin < 20_000, `${Date.now() - begin} ms`);
+    assert.equal(await shown(b, '/'), old);
+    store.resume();
+    await changed(b, '/', old, 'did not hear of it');
+  });
+
+  test('CAC-8 what a full Redis throws away is made again, and no old page comes back', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const a = await nextRs(copy(t, nextRs, app, 1), withRedis(store));
+    const paths = ['/', '/made'];
+    const old = await Promise.all(paths.map((path) => shown(a, path)));
+    await refresh(a, 'tag=posts');
+    await refreshMade(a);
+    await shown(a, '/');
+    const own = await client(t, store);
+    await own.flushAll();
+    for (const end = Date.now() + 30_000; (await own.keys('*:news')).length === 0; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, 'the news are gone');
+    const b = await nextRs(copy(t, nextRs, app, 2, { times: false }), withRedis(store));
+    for (const [i, path] of paths.entries()) {
+      const now = await shown(b, path);
+      assert.notEqual(now, old[i], `${path}: that of the build`);
+      for (const end = Date.now() + 10_000; (await shown(a, path)) !== now; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, `${path}: two versions`);
+    }
+  });
+
+  test('CAC-8 SEC-1 two apps and two builds never share a key, and no app sees the address', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({}).prepare(dir);
+        writeFileSync(join(dir, 'pages/api/env.js'), 'export default (req, res) => res.json([process.env, process.argv]);\n');
+      },
+    });
+    const store = await redis(t);
+    const apps = ['one', 'two'].map((name) => ({ name, build: join(copy(t, nextRs, app, name), '.next-rs'), hosts: [name] }));
+    const server = await nextRsServe(apps, { defaults: { redis: `unix://${store.socket}` } });
+    const of = (host) => ({ host });
+    const old = await shown(server, '/', of('two'));
+    assert.equal((await fetchRaw(server, '/api/refresh?tag=posts', { method: 'POST', headers: of('one') })).status, 200);
+    assert.notEqual(await shown(server, '/', of('one')), old);
+    assert.equal(await shown(server, '/', of('two')), old);
+    for (const { name } of apps) {
+      const { status, body } = await fetchRaw(server, '/api/env', { headers: of(name) });
+      assert.equal(status, 200);
+      assert.doesNotMatch(body, /redis\.sock/);
+    }
+    // The other one has something of its own there too.
+    assert.equal((await fetchRaw(server, '/api/refresh?path=/timed', { method: 'POST', headers: of('two') })).status, 200);
+    const reader = await client(t, store);
+    const keys = await reader.keys('*');
+    const owners = new Set(keys.map((key) => key.split(':').slice(0, 3).join(':')));
+    assert.equal(owners.size, 2, keys.join('\n'));
+    // Nothing stays for ever when a build is gone.
+    for (const key of keys) assert.ok((await reader.ttl(key)) > 0, key);
   });
 });

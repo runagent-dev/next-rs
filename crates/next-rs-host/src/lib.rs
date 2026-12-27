@@ -22,6 +22,8 @@ mod remote;
 mod rsc;
 mod server;
 mod service;
+mod shared;
 
 pub use forwarded::{BadNetwork, Network};
 pub use server::{App, Options, serve};
+pub use shared::Redis;

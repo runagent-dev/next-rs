@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use next_rs_host::{App, Network, Options, serve};
+use next_rs_host::{App, Network, Options, Redis, serve};
 use next_rs_supervisor::{Config, Heap, Sleep, log};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -36,7 +36,21 @@ files and prerendered pages need no JavaScript; the first other request starts t
                            10.0.0.0/8. Repeat it for more. Default: believe nobody
   --extras <names>         what Next.js does not do, with commas between them, or all. Default: none
                            keep-revalidations: a page that the app revalidated does not come back
-                           old when the server restarts before the next visit";
+                           old when the server restarts before the next visit
+
+With an address in $NEXT_RS_REDIS, such as redis://user:password@host:6379, rediss:// for TLS or
+unix:///run/redis.sock, the servers that run the same build share its cache there, without code in the
+app. When Redis is down, each server works alone. An app with a cacheHandler of its own keeps that one.";
+
+/// The address of the shared cache. Not an option: everybody on the machine can see those.
+pub fn redis_from_environment() -> Result<Option<Redis>, String> {
+    let address = std::env::var("NEXT_RS_REDIS").unwrap_or_default();
+    if address.is_empty() {
+        return Ok(None);
+    }
+    let redis = address.parse();
+    redis.map(Some).map_err(|e| format!("NEXT_RS_REDIS: {e}"))
+}
 
 struct Args {
     build: PathBuf,
@@ -208,6 +222,7 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         .collect();
     let app = App {
         build,
+        redis: redis_from_environment()?,
         hosts: None,
         worker,
     };
@@ -262,6 +277,7 @@ pub fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -
         env: vec![],
         start_timeout: Duration::from_secs(30),
         keep_revalidations: false,
+        store: None,
         manual_signals: std::env::var_os("NEXT_MANUAL_SIG_HANDLE").is_some_and(|v| !v.is_empty()),
     }
 }

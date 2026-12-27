@@ -11,14 +11,16 @@ use http::{Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use next_rs_protocol::Manifest;
 use next_rs_router::Router;
-use next_rs_supervisor::{Supervisor, log};
+use next_rs_supervisor::{Origin, Supervisor, log};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::body::Body;
 use crate::proxy::Proxy;
 use crate::server::{App, Options};
 use crate::service::{self, Revalidated, Service, Settings, closing, plain};
+use crate::shared::{Shared, What};
 
 /// One app, with everything that is only its own.
 pub struct Site {
@@ -27,6 +29,8 @@ pub struct Site {
     service: Arc<Service>,
     pub supervisor: Arc<Supervisor>,
     pub requests: AtomicU64,
+    /// The cache that the app has together with other servers.
+    shared: Option<(Arc<Shared>, AbortOnDropHandle<()>)>,
 }
 
 /// An IPv6 address needs brackets in a URL (`formatHostname`).
@@ -68,16 +72,34 @@ impl Site {
         let name = Arc::clone(&worker.name);
         worker.env.extend(own_address(&options.hostname, own_port));
         let revalidated = Revalidated::default();
-        let supervisor = {
+        // An app can revalidate any number of names. Only those of our pages mean something here.
+        let known = service::tags(&manifest);
+        let note = {
             let revalidated = Arc::clone(&revalidated);
-            // An app can revalidate any number of names. Only those of our pages mean something here.
-            let known = service::tags(&manifest);
-            Arc::new(Supervisor::new(worker, move |tag| {
+            Arc::new(move |tag: &str| {
                 if known.contains(tag) {
                     revalidated
                         .write()
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(tag.to_owned());
+                }
+            })
+        };
+        let pages = Arc::new(service::pages(&manifest));
+        let shared = app
+            .redis
+            .map(|redis| Shared::new(redis, &name, &app.build).map(Arc::new))
+            .transpose()?;
+        worker.store = shared.as_ref().map(|shared| {
+            let (shared, pages) = (Arc::clone(shared), Arc::clone(&pages));
+            Box::new(move |listener| shared.serve(listener, &pages)) as next_rs_supervisor::Store
+        });
+        let supervisor = {
+            let (note, shared) = (Arc::clone(&note), shared.clone());
+            Arc::new(Supervisor::new(worker, move |tag, origin| {
+                note(&tag.tag);
+                if let Some(shared) = shared.as_ref().filter(|_| origin == Origin::Worker) {
+                    shared.tell_tag(tag);
                 }
             })?)
         };
@@ -92,11 +114,29 @@ impl Site {
         };
         let proxy = Proxy::new(Arc::clone(&supervisor));
         let service = Service::new(manifest, router, proxy, revalidated, settings);
+        let service = Arc::new(service);
+        let shared = shared.map(|shared| {
+            let (service, supervisor) = (Arc::clone(&service), Arc::clone(&supervisor));
+            let heard = move |what: &What| match what {
+                What::Tag(tag) => {
+                    supervisor.hear(tag);
+                    note(&tag.tag);
+                }
+                What::Page(path) => {
+                    if let Some(name) = pages.get(&*service::readable(path)) {
+                        service.replaced(name);
+                    }
+                }
+            };
+            let run = log::of(Arc::clone(&name), Arc::clone(&shared).run(heard));
+            (shared, AbortOnDropHandle::new(tokio::spawn(run)))
+        });
         Ok(Self {
             name,
             hosts: app.hosts,
-            service: Arc::new(service),
+            service,
             supervisor,
+            shared,
             requests: AtomicU64::new(0),
         })
     }
@@ -125,8 +165,12 @@ impl Apps {
         Self { all, by_host }
     }
 
-    /// Starts the apps that are always on.
-    pub fn wake(&self) {
+    /// Waits for what other servers did with these apps, unless their Redis does not answer. Then starts the
+    /// apps that are always on.
+    pub async fn start(&self) {
+        for (shared, _) in self.all.iter().filter_map(|site| site.shared.as_ref()) {
+            shared.ready().await;
+        }
         for site in &self.all {
             site.supervisor.wake();
         }
@@ -173,6 +217,10 @@ impl Apps {
             if site.hosts.is_none() {
                 code = own;
             }
+        }
+        // What the apps revalidated last is for the other servers too.
+        for (shared, _) in self.all.iter().filter_map(|site| site.shared.as_ref()) {
+            shared.finish().await;
         }
         code
     }

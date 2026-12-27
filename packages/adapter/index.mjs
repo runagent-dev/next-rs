@@ -586,6 +586,10 @@ async function write(ctx, out) {
   mkdirSync(join(out, 'env'), { recursive: true });
   cpSync(realpathSync(env), join(out, 'env/index.cjs'));
 
+  // For the extra `redis`, which somebody can turn on later (`shareCache` in packages/worker/next-internals.mjs).
+  for (const entry of ['next/dist/server/lib/incremental-cache/file-system-cache.js', 'next/dist/server/lib/cache-handlers/default.js']) {
+    for (const file of await traced(next, entry, repoRoot)) add(file);
+  }
   if (outputs.middleware) {
     const entries = ['next/dist/server/web/utils.js', ...(outputs.middleware.runtime === 'edge' ? ['next/dist/server/web/sandbox/index.js'] : [])];
     for (const entry of entries) for (const file of await traced(next, entry, repoRoot)) add(file);
@@ -596,6 +600,9 @@ async function write(ctx, out) {
     schemaVersion: SCHEMA_VERSION,
     nextVersion: ctx.nextVersion,
     buildId: ctx.buildId,
+    // For the worker: the pages of the build are not newer than this, whatever the times of their files say.
+    builtAt: Date.now(),
+    maxMemoryCacheSize: config.cacheMaxMemorySize,
     basePath: config.basePath,
     trailingSlash: Boolean(config.trailingSlash),
     skipsUrlNormalize: Boolean(config.skipProxyUrlNormalize),

@@ -38,6 +38,7 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::activity::Activity;
 use crate::log::{Own, Sink};
@@ -112,7 +113,12 @@ pub struct Config {
     pub manual_signals: bool,
     /// Whether the next run of the server knows what the app revalidated. `next start` forgets it.
     pub keep_revalidations: bool,
+    /// Answers each worker about a cache that it shares with other servers, at a socket of its own.
+    pub store: Option<Store>,
 }
+
+/// Starts to answer at the socket of one worker, until the task is dropped.
+pub type Store = Box<dyn Fn(UnixListener) -> JoinHandle<()> + Send + Sync>;
 
 impl Config {
     /// Whether the server has other apps too. Then the app gets nothing from the place where the server runs.
@@ -282,7 +288,16 @@ struct Tags {
     file: Option<tags::File>,
 }
 
-type OnTag = Box<dyn Fn(&str) + Send + Sync>;
+type OnTag = Box<dyn Fn(&Tag, Origin) + Send + Sync>;
+
+/// Where a revalidated tag comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The app revalidated it just now.
+    Worker,
+    /// An earlier run of the server.
+    File,
+}
 
 struct Shared {
     config: Config,
@@ -374,7 +389,10 @@ impl Supervisor {
     /// # Errors
     ///
     /// Returns an error when the folder for the sockets of a worker cannot be made.
-    pub fn new(config: Config, on_tag: impl Fn(&str) + Send + Sync + 'static) -> io::Result<Self> {
+    pub fn new(
+        config: Config,
+        on_tag: impl Fn(&Tag, Origin) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let parents = sockets::parents();
         // Now, not on the first request that needs a worker.
         drop(Sockets::new(&parents)?);
@@ -401,6 +419,11 @@ impl Supervisor {
         if matches!(self.shared.config.sleep, Sleep::AlwaysOn { .. }) {
             self.shared.demand.notify_one();
         }
+    }
+
+    /// Tells the workers, now and later, of a tag that the app revalidated on another server.
+    pub fn hear(&self, tag: &Tag) {
+        revalidated(&self.shared, tag, 0);
     }
 
     /// Says that a request needs the worker, until the result is dropped.
@@ -543,6 +566,7 @@ struct Running {
     group: Option<Pid>,
     alive: Option<Alive>,
     _sockets: Sockets,
+    _store: Option<AbortOnDropHandle<()>>,
     child: Child,
     /// Messages to the worker. A task writes them, so that a worker that does not read holds nothing
     /// else up.
@@ -1139,14 +1163,28 @@ async fn start(
     let listener = UnixListener::bind(&control)
         .map_err(|e| plain(format!("cannot make the socket {}: {e}", control.display())))?;
 
-    let mut child = command(config, heap, &http, &control)
-        .spawn()
-        .map_err(|e| {
-            let runtime = config.runtime.display();
-            plain(format!(
-                "cannot start the runtime {runtime}: {e}. Is it installed?"
-            ))
-        })?;
+    let store_path = config.store.as_ref().map(|_| sockets.store());
+    let store = store_path.as_ref().zip(config.store.as_ref());
+    let store = store.map(|(path, store)| {
+        let listener = UnixListener::bind(path);
+        listener.map(|listener| AbortOnDropHandle::new(store(listener)))
+    });
+    let store = store
+        .transpose()
+        .map_err(|e| plain(format!("cannot make the socket of the cache: {e}")))?;
+
+    let mut command = command(config, heap, &http, &control);
+    if let Some(path) = &store_path {
+        let mut flag = OsString::from("store=");
+        flag.push(path);
+        command.arg(flag);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        let runtime = config.runtime.display();
+        plain(format!(
+            "cannot start the runtime {runtime}: {e}. Is it installed?"
+        ))
+    })?;
     let alive = child.id().map(|pid| Alive::new(shared, pid));
     let group = child
         .id()
@@ -1191,6 +1229,7 @@ async fn start(
                 group,
                 alive,
                 _sockets: sockets,
+                _store: store,
                 child,
                 control: write_all(control),
                 signal: None,
@@ -1281,7 +1320,7 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
             match receive(&mut reader).await {
                 Ok(Some(FromWorker::RevalidateTag(tag))) => {
                     revalidated(&shared, &tag, generation);
-                    (shared.on_tag)(&tag.tag);
+                    (shared.on_tag)(&tag, Origin::Worker);
                 }
                 Ok(Some(FromWorker::SignalUnhandled)) => {
                     let after = Some(AfterSignal::Unhandled);
@@ -1318,7 +1357,7 @@ fn earlier_tags(shared: &Shared) {
         }
     };
     for tag in earlier {
-        (shared.on_tag)(&tag.tag);
+        (shared.on_tag)(&tag, Origin::File);
         revalidated(shared, &tag, 0);
     }
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1475,8 +1514,9 @@ mod tests {
             start_timeout: Duration::ZERO,
             manual_signals: false,
             keep_revalidations: false,
+            store: None,
         };
-        let shared = Shared::new(config, Box::new(|_| {}));
+        let shared = Shared::new(config, Box::new(|_, _| {}));
         shared.latest.store(2, Ordering::Relaxed);
         // The first one of the new worker ends in a year, the one of the old worker at once.
         revalidated(&shared, &tag(1000.0 + 31_536_000_000.0), 2);

@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use next_rs_host::{App, Options};
+use next_rs_host::{App, Options, Redis};
 use next_rs_supervisor::{Sleep, log};
 use serde::Deserialize;
 
-use crate::start::{own_program, resolve_address, run_server, worker};
+use crate::start::{own_program, redis_from_environment, resolve_address, run_server, worker};
 use crate::{config, env_file};
 
 pub const USAGE: &str = "\
@@ -42,6 +42,9 @@ relative path starts at the folder of the file:
   queue_limit = 256             # the requests that can wait for a worker; others get 503
   extras = []                   # what Next.js does not do, or \"all\". There is \"keep-revalidations\":
                                 # what the app revalidated is still there after a restart
+  redis = \"redis://host:6379\"  # the servers of an app share its cache there (default: none, or
+                                # $NEXT_RS_REDIS, which keeps a password out of this file).
+                                # \"\" turns it off for one app
 
   [[apps]]
   name = \"shop\"
@@ -78,11 +81,13 @@ pub fn run(args: &[&str]) -> ExitCode {
 fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     let config = config::load(file.as_ref())?;
     let drain = config.drain_timeout;
+    let redis = redis_from_environment()?;
     let (mut builds, mut seen) = (HashMap::new(), HashMap::new());
     let mut apps = vec![];
     for app in config.apps {
         let name = app.name.clone();
-        let app = to_serve(app, drain).map_err(|e| format!("the app {name}: {e}"))?;
+        let app =
+            to_serve(app, drain, redis.clone()).map_err(|e| format!("the app {name}: {e}"))?;
         for folder in ["", "files", "cache"] {
             // Each of them can be a link. What is missing has no pages to share.
             let path = app.build.join(folder);
@@ -188,7 +193,7 @@ fn written(build: &Path) -> Vec<PathBuf> {
     all
 }
 
-fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
+fn to_serve(app: config::App, drain: Duration, redis: Option<Redis>) -> Result<App, String> {
     let build = app.build.canonicalize();
     let build = build.map_err(|e| format!("cannot open the build {}: {e}", app.build.display()))?;
     let mut worker = worker(&build, app.runtime, app.memory_profile, app.max_heap);
@@ -210,6 +215,7 @@ fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
     worker.manual_signals = false;
     worker.env = environment(app.env_file)?;
     Ok(App {
+        redis: app.redis.map_or(redis, |address| address.0),
         build,
         hosts: Some(app.hosts),
         worker,

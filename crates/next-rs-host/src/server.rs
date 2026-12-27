@@ -26,6 +26,7 @@ use crate::apps::{Apps, Site};
 use crate::body::Body;
 use crate::forwarded::Network;
 use crate::images;
+use crate::shared::Redis;
 
 /// One build to serve.
 pub struct App {
@@ -34,6 +35,8 @@ pub struct App {
     /// which answers for every name.
     pub hosts: Option<Vec<String>>,
     pub worker: next_rs_supervisor::Config,
+    /// Where the app shares its cache with other servers (CAC-8).
+    pub redis: Option<Redis>,
 }
 
 /// How to serve.
@@ -307,13 +310,14 @@ pub async fn serve(apps: Vec<App>, options: Options) -> Result<u8, Box<dyn Error
         sites.push(site);
     }
     let apps = Arc::new(Apps::new(sites));
+    // Before the first visitor, who could get an old page.
+    apps.start().await;
     let to = match apps.only() {
         Some(only) => To::One(Arc::clone(only)),
         None => To::Named(Arc::clone(&apps)),
     };
     public.spawn(connections.clone().accept(listener, to));
     let admin = admin.map(|socket| socket.serve(Arc::clone(&apps)));
-    apps.wake();
     log::info(format_args!("ready on http://{address}"));
 
     let code = next_signal(&mut signals, &apps).await;

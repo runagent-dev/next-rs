@@ -1,7 +1,7 @@
 //! `has` and `missing` conditions (`matchers.ts`), in the `'first-value'` mode that rewrites,
 //! redirects and headers use, and in the `'every-value'` mode of middleware.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use http::{HeaderMap, header};
 use percent_encoding::percent_decode_str;
@@ -10,8 +10,8 @@ use url::Url;
 
 use crate::{Condition, ConditionKind};
 
-/// By name. A repeated query parameter that a condition without a value found has its last value under its name,
-/// and all of them as `<name>.0`, `<name>.1` and so on: no name has a point.
+/// By name. A repeated query parameter that a condition without a value found has all values under its name,
+/// with slashes between them as `:name*` gives them, and each of them as `<name>.0`, `<name>.1` and so on: no name has a point.
 pub type Captures = BTreeMap<String, String>;
 
 pub struct Compiled {
@@ -84,7 +84,7 @@ impl Compiled {
             }
             return Some(captures);
         }
-        let mut all = vec![];
+        let mut values = vec![];
         let last = match self.actual(url, sent) {
             Actual::One(value) if !value.is_empty() => value,
             Actual::Many(values) if self.every_value => {
@@ -97,17 +97,24 @@ impl Compiled {
                 };
                 return holds.then(Captures::new);
             }
-            Actual::Many(values) => {
-                let last = values.last()?.clone();
-                all = values;
+            Actual::Many(all) => {
+                let last = all.last()?.clone();
+                values = all;
                 last
             }
             _ => return None,
         };
         let Some(pattern) = self.condition.value.as_deref().filter(|v| !v.is_empty()) else {
-            let all = all.into_iter().enumerate();
-            let mut captures: Captures = all.map(|(i, v)| (format!("{key}.{i}"), v)).collect();
-            captures.insert(key, last);
+            let each = values.iter().enumerate();
+            let mut captures: Captures = each
+                .map(|(i, v)| (format!("{key}.{i}"), v.clone()))
+                .collect();
+            let text = if values.is_empty() {
+                last
+            } else {
+                values.join("/")
+            };
+            captures.insert(key, text);
             return Some(captures);
         };
         let m = self.regexes.as_ref()?.0.find(&last)?;
@@ -137,6 +144,10 @@ impl Compiled {
             ConditionKind::Query => {
                 let values = url.query_pairs().filter(|(k, _)| k == key);
                 let mut values: Vec<_> = values.map(|(_, v)| v.into_owned()).collect();
+                if sent.lists.contains(key) {
+                    let parts = values.iter().flat_map(|value| value.split('/'));
+                    values = parts.map(str::to_owned).collect();
+                }
                 match values.len() {
                     0 => Actual::None,
                     1 => one(values.pop()),
@@ -253,12 +264,17 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
     (!values.is_empty()).then(|| values.join(", "))
 }
 
+/// No earlier rewrite added a list.
+pub static NONE: BTreeSet<String> = BTreeSet::new();
+
 /// What conditions look at. `next start` reads the cookies once, so it does not see those that middleware
 /// changed (`setLazyProp` in `server/api-utils/index.ts`).
 #[derive(Clone, Copy)]
 pub struct Sent<'a> {
     pub headers: &'a HeaderMap,
     pub cookies: &'a HeaderMap,
+    /// The parameters that an earlier rewrite added as lists (`:path*`).
+    pub lists: &'a BTreeSet<String>,
 }
 
 impl<'a> From<&'a HeaderMap> for Sent<'a> {
@@ -266,6 +282,7 @@ impl<'a> From<&'a HeaderMap> for Sent<'a> {
         Self {
             headers,
             cookies: headers,
+            lists: &NONE,
         }
     }
 }

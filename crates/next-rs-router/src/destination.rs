@@ -91,7 +91,7 @@ pub const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 /// What would end the parameter or change in it: the page gets the value as the path has it.
-const IN_QUERY: &AsciiSet = &CONTROLS.add(b'&').add(b'+').add(b'#').add(b'%');
+const IN_QUERY: &AsciiSet = &CONTROLS.add(b'&').add(b'+').add(b'#').add(b'%').add(b'?');
 
 /// `replaceDestination`: fills `$1` and `$name` in one pass, so that captured text such as `$2` is
 /// never filled again. The longest name wins; `$1` does not match in `$12`.

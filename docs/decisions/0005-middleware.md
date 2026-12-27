@@ -78,6 +78,7 @@ as in `next start`. Files keep their address.
   A rewrite to `/x/:a?` whose `:a?` is absent goes to `/x`, and `next start` answers 500. A redirect to `/:path*` without
   it goes to `/`, and `next start` sends an empty address, which a browser takes as the same page again.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
+  In what it hears of the path, a `?` of a value is `%3F` here, and `?` in `next start`.
 - With `i18n` and `assetPrefix: '/cdn'`, the page for the 404 of `/cdn/fr/a` is in French, and in `next start` in the
   default language.
 - A rewrite to `/file.:path*` leads to `/file.a/b` for two segments, and in `next start` to `/file.a.b`. The build does not

@@ -87,6 +87,13 @@ const actions = {
   throw() {
     throw new Error('the proxy failed');
   },
+  // As apps do that change the address, which keeps its slash at the end.
+  clone({ nextUrl }) {
+    const to = nextUrl.clone();
+    to.pathname = to.searchParams.get('to');
+    to.searchParams.delete('to');
+    return NextResponse.rewrite(to);
+  },
   nothing: () => undefined,
   later(request, event) {
     event.waitUntil(new Promise((resolve) => setTimeout(resolve, 100)).then(() => console.log('the proxy is done')));

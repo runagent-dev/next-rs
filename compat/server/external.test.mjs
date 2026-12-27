@@ -64,12 +64,18 @@ const some = ['/x', '/x?a=1'];
 const rests = { 'vendor-one': some, 'vendor-dot': ['', '?a=1', ...some], top: [...some, '/x/y'] };
 for (const rule of ['vendor', 'vendor-in', 'inside', 'home', 'far', 'docs', 'docs-in', 'away', 'away-top']) rests[rule] = ['', '?a=1', ...some, '/x/y'];
 const absent = Object.entries(rests).flatMap(([rule, all]) => all.map((rest) => `/${rule}${rest}`));
+/**
+ * All values of a repeated parameter in the path. Reviewed differences in what the client router hears of it: for
+ * two values in the query `next start` says `onetwo`, and it does not encode a `?` in the path (decision 0005).
+ */
+const tags = ['', '?tag=', '?tag=one', '?tag=one&tag=two', '?tag=a%2Fb&x=1&tag=%241&tag=', '?tag=a%3Fb&tag=c'].flatMap((query) => ['/tags', '/tags-in'].map((path) => path + query));
 /** Addresses whose rule changes the query. */
 const queries = [
   ...['store', 'shop', 'shop-own/acme', 'shop-all'].flatMap((rule) => ['', '?a=1', '?tenant=other', '/x', '/x/y?tenant=other'].map((rest) => `/${rule}/acme${rest}`)),
-  ...['', '?tag=', '?tag=one', '?tag=one&tag=two', '?tag=a%2Fb&x=1&tag=%241&tag=', '?tag=one&tag=one'].flatMap((query) => ['/search', '/search-in', '/search-as'].map((path) => path + query)),
+  ...['', '?tag=', '?tag=one', '?tag=one&tag=two', '?tag=a%2Fb&x=1&tag=%241&tag=', '?tag=one&tag=one', '?tag=%2Fa%3Fb%3D1%26c%3D2%23d%25', '?tag=a%3Fb&tag=c'].flatMap((query) => ['/search', '/search-in', '/search-as'].map((path) => path + query)),
   // Reviewed difference: the `kept` of `/chain-in` alone (decision 0005).
   '/chain', '/chain-list', ...['/chain', '/chain-in', '/chain-list'].flatMap((path) => ['/a', '/a/b', '/a/b?path=c&z=1'].map((rest) => path + rest)),
+  ...['', '/a', '/sale', '/men/sale', '/sale/men', '/men/sale?path=x'].map((rest) => `/pick${rest}`), '/note-as', '/note-slash', '/note.txt',
   '/shop-two/end', '/shop-two/a/end', '/shop-two/a/b/end', '/shop-two/a/end/x', '/by-host', '/by-host?tenant=other', '/by-host/x', '/by-host-only', '/by-host-name', '/by-header', '/by-header/x',
   ...['help', 'learn'].flatMap((rule) => ['', '?a=1', '/x', '/x/y', '/x/y?path=z'].map((rest) => `/${rule}${rest}`)),
 ];
@@ -115,6 +121,7 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
   test('RTE-1 RTE-6 the query of a rewrite depends on the parameters that the request has', { skip, concurrency: 8 }, async (t) => {
     const paths = queries;
     const headers = { host: 'acme.test', 'x-tenant': 'acme' };
+    await compare(t, app, servers, tags.map((path) => ['GET', path, headers]));
     await compare(t, app, servers, paths.flatMap((path) => [headers, { ...headers, rsc: '1' }, { ...headers, cookie: 'beta=yes' }].map((sent) => ['GET', path, sent])));
   });
 
@@ -130,7 +137,7 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
       const headers = { host: 'acme.test', 'x-tenant': 'acme' };
       const slashed = (path) => path.replace(/(\?.*)?$/, (query) => `/${query}`).replace(/\/$|\/(?=\?)/, '/');
       const at = (path) => ['', ...(more.LANGS ? ['/fr'] : [])].map((locale) => `${more.BASE ?? ''}${locale}${more.SLASH ? slashed(path) : path}`);
-      await compare(t, dir, both, [...absent, ...queries].flatMap(at).map((path) => ['GET', path, headers]));
+      await compare(t, dir, both, [...absent, ...queries, ...tags].flatMap(at).map((path) => ['GET', path, headers]));
     });
   }
 

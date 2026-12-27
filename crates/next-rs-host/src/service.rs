@@ -523,8 +523,7 @@ impl Service {
                 if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
-                // The build keeps the name with the page. Middleware can set another status.
-                let has_name = is_ok || response.status() == StatusCode::NOT_MODIFIED;
+                let has_name = is_ok || is_known(status, response.status());
                 if is_data && !(is_named && has_name) {
                     response.headers_mut().remove("x-nextjs-matched-path");
                 }
@@ -909,8 +908,9 @@ impl Service {
     ) -> Result<Option<Response<Body>>, Error> {
         let mut response = Response::new(body::empty());
         *response.status_mut() = match status {
-            Some(status) => status,
-            None => StatusCode::from_u16(page.status)?,
+            // `sendResponse` sets that of the route.
+            Some(status) if kind != Kind::AppRoute => status,
+            _ => StatusCode::from_u16(page.status)?,
         };
         let headers = response.headers_mut();
         headers.extend(config_headers.clone());
@@ -919,7 +919,7 @@ impl Service {
             if kind == Kind::AppPage {
                 // `app-page-runtime` replaces what is there, also from next.config.
                 headers.insert(header::VARY, vary);
-            } else if !page.headers.contains_key("vary") {
+            } else if kind == Kind::AppRoute || !page.headers.contains_key("vary") {
                 headers.append(header::VARY, vary);
             }
         }
@@ -1144,6 +1144,12 @@ fn for_external(headers: &HeaderMap, kept: Option<&KeepsCookies>) -> HeaderMap {
         own.append(header::SET_COOKIE, cookie.clone());
     }
     own
+}
+
+/// Whether the client has the page already, and middleware set no other `status` for it. The build keeps the name
+/// of a page with it, and `next start` sends it only with 200.
+fn is_known(status: Option<StatusCode>, sent: StatusCode) -> bool {
+    status.is_none_or(|status| status == StatusCode::OK) && sent == StatusCode::NOT_MODIFIED
 }
 
 /// The language that `answer` found.

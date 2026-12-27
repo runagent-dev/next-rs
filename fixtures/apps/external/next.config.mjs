@@ -49,7 +49,15 @@ export default {
       { source: '/search', has: [{ type: 'query', key: 'tag' }], destination: `${to}/results` },
       { source: '/search-in', has: [{ type: 'query', key: 'tag' }], destination: `${page}` },
       { source: '/search-as', has: [{ type: 'query', key: 'tag', value: '(?<one>.*)' }], destination: `${page}?own=:one` },
+      { source: '/tags/:rest*', has: [{ type: 'query', key: 'tag' }], destination: `${to}/tags/:tag*` },
+      { source: '/tags-in', has: [{ type: 'query', key: 'tag' }], destination: `${page}/:tag*?all=:tag*` },
+      // A file, also with a slash at the end.
+      { source: '/note-as', destination: '/note.txt' },
+      { source: '/note-slash', destination: '/note.txt/' },
       // One rewrite after another.
+      { source: '/pick/:path*', destination: '/pick-next' },
+      { source: '/pick-next', has: [{ type: 'query', key: 'path', value: 'sale' }], destination: `${page}?chosen=sale` },
+      { source: '/pick-next', destination: `${page}?chosen=all` },
       { source: '/chain/:path*', destination: '/chain-next' },
       { source: '/chain-next', destination: `${to}/chained` },
       { source: '/chain-in/:path*', destination: '/chain-own?kept=:path*' },

@@ -8,7 +8,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
 
-use crate::conditions::{Sent, check_has, check_missing};
+use crate::conditions::{NONE, Sent, check_has, check_missing};
 use crate::destination::{self, Address, Groups, Place, is_external};
 use crate::locale::Asked;
 use crate::{Compiled, Paused, Resolution, Router, Step, Target};
@@ -52,9 +52,6 @@ pub(crate) struct About {
     /// Middleware rewrote the query, and its answer to that wins.
     pub keeps_query: bool,
 }
-
-/// No earlier rewrite added a list.
-static NONE: BTreeSet<String> = BTreeSet::new();
 
 pub const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
 pub const REWRITTEN_QUERY: &str = "x-nextjs-rewritten-query";
@@ -154,6 +151,7 @@ fn match_route(
     let sent = Sent {
         headers: request.headers,
         cookies: &request.about.cookies,
+        lists: earlier,
     };
     let address = Address {
         url,
@@ -709,6 +707,7 @@ impl Router {
             text.map(Cow::into_owned)
         };
         path.strip_prefix(&self.base_path)?;
+        let path = path.strip_suffix('/').unwrap_or(path);
         let decoded = decode(path)?;
         let twice = decode(&decoded);
         let candidates = [Some(&decoded), twice.as_ref()].into_iter().flatten();

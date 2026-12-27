@@ -54,6 +54,9 @@ const requests = [
   ['POST', '/api/echo', as('hostless', text), 'x'],
   // Rules see the cookies of the client, and the page those of middleware.
   ...['bucket', 'unbucket', 'nothing'].flatMap((name) => [{}, { cookie: 'bucket=old; a=b' }].map((headers) => ['GET', '/by-cookie', as(name, headers)])),
+  // The status of a prerendered route is its own.
+  ...['nothing', 'status', 'headers', 'cookies'].map((name) => ['GET', '/fixed', as(name)]),
+  ...['/hi.txt', '/dash', '/static', '/legacy', '/nope', '/fixed'].map((to) => ['GET', `/any?a=1&to=${encodeURIComponent(to)}`, as('clone')]),
   // As many parameters as the page gets.
   ['GET', `/dash?${'a=1&'.repeat(1000)}last=1`, as('see')], ['GET', `/api/echo?${'a=1&'.repeat(1000)}last=1`, as('nothing')],
   ...['fresh', 'headers', 'status'].flatMap((name) => ['/old/1', '/old/2', '/legacy'].map((path) => ['GET', `/_next/data/BUILD${path}.json`, as(name)])),
@@ -105,6 +108,19 @@ describe('middleware', { concurrency: 4 }, () => {
       const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
       await compare(t, app, servers, requests);
 
+      await t.test('RTE-6 data that the client has', async () => {
+        const path = `/_next/data/${readFileSync(join(app, '.next/BUILD_ID'), 'utf8')}/old/1.json`;
+        for (const action of ['status', 'nothing']) {
+          const [theirs, ours] = await Promise.all(servers.map(async (server) => {
+            const { headers } = await fetchRaw(server, path, { headers: as('nothing') });
+            const again = await fetchRaw(server, path, { headers: as(action, { 'if-none-match': headers.etag[0] }) });
+            return [again.status, again.headers['x-nextjs-matched-path']];
+          }));
+          assert.deepEqual(ours, theirs, action);
+          assert.equal(ours[0], 304);
+        }
+      });
+
       await t.test('SEC-2 a client cannot speak for it', async () => {
         const headers = { 'x-middleware-request-x-a': '1', 'x-middleware-subrequest': 'middleware:middleware:middleware:middleware:middleware', 'x-next-rs': '{}' };
         const { body } = await fetchRaw(servers[1], '/dash', { headers });
@@ -119,6 +135,12 @@ describe('middleware', { concurrency: 4 }, () => {
       });
     });
   }
+
+  test('RTE-6 middleware that keeps the slash of an address equals next start', { skip, concurrency: 8 }, async (t) => {
+    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, 'trailingSlash: true') });
+    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+    await compare(t, app, servers, ['/hi.txt', '/hi.txt/', '/dash', '/static', '/legacy', '/old/1', '/nope', '/fixed'].flatMap((to) => ['clone', 'rewrite'].map((name) => ['GET', `/any/?a=1&to=${encodeURIComponent(to)}`, as(name)])));
+  });
 
   test('RTE-6 middleware with a base path and trailing slashes equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, "basePath: '/base', trailingSlash: true") });

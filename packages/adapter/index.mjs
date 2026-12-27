@@ -589,6 +589,8 @@ async function write(ctx, out) {
     if (existsSync(join(projectDir, name))) console.warn(`next-rs: ${name} is not part of the output, because it is for this machine only. Set its variables where the server runs.`);
   }
   const env = next.resolve('@next/env', { paths: [dirname(realpathSync(next.resolve('next/package.json')))] });
+  // The worker runs in it, and with a `distDir` outside of the project it can have no files.
+  mkdirSync(join(out, 'files', relative(repoRoot, projectDir)), { recursive: true });
   mkdirSync(join(out, 'env'), { recursive: true });
   cpSync(realpathSync(env), join(out, 'env/index.cjs'));
 

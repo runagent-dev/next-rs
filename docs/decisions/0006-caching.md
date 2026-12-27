@@ -63,6 +63,8 @@ own keeps that one.
   last change is not used, and a server with a newer version of any page shares that one again.
 - **Redis can go away.** One request waits up to a second for a Redis that hangs; the others do not wait until it is
   back. Each server then works alone. What the app revalidates meanwhile reaches the others when Redis is back.
+  It then gets a new time. A server that did not know of it can have made a page meanwhile from the old data, and that
+  page would count as newer. So some pages are made once more after a break.
 - **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
   have to run the same build: build once and copy it. A key ends 30 days after its version was made. A server that still
   has that version shares it again on the next visit.
@@ -83,8 +85,13 @@ of the build runs. Another server shows a change some milliseconds later, not at
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
 is not shared.
 
-Redis can lose something at a bad moment, and then an old version is back:
+A clock that jumps while the server runs, as in a virtual machine that was paused, has the same effect as clocks that do
+not agree: Next.js in the worker keeps the time of its start.
 
+An old version can be back, or stay, in these cases:
+
+- a server makes a page from the old data in the moment, below one second, before it hears of the revalidation;
+- a server misses a revalidation while Redis is away, makes a page, and restarts before Redis is back;
 - the news of replaced pages, while no server of the app runs. The servers that start next show the version of the build
   until somebody revalidates the page again;
 - a newer version of a page of the Pages Router that the build does not have, right before a server restarts. That one

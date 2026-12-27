@@ -356,13 +356,20 @@ impl Manifest {
         };
         // The server removes old entries of the cache there.
         let dist = root.join(&manifest.project_dir).join(&manifest.dist_dir);
-        let is_inside = match dist.canonicalize() {
-            Ok(real) => real != root && real.starts_with(&root),
-            // An app with only files has none.
-            Err(_) => {
-                dist.starts_with(&root) && !dist.components().any(|c| c == Component::ParentDir)
+        // `distDir` can lead out of the project (`../out`). The files have such a path without the `..`.
+        let mut plain = PathBuf::new();
+        for part in dist.components() {
+            if part == Component::ParentDir {
+                plain.pop();
+            } else {
+                plain.push(part);
             }
-        };
+        }
+        let dist = plain;
+        let is_inside = dist != root
+            && dist.starts_with(&root)
+            // An app with only files has none.
+            && dist.canonicalize().map_or(true, |real| real != root && real.starts_with(&root));
         if !is_inside {
             return Err(ManifestError::BadFile {
                 output: "distDir".to_owned(),

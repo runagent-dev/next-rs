@@ -15,12 +15,12 @@
 //!   servers that start later. It is also the name of the channel that tells the others. Each server that runs
 //!   has a mark in it, `server:<id>`: without its mark, Redis lost the news.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use next_rs_protocol::control::Tag;
 use next_rs_supervisor::{Change, log};
@@ -155,6 +155,32 @@ static TELL: LazyLock<Script> = LazyLock::new(|| {
 struct Known {
     all: HashMap<String, News>,
     unsent: BTreeMap<String, News>,
+    /// The tags from here that no other server may know yet. `unsent` also has those that Redis lost.
+    untold: HashSet<String>,
+}
+
+/// Another one for each change of what is in Redis (`pack` in packages/worker/store.mjs, and `News`). A server of
+/// another version must not read it.
+const FORMAT: &[u8] = b"1 ";
+
+/// Milliseconds on the way to the other servers, after which a tag is late.
+const LATE: f64 = 1000.0;
+
+fn now() -> f64 {
+    let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    time.unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+/// Gives a tag that comes late the time of now. A server that did not know it can have made pages meanwhile. They are
+/// newer than the revalidation, but the data in them can be from before it.
+fn renew(tag: &mut Tag, now: f64) {
+    if tag.stale.is_some() {
+        tag.stale = Some(now);
+    }
+    // One in the future is still right.
+    if tag.expired.is_some_and(|expired| expired <= now) {
+        tag.expired = Some(now);
+    }
 }
 
 pub struct Shared {
@@ -182,7 +208,8 @@ impl Shared {
     pub fn new(Redis(client): Redis, name: &str, build: &Path) -> io::Result<Self> {
         // It has the time of the build and the hashes of its pages, so each build has another one.
         let manifest = std::fs::read(build.join("next-rs-manifest.json"))?;
-        let hash = hex(&Sha256::digest(manifest)[..16]);
+        let hash = Sha256::new().chain_update(FORMAT).chain_update(manifest);
+        let hash = hex(&hash.finalize()[..16]);
         let random = tempfile::Builder::new().rand_bytes(16).tempfile()?;
         Ok(Self {
             client,
@@ -217,7 +244,10 @@ impl Shared {
     /// What an earlier run of this server knew. Redis can have something newer by now, or only something older.
     pub fn remember(&self, Change { at, tag }: &Change) {
         let (at, what) = (*at, What::Tag(tag.clone()));
-        self.hear(News { at, what }, &|_, _| {});
+        let field = what.field();
+        self.hear(News { at, what }, false, &|_, _| {});
+        // Perhaps Redis was away at the end of that run.
+        self.known().untold.insert(field);
     }
 
     fn tell(&self, what: What, at: f64) {
@@ -230,6 +260,9 @@ impl Shared {
             _ => at,
         };
         let news = News { at, what };
+        if matches!(news.what, What::Tag(_)) {
+            known.untold.insert(field.clone());
+        }
         known.all.insert(field.clone(), news.clone());
         known.unsent.insert(field, news);
         drop(known);
@@ -309,13 +342,23 @@ impl Shared {
             .into_iter()
             .filter_map(|(field, news)| Some((field, serde_json::from_slice(&news).ok()?)))
             .collect();
+        // A server that just started made nothing yet.
+        let was_away = *self.tried.borrow();
         for news in all.values() {
-            self.hear(news.clone(), heard);
+            self.hear(news.clone(), was_away, heard);
         }
         {
             // It can have an old copy, from before it ended, or none.
             let mut known = self.known();
-            let Known { all: own, unsent } = &mut *known;
+            let Known {
+                all: own,
+                unsent,
+                untold,
+            } = &mut *known;
+            // What an earlier run told them. After a break they can have heard of it too late.
+            untold.retain(|field| {
+                was_away || all.get(field).is_none_or(|there| there.at < own[field].at)
+            });
             let missing = own
                 .iter()
                 .filter(|(field, news)| all.get(*field).is_none_or(|there| there.at < news.at));
@@ -324,7 +367,7 @@ impl Shared {
         self.leave_mark(&mut connection).await?;
         // What others made while we did not listen. An error means that there is no worker.
         let _ = self.forget.send(Forget::All);
-        self.send_news(&mut connection).await?;
+        self.send_news(&mut connection, was_away, heard).await?;
         self.link.send_replace(Some(connection.clone()));
         Ok(connection)
     }
@@ -350,9 +393,9 @@ impl Shared {
                     }
                     Some(_) => Ok(()),
                 },
-                () = self.has_news.notified() => self.send_news(&mut connection).await,
-                () = self.doubt.notified() => self.look(&mut connection).await,
-                _ = looks.tick() => self.look(&mut connection).await,
+                () = self.has_news.notified() => self.send_news(&mut connection, false, heard).await,
+                () = self.doubt.notified() => self.look(&mut connection, heard).await,
+                _ = looks.tick() => self.look(&mut connection, heard).await,
             };
             if let Err(error) = result {
                 return error.to_string();
@@ -361,13 +404,17 @@ impl Shared {
     }
 
     /// Asks Redis for a sign of life, and keeps the news there as long as somebody needs them.
-    async fn look(&self, connection: &mut MultiplexedConnection) -> Result<(), RedisError> {
+    async fn look(
+        &self,
+        connection: &mut MultiplexedConnection,
+        heard: &(impl Fn(&What, f64) + Send),
+    ) -> Result<(), RedisError> {
         // A Redis that is full can throw them away. Then another server may already have put new ones there.
         if self.leave_mark(connection).await? {
             let mut known = self.known();
             known.unsent = known.all.clone().into_iter().collect();
         }
-        self.send_news(connection).await?;
+        self.send_news(connection, false, heard).await?;
         self.link.send_if_modified(|link| {
             let is_back = link.is_none();
             link.get_or_insert_with(|| connection.clone());
@@ -391,26 +438,55 @@ impl Shared {
         Ok(is_new)
     }
 
-    async fn send_news(&self, connection: &mut MultiplexedConnection) -> Result<(), RedisError> {
-        loop {
-            let next = self
-                .known()
-                .unsent
-                .first_key_value()
-                .map(|(f, n)| (f.clone(), n.clone()));
-            let Some((field, news)) = next else {
-                return Ok(());
-            };
+    /// The next news to send. A tag that waited for Redis gets a new time, also here: this server must not take the
+    /// pages of those that did not know it.
+    fn next_news(&self, was_away: bool, heard: &impl Fn(&What, f64)) -> Option<(String, News)> {
+        let mut known = self.known();
+        let Known {
+            all,
+            unsent,
+            untold,
+        } = &mut *known;
+        let (field, news) = unsent.first_key_value()?;
+        let (field, mut news) = (field.clone(), news.clone());
+        let now = now();
+        if let What::Tag(tag) = &mut news.what
+            && (was_away || now - news.at > LATE)
+            && untold.contains(&field)
+        {
+            renew(tag, now);
+            news.at = now;
+            all.insert(field.clone(), news.clone());
+            unsent.insert(field.clone(), news.clone());
+            drop(known);
+            heard(&news.what, now);
+        }
+        Some((field, news))
+    }
+
+    async fn send_news(
+        &self,
+        connection: &mut MultiplexedConnection,
+        was_away: bool,
+        heard: &(impl Fn(&What, f64) + Send),
+    ) -> Result<(), RedisError> {
+        while let Some((field, news)) = self.next_news(was_away, heard) {
             let mut tell = TELL.key(self.news_key());
             tell.arg(&field).arg(news.at).arg(json(&news)).arg(MOST_AGE);
             tell.arg(json(&Message::News(news.clone())));
             let _: bool = tell.invoke_async(connection).await?;
             let mut known = self.known();
+            // It took too long. Then it goes again, with a new time.
+            if known.untold.contains(&field) && now() - news.at > LATE {
+                continue;
+            }
             // Unless there is a newer one already.
             if known.unsent.get(&field) == Some(&news) {
                 known.unsent.remove(&field);
+                known.untold.remove(&field);
             }
         }
+        Ok(())
     }
 
     fn receive(&self, data: &[Value], heard: &impl Fn(&What, f64)) {
@@ -418,7 +494,10 @@ impl Shared {
             return;
         };
         match serde_json::from_slice(text) {
-            Ok(Message::News(news)) => self.hear(news, heard),
+            Ok(Message::News(news)) => {
+                let is_late = now() - news.at > LATE;
+                self.hear(news, is_late, heard);
+            }
             // An error means that there is no worker.
             Ok(Message::Entry { by, key }) => drop(self.forget.send(Forget::Key { by, key })),
             // Of a later version, for example.
@@ -426,7 +505,7 @@ impl Shared {
         }
     }
 
-    fn hear(&self, news: News, heard: &impl Fn(&What, f64)) {
+    fn hear(&self, news: News, is_late: bool, heard: &impl Fn(&What, f64)) {
         let field = news.what.field();
         let mut known = self.known();
         // Also our own.
@@ -434,7 +513,11 @@ impl Shared {
             return;
         }
         known.unsent.remove(&field);
-        let (what, at) = (news.what.clone(), news.at);
+        known.untold.remove(&field);
+        let (mut what, at) = (news.what.clone(), news.at);
+        if let (What::Tag(tag), true) = (&mut what, is_late) {
+            renew(tag, now());
+        }
         known.all.insert(field, news);
         drop(known);
         heard(&what, at);
@@ -593,7 +676,7 @@ impl Asker {
     async fn get(&self, key: &str, than: f64, replaced: f64) -> (Status, Vec<u8>) {
         let key = self.key(key);
         let answer = self.ask(async |connection| {
-            // The time first: most of the time the worker has the same version.
+            // The time first: when Redis has only something older, its value stays there.
             let mut at = redis::cmd("HGET");
             let at: Option<f64> = at.arg(&key).arg("at").query_async(connection).await?;
             // One from before `replaced` came back with an old copy of Redis.
@@ -800,7 +883,7 @@ mod tests {
         let heard = Mutex::new(vec![]);
         let hear = |at, what| {
             let note = |what: &What, _| heard.lock().expect("a list").push(what.field());
-            shared.hear(News { at, what }, &note);
+            shared.hear(News { at, what }, false, &note);
         };
         hear(5.0, tag("a"));
         hear(4.0, tag("a"));
@@ -813,6 +896,36 @@ mod tests {
         let known = shared.known();
         assert!(known.all["tag:a"].at > 6.0);
         assert_eq!(known.unsent.keys().collect::<Vec<_>>(), ["tag:a"]);
+    }
+
+    #[test]
+    fn cac_8_a_tag_that_comes_late_also_counts_for_what_was_made_meanwhile() {
+        let build = tempfile::tempdir().expect("a folder");
+        std::fs::write(build.path().join("next-rs-manifest.json"), "{}").expect("writes");
+        let shared = shared(build.path(), "");
+        let heard = Mutex::new(vec![]);
+        let note = |what: &What, at| heard.lock().expect("a list").push((what.clone(), at));
+        let started = now();
+        for (at, is_late) in [(1.0, false), (2.0, true)] {
+            let what = tag("a");
+            shared.hear(News { at, what }, is_late, &note);
+        }
+        // Ours waited for Redis.
+        shared.tell(tag("b"), 3.0);
+        let (field, news) = shared.next_news(false, &note).expect("news");
+        assert_eq!((field.as_str(), news.at >= started), ("tag:b", true));
+        let time = |(what, _): &(What, f64)| match what {
+            What::Tag(tag) => tag.expired.expect("a time"),
+            What::Page(_) => 0.0,
+        };
+        let heard = heard.lock().expect("a list");
+        assert_eq!((heard[0].clone(), heard[1].1), ((tag("a"), 1.0), 2.0));
+        assert!(heard.len() == 3 && heard[1..].iter().all(|one| time(one) >= started));
+        // What Redis lost keeps its time: everybody knows it.
+        let mut known = shared.known();
+        known.unsent = known.all.clone().into_iter().collect();
+        drop(known);
+        assert_eq!(shared.next_news(false, &|_, _| {}).expect("news").1.at, 2.0);
     }
 
     #[test]

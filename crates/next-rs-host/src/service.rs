@@ -1295,7 +1295,11 @@ impl Service {
             if kind == Kind::AppPage {
                 // `app-page-runtime` replaces what is there, also from next.config.
                 headers.insert(header::VARY, vary);
-            } else if kind == Kind::AppRoute || !page.headers.contains_key("vary") {
+            } else if match page.headers.get("vary") {
+                // The build can have noted what the server adds.
+                Some(own) => kind == Kind::AppRoute && !own.iter().any(|own| vary == own),
+                None => true,
+            } {
                 headers.append(header::VARY, vary);
             }
         }

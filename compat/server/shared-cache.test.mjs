@@ -194,6 +194,34 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  for (const [name, away, back] of [['is gone', 'stop', 'start'], ['hangs', 'pause', 'resume']]) {
+    test(`CAC-8 a page that another server made from old data while Redis ${name} does not stay`, { skip }, async (t) => {
+      const app = await build('fixtures/apps/cache-redis', {
+        prepare(dir) {
+          plain({}).prepare(dir);
+          mkdirSync(join(dir, 'app/item/[id]'), { recursive: true });
+          writeFileSync(join(dir, 'app/item/[id]/page.jsx'), "import { posts } from '../../posts';\nexport const generateStaticParams = () => [];\nexport default async ({ params }) => {\n  await params;\n  return <p>{`page=${Date.now()} posts=${await posts()};`}</p>;\n};\n");
+        },
+      });
+      const store = await redis(t);
+      const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+      const posts = async (server, path) => Number(/posts=(\d+)/.exec(await shown(server, path))[1]);
+      const old = await posts(a, '/data');
+      assert.equal(await posts(b, '/data'), old);
+      await store[away]();
+      await refresh(a, 'tag=posts');
+      const now = await posts(a, '/item/1');
+      assert.ok(now > old);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // The newer page of the two, with the older data.
+      assert.equal(await posts(b, '/item/1'), old);
+      await store[back]();
+      for (const end = Date.now() + 30_000; (await posts(b, '/item/1')) < now; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, 'the old data stays');
+      for (const end = Date.now() + 30_000; (await shown(a, '/item/1')) !== (await shown(b, '/item/1')); await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, 'two versions');
+      assert.ok((await posts(a, '/item/1')) >= now, 'the old data came to the server that was right');
+    });
+  }
+
   test('CAC-8 CAC-3 an old copy of Redis does not undo what the server kept on disk', { skip }, async (t) => {
     const app = copy(t, nextRs, await build('fixtures/apps/cache-redis', plain({})), 1);
     const store = await redis(t);
@@ -564,8 +592,14 @@ test('CAC-6 the cache stays below its limits, and what the build made stays', { 
   assert.equal(size(other) - before, most);
 });
 
-test('CAC-6 a build starts again after the limit took what its server made', { skip }, async (t) => {
-  const app = await build('fixtures/apps/cache-redis', plain({}));
+for (const [name, isOutside] of [['', false], [', with a distDir outside of the project', true]]) test(`CAC-6 a build starts again after the limit took what its server made${name}`, { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      const out = `${dir}-out`;
+      if (isOutside) t.after(() => rmSync(out, { recursive: true, force: true }));
+      plain(isOutside ? { distDir: `../${basename(out)}/.next` } : {}).prepare(dir);
+    },
+  });
   const own = copy(t, nextRs, app, 'again');
   const args = ['--cache-disk-limit', '1'];
   const first = await nextRs(own, { args });
@@ -614,6 +648,7 @@ test('CAC-2 a route handler with a timer keeps its own cache-control', { skip },
   for (const path of ['/own', '/none']) {
     const [next, ours] = await Promise.all(servers.map((server) => fetchRaw(server, path)));
     assert.deepEqual(ours.headers['cache-control'], next.headers['cache-control'], path);
+    assert.deepEqual([ours.headers.vary].flat().join(', '), [next.headers.vary].flat().join(', '), path);
   }
   assert.deepEqual((await fetchRaw(servers[1], '/own')).headers['cache-control'], ['private, no-store']);
 });

@@ -59,7 +59,7 @@ pub fn run(args: &[&str]) -> ExitCode {
 }
 
 /// `println!` panics when the reader is gone, as with `| head`.
-fn print(text: &str) -> ExitCode {
+pub fn print(text: &str) -> ExitCode {
     let _ = std::io::stdout().write_all(text.as_bytes());
     ExitCode::SUCCESS
 }
@@ -77,7 +77,7 @@ fn state(socket: &Path) -> Result<Value, String> {
     body.filter(|_| status == 200).ok_or_else(|| other(socket))
 }
 
-fn other(socket: &Path) -> String {
+pub fn other(socket: &Path) -> String {
     let shown = socket.display();
     format!("what answers at {shown} is not `next-rs serve` of this version")
 }

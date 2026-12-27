@@ -284,7 +284,7 @@ describe('next-rs purge', { concurrency: 2 }, () => {
     assert.equal(await shown(server, '/throws', of('one')), old);
   });
 
-  test('CAC-8 CAC-9 all servers with the same Redis hear of a purge', { skip }, async (t) => {
+  test('CAC-8 CAC-9 OBS-2 all servers with the same Redis hear of a purge', { skip }, async (t) => {
     const store = await redis(t);
     const servers = await Promise.all([1, 2].map((n) => nextRsServe([{ name: 'one', build: join(copy(t, nextRs, dir, n), '.next-rs'), hosts: ['app.test'] }], { defaults: { redis: `unix://${store.socket}` } })));
     const [a, b] = servers;
@@ -294,6 +294,16 @@ describe('next-rs purge', { concurrency: 2 }, () => {
       const now = await shown(a, path);
       assert.notEqual(now, old);
       assert.equal(await changed(b, path, old, `${path}: the other server is still old`), now);
+    }
+    // Each server also knows why (OBS-2).
+    await purge(a, 'one', '--tag', 'posts');
+    const explain = async (server) => JSON.parse((await promisify(execFile)(binary, ['cache', 'explain', 'http://app.test/', '--json', '-c', join(server.folder, 'next-rs.toml')])).stdout);
+    for (const server of servers) {
+      let found;
+      for (const end = Date.now() + 10_000; (found = await explain(server)).result === 'hit'; ) assert.ok(Date.now() < end, 'the other server did not hear');
+      assert.equal(found.result, 'miss', JSON.stringify(found));
+      assert.match(found.reason, /`posts`/);
+      assert.ok(found.tags.includes('posts'));
     }
   });
 
@@ -393,4 +403,90 @@ test('CAC-6 the memory of the worker keeps pages up to its limit', { skip }, asy
     return (await shown(server, '/big/0')) === first;
   }));
   assert.deepEqual([small, large], [false, true]);
+});
+
+test('OBS-2 `cache explain` says what the next visit gets, and why, and changes nothing', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({ rewrites: undefined }).prepare(dir);
+      writeFileSync(join(dir, 'next.config.mjs'), "export default { rewrites: async () => [{ source: '/away', destination: 'http://127.0.0.1:9/' }, { source: '/short/:slug', destination: '/blog/:slug' }], redirects: async () => [{ source: '/old', destination: '/new', permanent: false }] };\n");
+      const write = (file, text) => {
+        mkdirSync(join(dir, file, '..'), { recursive: true });
+        writeFileSync(join(dir, file), text);
+      };
+      write('public/hi.txt', 'hi');
+      write('app/blog/[slug]/page.jsx', "export const generateStaticParams = () => [{ slug: 'a' }];\nexport default async ({ params }) => {\n  await params;\n  console.log('ran blog');\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
+      write('app/timed/page.jsx', "export const revalidate = 2;\nexport default () => {\n  console.log('ran timed');\n  return <p>{`page=${Date.now()};`}</p>;\n};\n");
+      write('app/me/page.jsx', "import { cookies } from 'next/headers';\nexport default async () => {\n  await cookies();\n  console.log('ran me');\n  return <p>me</p>;\n};\n");
+      write('app/value/route.js', "export const dynamic = 'force-static';\nexport const GET = () => new Response('value');\n");
+      write('app/api/now/route.js', "export async function GET(request) {\n  console.log('ran now');\n  return new Response('now');\n}\nexport const dynamic = 'force-dynamic';\n");
+      write('app/api/later/route.js', "import { revalidateTag } from 'next/cache';\nexport async function POST() {\n  revalidateTag('posts', 'max');\n  return new Response('done');\n}\n");
+      write('pages/user.jsx', "export const getServerSideProps = () => {\n  console.log('ran user');\n  return { props: {} };\n};\nexport default () => <p>user</p>;\n");
+      write('pages/api/hello.js', "export default (req, res) => {\n  console.log('ran hello');\n  res.end('hello');\n};\n");
+    },
+  });
+  const server = await nextRsServe([
+    { name: 'one', build: join(copy(t, nextRs, app, 'one'), '.next-rs'), hosts: ['one.test'] },
+    { name: 'two', build: join(copy(t, nextRs, app, 'two'), '.next-rs'), hosts: ['two.test'] },
+  ]);
+  const headers = { host: 'one.test' };
+  const command = (...args) => promisify(execFile)(binary, ['cache', 'explain', ...args, '-c', join(server.folder, 'next-rs.toml')]);
+  const explain = async (path) => JSON.parse((await command(`http://one.test${path}`, '--json')).stdout);
+  /** What it says, compared with what a visit then says. */
+  const check = async (path, result, why, more = {}) => {
+    const first = await explain(path);
+    assert.equal(first.result, result, `${path}: ${JSON.stringify(first)}\n${server.log}`);
+    assert.match(first.reason, why, path);
+    for (const [name, value] of Object.entries(more)) assert.deepEqual(first[name], value, `${path} ${name}`);
+    assert.equal((await explain(path)).result, result, `${path}: the question changed it`);
+    const visit = await fetchRaw(server, path, { headers });
+    assert.equal(visit.headers['x-nextjs-cache']?.join().toLowerCase(), result === 'none' ? undefined : result, path);
+    return first;
+  };
+
+  // While the app sleeps, the server knows it alone.
+  const home = await check('/', 'hit', /the build made it/i, { page: '/' });
+  assert.ok(home.tags.includes('posts') && home.ageSeconds >= 0, JSON.stringify(home));
+  await check('/made', 'hit', /the build made it/i, { page: '/made', tags: [] });
+  await check('/hi.txt', 'none', /file/);
+  await check('/old', 'none', /307.*\/new/);
+  assert.equal((await explain('/away')).result, 'none');
+  await check('/api/hello', 'none', /API route/);
+
+  await check('/me', 'none', /each visit/, { page: '/me' });
+  await check('/user', 'none', /each visit/, { page: '/user' });
+  await check('/api/now', 'none', /each visit/);
+  // The page for "not found" is in the cache, and says so to the visitor.
+  assert.match((await explain('/nope')).reason, /no page .*404/);
+
+  // The time of the build is over by now, or soon.
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  await check('/timed', 'stale', /2 seconds/, { revalidateSeconds: 2 });
+  for (const end = Date.now() + 10_000; (await explain('/timed')).ageSeconds >= 2; ) assert.ok(Date.now() < end, 'the refresh of the visit');
+
+  const old = await shown(server, '/', headers);
+  assert.equal((await fetchRaw(server, '/api/refresh?tag=posts', { method: 'POST', headers })).status, 200);
+  await check('/', 'miss', /`posts`/);
+  assert.notEqual(await shown(server, '/', headers), old);
+  const fresh = await check('/', 'hit', /app made it/);
+  assert.ok(fresh.ageSeconds < 60 && fresh.tags.includes('posts'), JSON.stringify(fresh));
+  assert.equal((await fetchRaw(server, '/api/later', { method: 'POST', headers })).status, 200);
+  await check('/', 'stale', /`posts`/);
+
+  await check('/blog/new', 'miss', /no version/, { page: '/blog/[slug]' });
+  await check('/blog/new', 'hit', /app made it/);
+  await check('/short/a', 'hit', /the build made it/i, { page: '/blog/[slug]' });
+  await check('/value', 'hit', /the build made it/i);
+
+  // Each of them ran for its visit, and never for a question.
+  for (const [name, count] of [['me', 1], ['user', 1], ['now', 1], ['hello', 1], ['blog', 1]]) {
+    assert.equal(server.log.split(`ran ${name}`).length - 1, count, `${name}\n${server.log}`);
+  }
+  // The other app, in words.
+  const { stdout } = await command('http://two.test/');
+  assert.match(stdout, /^http:\/\/two\.test\/: hit\n(.*\n)*  tags +posts\n/);
+  assert.equal((await server.status()).apps[1].pid, null, 'nothing woke it');
+  for (const [url, why] of [['http://none.test/', /no app/], ['/', /name the host/], ['ftp://one.test/', /address/]]) {
+    await assert.rejects(command(url), ({ code, stderr }) => code === 1 && why.test(stderr), url);
+  }
 });

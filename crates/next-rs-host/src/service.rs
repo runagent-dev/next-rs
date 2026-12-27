@@ -24,6 +24,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::body::{self, BadBody, Body, Error, RequestBody};
+use crate::explain::{Entry, Explained, Question, is_question};
 use crate::external::External;
 use crate::forwarded::{self, Network};
 use crate::headers::{
@@ -336,6 +337,9 @@ impl Service {
             let status = StatusCode::from_u16(*status)?;
             return redirect(&relative(location, &url), status);
         }
+        if let Some(explained) = self.explain_others(&request, &resolution) {
+            return Ok(explained.into_answer());
+        }
         if let Some(url) = &resolution.external_rewrite {
             // The headers of next.config do not go with it (`resolve-routes.ts`), only what the client
             // router needs and the cookies of middleware.
@@ -523,6 +527,79 @@ impl Service {
         Ok(vec![])
     }
 
+    /// What the cache has for a visit of `path` at `host` (OBS-2).
+    pub async fn explain(self: &Arc<Self>, host: &str, path: &str) -> Result<Explained, String> {
+        let request = self.ask_self(&Method::GET, path);
+        let mut request = request.map_err(|_| "the app cannot have this address".to_owned())?;
+        let host = HeaderValue::from_str(host).map_err(|e| e.to_string())?;
+        request.headers_mut().insert(header::HOST, host);
+        request.extensions_mut().insert(Question);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+        let answer = self.answer(request, peer, Asker::Client).await;
+        let mut answer = answer.map_err(|e| e.to_string())?;
+        let explained = answer.extensions_mut().remove();
+        Ok(explained.unwrap_or_else(|| Explained::of_answer(&answer)))
+    }
+
+    /// What to say when something else than a page answers. A visit would send some of them to other servers.
+    fn explain_others(
+        &self,
+        request: &Request<RequestBody>,
+        resolution: &Resolution,
+    ) -> Option<Explained> {
+        if !is_question(request.extensions()) {
+            return None;
+        }
+        if let Some(url) = &resolution.external_rewrite {
+            let why = format!("A rule or the middleware sends it to {url}");
+            return Some(Explained::none(why));
+        }
+        let target = resolution.target.as_ref();
+        let output = target.and_then(|target| self.manifest.output(&target.pathname));
+        let output = output.filter(|(name, _)| !self.error_pages.contains(*name));
+        let Some((_, output)) = output else {
+            let is_redirect = resolution.headers.contains_key(header::LOCATION);
+            let why = "The app has no page for this address, so the visitor gets the one for 404";
+            return (!is_redirect).then(|| Explained::none(why));
+        };
+        let why = match output {
+            Output::Static { .. } => "A file of the build, which never gets old",
+            Output::Image => {
+                "An image. `x-nextjs-cache` of its answer says what the cache of images has"
+            }
+            Output::Function { kind, .. } | Output::Prerender { kind, .. }
+                if *kind == Kind::PagesApi =>
+            {
+                "An API route, which runs for each visit"
+            }
+            _ => return None,
+        };
+        Some(Explained::none(why))
+    }
+
+    async fn explain_build(&self, page: &Prerender, route: &str) -> Explained {
+        let made = tokio::fs::metadata(&page.file).await;
+        let made = made.and_then(|meta| meta.modified()).ok();
+        let tags = page.headers.get(TAGS).into_iter().flatten();
+        let tags = tags.flat_map(|tags| tags.split(',')).map(str::to_owned);
+        Explained::of_build(page, self.page_name(route), tags.collect(), made)
+    }
+
+    async fn explain_worker(
+        &self,
+        request: Request<RequestBody>,
+        invoke: Invoke<'_>,
+        route: &str,
+    ) -> Result<Response<Body>, Error> {
+        let answer = self.invoke(request, invoke).await?;
+        if text(answer.headers(), INVOKE.as_str()) != Some("explained") {
+            return Ok(answer);
+        }
+        let entry = answer.into_body().collect().await?.to_bytes();
+        let entry: Entry = serde_json::from_slice(&entry)?;
+        Ok(Explained::of_worker(entry, self.page_name(route)).into_answer())
+    }
+
     /// A request for an image of the app, with no header of the client: the result is for everybody. As in
     /// `next start`, the app still learns the address of the one who asked first.
     fn ask_self(&self, method: &Method, href: &str) -> Result<Request<RequestBody>, Failure> {
@@ -605,6 +682,9 @@ impl Service {
             // Without a function, the page of the build is the only answer.
             _ => is_text,
         };
+        if let Some(page) = variant.filter(|_| answers && is_question(request.extensions())) {
+            return Ok(self.explain_build(page, route).await.into_answer());
+        }
         if let Some(page) = variant.filter(|_| answers) {
             let page = Page {
                 prerender: page,
@@ -622,8 +702,7 @@ impl Service {
                 if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
-                let has_name = is_ok || is_known(status, response.status());
-                if is_data && !(is_named && has_name) {
+                if is_data && !(is_named && (is_ok || is_known(status, response.status()))) {
                     response.headers_mut().remove("x-nextjs-matched-path");
                 }
                 return Ok(response);
@@ -657,6 +736,9 @@ impl Service {
         route: &str,
     ) -> Result<Response<Body>, Error> {
         let names_route = invoke.names_route;
+        if is_question(request.extensions()) {
+            return self.explain_worker(request, invoke, route).await;
+        }
         let mut response = if self.is_revalidation(request.headers()) {
             self.replace(Some(name), request, invoke).await?
         } else {
@@ -1339,6 +1421,7 @@ impl Service {
             // `false`: they cannot be decoded.
             "params": invoke.params.map(|p| p.unwrap_or(false.into())),
             "refused": invoke.is_refused,
+            "explain": is_question(request.extensions()),
             "authority": self.settings.authority,
         });
         request.headers_mut().insert(INVOKE, for_worker(&message)?);

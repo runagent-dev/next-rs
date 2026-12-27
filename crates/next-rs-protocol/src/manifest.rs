@@ -23,7 +23,7 @@ pub struct Manifest {
     pub base_path: String,
     /// The folder of the app in `files`.
     pub project_dir: PathBuf,
-    /// `.next`, from there.
+    /// `.next`, from there. After `load` the whole path.
     pub dist_dir: PathBuf,
     #[serde(default)]
     pub trailing_slash: bool,
@@ -327,6 +327,22 @@ impl Manifest {
                 file: file.clone(),
             })
         };
+        // The server removes old entries of the cache there.
+        let dist = root.join(&manifest.project_dir).join(&manifest.dist_dir);
+        let is_inside = match dist.canonicalize() {
+            Ok(real) => real != root && real.starts_with(&root),
+            // An app with only files has none.
+            Err(_) => {
+                dist.starts_with(&root) && !dist.components().any(|c| c == Component::ParentDir)
+            }
+        };
+        if !is_inside {
+            return Err(ManifestError::BadFile {
+                output: "distDir".to_owned(),
+                file: dist,
+            });
+        }
+        manifest.dist_dir = dist;
         let outputs = manifest.outputs.iter_mut().chain(&mut manifest.data);
         let not_found = String::from("not found");
         let by_locale = manifest.by_locale.values_mut();

@@ -132,6 +132,9 @@ export function limitMemory(require, bytes) {
   return bytes;
 }
 
+/** The cache of Next.js that stands behind each `FetchCache` of ours. */
+const locals = new WeakMap();
+
 /** As `unstable_cache` and pages without a timer have no end. The server has the same limit. */
 const MONTH = 30 * 24 * 60 * 60;
 
@@ -176,6 +179,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       // A page of the build has no time but that of its file, and that can be when somebody copied the build.
       const stat = async (file) => ({ mtime: new Date(Math.min((await ctx.fs.stat(file)).mtime.getTime(), builtAt)) });
       this.#local = new FileSystemCache({ ...ctx, fs: { ...ctx.fs, stat } });
+      locals.set(this, this.#local);
     }
     resetRequestCache() {
       this.#local.resetRequestCache();
@@ -264,4 +268,92 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     updateTags: (tags, durations) => local.updateTags(tags, durations),
   };
   globalThis[Symbol.for('@next/cache-handlers')] = { FetchCache, DefaultCache };
+}
+
+/** The newest time of a tag that makes an entry of `timestamp` old: `areTagsExpired` and `areTagsStale`. */
+function changedTag(tagsManifest, tags, field, timestamp) {
+  const now = Date.now();
+  return tags.find((tag) => {
+    const at = tagsManifest.get(tag)?.[field];
+    return typeof at === 'number' && at > timestamp && (field === 'stale' || at <= now);
+  });
+}
+
+/** What `FileSystemCache.get` does not give any more, because a tag expired: its tags and its time. */
+async function lost(handler, key, kind) {
+  try {
+    const FileSystemCache = handler.constructor;
+    const known = FileSystemCache.memoryCache?.get(key);
+    if (known) return known;
+    // `getRouteCacheKey`: the build has the name without the owner.
+    const marker = key.indexOf('/$/');
+    const body = kind === 'APP_ROUTE' ? '.body' : '.html';
+    for (const name of marker === -1 ? [key] : [key, key.slice(marker + 2)]) {
+      try {
+        const file = handler.getFilePath(name + body, kind);
+        const meta = JSON.parse(await handler.fs.readFile(file.slice(0, -body.length) + '.meta', 'utf8'));
+        return { lastModified: meta.routeCacheLastModified ?? (await handler.fs.stat(file)).mtime.getTime(), value: { headers: meta.headers }, cacheControl: meta.cacheControl };
+      } catch {
+        // The other name, if there is one.
+      }
+    }
+  } catch {
+    // A handler of the app has no such thing.
+  }
+}
+
+/**
+ * Lets the handler of a file find the entry of a request in the cache as always, and calls `tell` with what is there
+ * instead of using it (OBS-2). So nothing of the app runs. All handlers with a cache ask for it with `handleResponse`
+ * (server/route-modules/route-module.ts), also when the page has no key because each visit makes it.
+ */
+const explained = new WeakSet();
+export function explainCache(require, routeModule, req, tell) {
+  questions.set(req, tell);
+  if (explained.has(routeModule)) return;
+  explained.add(routeModule);
+  const { handleResponse } = routeModule;
+  routeModule.handleResponse = function (args) {
+    const answer = questions.get(args.req);
+    if (!answer) return handleResponse.call(this, args);
+    lookUp(require, this, args).then((found) => answer(undefined, found), answer);
+    // The handler has nothing more to do.
+    return new Promise(() => {});
+  };
+}
+/** Who waits for the answer, by request. */
+const questions = new WeakMap();
+
+async function lookUp(require, routeModule, { req, nextConfig, cacheKey, isFallback, previewProps, prerenderManifest, isRoutePPREnabled, isMinimalMode }) {
+  if (!cacheKey) return { result: 'none' };
+  const { tagsManifest } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js');
+  const cache = await routeModule.getIncrementalCache(req, nextConfig, previewProps, prerenderManifest, isMinimalMode);
+  // Both are only of this request. The entry has the time that `IncrementalCache.get` keeps to itself.
+  const handler = cache.cacheHandler;
+  let raw, key;
+  if (handler) {
+    const { get } = handler;
+    handler.get = async function (...args) {
+      key = args[0];
+      raw = await get.apply(this, args);
+      return raw;
+    };
+  }
+  const context = routeModule.getResponseCache(req).getCacheContext(isRoutePPREnabled, isFallback);
+  const entry = await cache.get(cacheKey, context);
+  // As `ResponseCache.handleGet`: with -1 the visitor waits for a new version, as without any.
+  const result = !entry || entry.isStale === -1 ? 'miss' : entry.isStale ? 'stale' : 'hit';
+  const old = raw ?? (key && !entry ? await lost(locals.get(handler) ?? handler, key, context.kind) : undefined);
+  const { lastModified } = old ?? {};
+  const cacheControl = entry?.cacheControl ?? old?.cacheControl;
+  const tags = old?.value?.headers?.['x-next-cache-tags']?.split(',') ?? [];
+  const has = (field) => (lastModified > 0 && result !== 'hit' ? changedTag(tagsManifest, tags, field, lastModified) : undefined);
+  return {
+    result,
+    lastModified: lastModified > 0 ? lastModified : undefined,
+    revalidate: cacheControl?.revalidate || undefined,
+    expire: cacheControl?.expire,
+    tags,
+    tag: has('expired') ?? has('stale'),
+  };
 }

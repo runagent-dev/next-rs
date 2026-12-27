@@ -39,6 +39,7 @@ Every tool lives in `scripts/` and prints its usage with `help`.
 | `cargo run -p next-rs-cli -- build <app>`, then `start <app>/.next-rs` | Build and serve an app |
 | `next-rs serve -c next-rs.toml`, then `next-rs status` | Serve many builds by host name, and see what each uses. `serve --help` shows the file |
 | `next-rs purge <app> --path <path>` or `--tag <tag>` | Make pages of a running app new |
+| `next-rs cache explain <url>` | What the next visit gets from the cache of a running app, and why |
 | `cargo build && node --test compat/server/*.test.mjs` | Compare the server with `next start` |
 | `cargo run -p next-rs-cli -- analyze <dir>` | The tier each route of an app can use, with reasons |
 | `node scripts/scan.mjs run` | The same for the real apps in `compat/real-apps.json` |

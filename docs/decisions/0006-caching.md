@@ -1,6 +1,6 @@
 # 0006: caching starts on one server, and a shared store comes next
 
-Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6, CAC-8, CAC-9, OBS-2.
+Date: 2026-12-27. Status: accepted for Phase 3. Requirements: CAC-2 to CAC-6, CAC-8, CAC-9, OBS-2.
 
 ## The order
 
@@ -19,7 +19,11 @@ Date: 2026-12-27. Status: in progress for Phase 3. Requirements: CAC-2 to CAC-6,
 7. Nobody gets the answer of another user (CAC-5). Tested with many users at once, two servers and one Redis. Rust
    keeps no answer for later yet, and Next.js has only the path in its keys. When BSY-2 and BSY-3 add such answers,
    their keys come from `allowQuery` and `allowHeader` of the build.
-8. The explanation of each result (OBS-2).
+8. `next-rs cache explain <url>` says what the next visit of an address gets, hit, stale or miss, with the age, the tags
+   and the reason (OBS-2). Done, for the apps of `next-rs serve`. The question goes the way of a visit, and the worker
+   stops at the place where every handler of Next.js asks for the cache (`handleResponse`). So the key and the answer
+   are those of a visit, also with a `cacheHandler` of the app, but no page runs. The middleware does. It does not look
+   into the data within a page (`fetch`, `unstable_cache`, `'use cache'`).
 
 To run on other platforms, such as Cloudflare Workers, is not a goal. "Other backends" means other stores for the
 cache. Decided by the owner of the project on 2026-12-27.

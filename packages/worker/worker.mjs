@@ -12,6 +12,7 @@
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
 // lists, params, refused, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
 // of the query that are lists; with `keepCookies`, those in `headers` stay when the handler sets others.
+// With `explain`, nothing of the app runs: the answer is JSON that says what the cache has (`explainCache`).
 // Or { middleware: <path and query>, authority } runs the middleware. Its answer is in x-next-rs too:
 // { status, headers, inferred }, with the body as it is; `inferred` says that Next.js added the locale to a rewrite. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
@@ -23,7 +24,7 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, earlierMeta, etagOf, limitMemory, prepare, properError, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
+import { addTags, earlierMeta, etagOf, explainCache, limitMemory, prepare, properError, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
 import { openStore } from './store.mjs';
 
 const PROTOCOL = 5;
@@ -106,6 +107,8 @@ const send = (message) => {
 const revalidated = [];
 
 const handlers = new Map();
+/** What a handler asks for the cache. */
+const routeModules = new WeakMap();
 /** The handler that a file exports, loaded on first use. */
 function load(file) {
   let handler = handlers.get(file);
@@ -113,7 +116,10 @@ function load(file) {
     // A module with top-level await is a promise.
     handler = Promise.resolve(require(join(files, file))).then((m) => {
       watchRevalidation(require, revalidated, (tag, { stale, expired } = {}) => send({ type: 'cache.revalidateTag', tag, stale, expired }));
-      return m.handler ?? m.default?.handler ?? m.default;
+      const handler = m.handler ?? m.default?.handler ?? m.default;
+      const routeModule = m.routeModule ?? m.default?.routeModule;
+      if (routeModule) routeModules.set(handler, routeModule);
+      return handler;
     });
     handlers.set(file, handler);
     // Try again next time: the failure may be one of start-up order (a database, for example).
@@ -298,6 +304,22 @@ async function invoke(file, req, res, meta) {
   await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
 }
 
+/** Says what the cache has for a request, without the app. */
+async function explain(file, req, res, meta) {
+  const routeModule = routeModules.get(await load(file));
+  if (!routeModule) throw new Error('this build has no cache to ask');
+  const found = await new Promise((resolve, reject) => {
+    explainCache(require, routeModule, req, (error, found) => (error ? reject(error) : resolve(found)));
+    // It ends by itself only when it does not ask for the cache.
+    invoke(file, req, res, meta).then(() => resolve(), reject);
+  });
+  if (!found || res.headersSent) return res.end();
+  for (const name of res.getHeaderNames()) res.removeHeader(name);
+  res.statusCode = 200;
+  res.setHeader(INVOKE_HEADER, 'explained');
+  res.end(JSON.stringify(found));
+}
+
 /** Removes a header in each place where the app can see it. */
 function dropHeader(req, name) {
   delete req.headers[name];
@@ -319,7 +341,7 @@ function takeMessage(req) {
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   let isBeforePage = false;
   try {
-    const { middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
+    const { middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, explain: isQuestion, locale, defaultLocale, hasHost } = takeMessage(req);
     if (hasHost === false) dropHeader(req, 'host');
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
@@ -336,7 +358,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
     if (refused) throw new Error('To use a multi-match in the destination you must add `*` at the end of the param name to signify it should repeat. https://nextjs.org/docs/messages/invalid-multi-match');
     if (!isDecoded) throw new NotDecodable('Failed to decode a parameter of the path');
-    await invoke(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
+    await (isQuestion ? explain : invoke)(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
   } catch (error) {
     console.error(error);
     if (res.headersSent) return res.destroy();

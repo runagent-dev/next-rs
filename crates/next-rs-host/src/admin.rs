@@ -24,6 +24,7 @@ use tokio::time::sleep;
 
 use crate::apps::{Apps, Site};
 use crate::body::{self, Body};
+use crate::explain::{self, Explained};
 use crate::service::plain;
 
 /// A socket that only the user of this server can open (SEC-5).
@@ -160,11 +161,14 @@ async fn answer<T>(request: &http::Request<T>, apps: Arc<Apps>) -> Response<Body
             let query = request.uri().query().unwrap_or_default();
             return match purge(query, &apps).await {
                 Ok(()) => plain(StatusCode::OK, "OK"),
-                Err((status, why)) => {
-                    let mut response = Response::new(body::full(why));
-                    *response.status_mut() = status;
-                    response
-                }
+                Err((status, why)) => refusal(status, why),
+            };
+        }
+        (&Method::GET, "/explain") => {
+            let query = request.uri().query().unwrap_or_default();
+            return match explain(query, &apps).await {
+                Ok(explained) => as_json(&json!(explained)),
+                Err((status, why)) => refusal(status, why),
             };
         }
         _ => return plain(StatusCode::NOT_FOUND, "Not Found"),
@@ -173,10 +177,36 @@ async fn answer<T>(request: &http::Request<T>, apps: Arc<Apps>) -> Response<Body
     let Ok(status) = spawn_blocking(move || status(&apps)).await else {
         return plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    let mut response = Response::new(body::full(status.to_string()));
+    as_json(&status)
+}
+
+fn refusal(status: StatusCode, why: String) -> Response<Body> {
+    let mut response = Response::new(body::full(why));
+    *response.status_mut() = status;
+    response
+}
+
+fn as_json(value: &Value) -> Response<Body> {
+    let mut response = Response::new(body::full(value.to_string()));
     let json = HeaderValue::from_static("application/json");
     response.headers_mut().insert(header::CONTENT_TYPE, json);
     response
+}
+
+/// `url`: a whole address, because its host says which app.
+async fn explain(query: &str, apps: &Apps) -> Result<Explained, (StatusCode, String)> {
+    let mut query = url::form_urlencoded::parse(query.as_bytes());
+    let url = query.find(|(name, _)| name == "url");
+    let url = url.map_or_default(|(_, url)| url);
+    let (host, path) = explain::split(&url).ok_or_else(|| {
+        let why = "expected a whole address, such as https://example.com/blog: name the host too";
+        (StatusCode::BAD_REQUEST, why.to_owned())
+    })?;
+    let site = apps.at(&host);
+    let site =
+        site.ok_or_else(|| (StatusCode::NOT_FOUND, format!("no app has the host {host}")))?;
+    let explained = site.explain(&host, &path).await;
+    explained.map_err(|why| (StatusCode::UNPROCESSABLE_ENTITY, why))
 }
 
 /// `app`, and `tag` or `path`.

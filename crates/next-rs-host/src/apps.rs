@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::body::Body;
+use crate::explain::Explained;
 use crate::limit::{self, Folders};
 use crate::proxy::Proxy;
 use crate::server::{App, Options};
@@ -75,11 +76,7 @@ impl Site {
     ) -> Result<Self, Box<dyn Error>> {
         let manifest = Manifest::load(&app.build)?;
         let router = Router::new(manifest.router_config())?;
-        let dist = app
-            .build
-            .join("files")
-            .join(&manifest.project_dir)
-            .join(&manifest.dist_dir);
+        let dist = manifest.dist_dir.clone();
         let mut worker = app.worker;
         let name = Arc::clone(&worker.name);
         worker.env.extend(own_address(&options.hostname, own_port));
@@ -181,6 +178,12 @@ impl Site {
         Ok(())
     }
 
+    /// What the cache has for an address of the app (OBS-2).
+    pub async fn explain(&self, host: &str, path: &str) -> Result<Explained, String> {
+        let answer = self.service.explain(host, path);
+        log::of(Arc::clone(&self.name), answer).await
+    }
+
     pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let answer = self.service.handle(request, peer);
@@ -233,6 +236,11 @@ impl Apps {
     /// The app that answers for every name.
     pub fn only(&self) -> Option<&Arc<Site>> {
         self.all.iter().find(|site| site.hosts.is_none())
+    }
+
+    /// The app with this host, which can have a port.
+    pub fn at(&self, host: &str) -> Option<&Arc<Site>> {
+        self.by_host.get(&name_of(host)).or_else(|| self.only())
     }
 
     /// The app that the request names, or what to answer when there is none.

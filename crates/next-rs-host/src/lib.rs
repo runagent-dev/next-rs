@@ -10,6 +10,7 @@ mod apps;
 mod body;
 mod compress;
 mod etag;
+mod explain;
 mod external;
 mod files;
 mod forwarded;

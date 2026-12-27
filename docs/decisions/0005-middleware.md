@@ -80,6 +80,9 @@ as in `next start`. Files keep their address.
   And the client router hears of `q=a/b` here for two segments, as the page does, where `next start` tells it `q=ab`.
 - With `i18n` and `assetPrefix: '/cdn'`, the page for the 404 of `/cdn/fr/a` is in French, and in `next start` in the
   default language.
+- The value of a header such as `https://x.test/:path*` has no `:path*` here when it is absent. `next start` sends that text.
+- With `i18n` and a base path, middleware that rewrites the data of a page in another language than the default one
+  (`nextUrl.clone()` with a new `pathname`) leads to that data. `next start` answers 404.
 - With a base path, `/_next/data/<build>/a.json` outside of it is 404 in both. The body is `{}` in `next start`, and here
   the page for 404.
 - With `i18n`, an address such as `/en/a` can be a page of both folders. `next start` chooses by how the client wrote

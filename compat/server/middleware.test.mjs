@@ -309,19 +309,21 @@ describe('middleware', { concurrency: 4 }, () => {
     });
   }
 
-  test('RTE-1 RTE-2 data names the deployment that it is from', { skip, concurrency: 8 }, async (t) => {
-    const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, "deploymentId: 'demo-1'") });
-    const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
-    const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
-    for (const server of servers) {
-      const { headers } = await fetchRaw(server, `/_next/data/${buildId}/old/1.json`);
-      assert.deepEqual(headers['x-nextjs-deployment-id'], ['demo-1']);
-    }
-    await compare(t, app, servers, ['/', '/static', '/dash', '/blog/built', '/legacy', '/old/1', '/nope'].flatMap((path) => [
-      ['GET', path], ['GET', `${path}?_rsc`, rsc], ['GET', `${path}?_rsc=_i_aeImnuN6u1u1r`, { ...rsc, 'next-router-prefetch': '1', 'next-router-segment-prefetch': '/_tree' }],
-      ['GET', `/_next/data/BUILD${path}.json`], ['GET', `/_next/data/BUILD${path}.json`, as('nothing')],
-    ]));
-  });
+  for (const base of ['', '/base']) {
+    test(`RTE-1 RTE-2 data names the deployment that it is from${base && ', with a base path'}`, { skip, concurrency: 8 }, async (t) => {
+      const app = await build('fixtures/apps/middleware', { prepare: (dir) => configure(dir, `deploymentId: 'demo-1'${base && `, basePath: '${base}'`}`) });
+      const servers = await Promise.all([nextStart(app, { hostname }), nextRs(app, { hostname })]);
+      const buildId = readFileSync(join(app, '.next/BUILD_ID'), 'utf8');
+      for (const server of servers) {
+        const { headers } = await fetchRaw(server, `${base}/_next/data/${buildId}/old/1.json`);
+        assert.deepEqual(headers['x-nextjs-deployment-id'], ['demo-1']);
+      }
+      await compare(t, app, servers, ['/', '/static', '/dash', '/blog/built', '/legacy', '/old/1', '/nope'].flatMap((path) => [
+        ['GET', base + path], ['GET', `${base}${path}?_rsc`, rsc], ['GET', `${base}${path}?_rsc=_i_aeImnuN6u1u1r`, { ...rsc, 'next-router-prefetch': '1', 'next-router-segment-prefetch': '/_tree' }],
+        ['GET', `${base}/_next/data/BUILD${path === '/' ? '/index' : path}.json`], ['GET', `${base}/_next/data/BUILD${path === '/' ? '/index' : path}.json`, as('nothing')],
+      ]));
+    });
+  }
 
   test('RTE-6 middleware of an app without a pages folder equals next start', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/app-only', { prepare: (dir) => cpSync(join(root, 'fixtures/apps/middleware/proxy.js'), join(dir, 'proxy.js')) });

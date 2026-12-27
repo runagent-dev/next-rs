@@ -499,6 +499,13 @@ impl Supervisor {
         self.shared.latest.load(Ordering::Relaxed)
     }
 
+    /// Whether a worker runs or starts.
+    #[must_use]
+    pub fn is_awake(&self) -> bool {
+        let state = &self.shared.status.borrow().state;
+        matches!(state, State::Starting | State::Ready(_))
+    }
+
     /// The worker if one is ready. Starts nothing.
     #[must_use]
     pub fn current(&self) -> Option<Arc<Worker>> {

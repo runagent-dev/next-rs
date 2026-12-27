@@ -212,7 +212,7 @@ pub async fn watch(apps: Vec<Folders>, limit: u64) {
     let mut pause = LOOK;
     loop {
         // Only a worker writes. The last look at one is after its end.
-        let was_running = apps.iter().any(|app| app.supervisor.current().is_some());
+        let was_running = apps.iter().any(|app| app.supervisor.is_awake());
         // One can start and end between two looks.
         let starts: u64 = apps.iter().map(|app| app.supervisor.starts()).sum();
         if was_running || is_first || starts != last_starts {

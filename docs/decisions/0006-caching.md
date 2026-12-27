@@ -67,7 +67,8 @@ own keeps that one.
   back. Each server then works alone. What the app revalidates meanwhile reaches the others when Redis is back.
   It then gets a new time. A server that did not know of it can have made a page meanwhile from the old data, and that
   page would count as newer. So some pages are made once more after a break. This is so for tags, and for the pages of
-  `res.revalidate()` with their data.
+  `res.revalidate()` with their data. What the app wanted and a version that the timer made are two different news, so
+  that the second one never hides the first.
 - **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
   have to run the same build: build once and copy it. A key ends 30 days after its version was made. A server that still
   has that version shares it again on the next visit.
@@ -82,7 +83,7 @@ What the operator has to do:
 When a server cannot make a new version of a page, it keeps the old one for some seconds, as Next.js does, and only for
 itself. The others do not get it.
 
-Limits: an entry of more than 64 MiB is not shared, and the names of all revalidated tags stay for as long as a server
+Limits: an entry of more than 64 MiB is not shared (the others hear that theirs is old), and the names of all revalidated tags stay for as long as a server
 of the build runs, and so do those of what `res.revalidate()` made again. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
 (NTP), as with every shared cache of Next.js: its entries and its tags have the times of the machines that made them.
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
@@ -91,7 +92,8 @@ is not shared.
 A page that was not found during the build, was published, and is not found again with a timer of 3 to 30 seconds is made
 on each visit when Redis lost it: such a 404 looks like one that Next.js keeps because the app failed. The answer is right.
 
-A server that starts waits up to five seconds for a Redis that takes the connection and does not answer.
+A server that starts waits up to five seconds for a Redis that takes the connection and does not answer, or has very
+many news. It has two connections for each app: Redis ends one that listens when more than 32 MB wait for it.
 
 With a `proxy.js`, `unstable_cache` in an API route keeps its value, as without one. `next start` makes it again for each
 request then, because the proxy leaves a cache without a handler (`server/web/adapter.ts`).

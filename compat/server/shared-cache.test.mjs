@@ -268,6 +268,58 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  test("CAC-8 a slow 'use cache' function runs once for a revalidation", { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({ cacheComponents: true }).prepare(dir);
+        writeFileSync(join(dir, 'app/posts.js'), "export async function posts() {\n  'use cache';\n  await new Promise((resolve) => setTimeout(resolve, 1500));\n  console.log('ran posts');\n  return Date.now();\n}\n");
+        writeFileSync(join(dir, 'pages/api/again.js'), "export default async (req, res) => {\n  await res.revalidate('/');\n  res.end('done');\n};\n");
+      },
+    });
+    const server = await nextRs(copy(t, nextRs, app, 1), withRedis(await redis(t)));
+    await shown(server, '/data');
+    const runs = () => server.log.split('ran posts').length;
+    const before = runs();
+    assert.equal((await fetchRaw(server, '/api/again')).status, 200);
+    const page = await shown(server, '/');
+    assert.equal(await shown(server, '/data'), page);
+    assert.equal(runs() - before, 1);
+  });
+
+  test('CAC-8 a server starts with very many news, and shares a large page', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({}).prepare(dir);
+        mkdirSync(join(dir, 'pages/large'), { recursive: true });
+        writeFileSync(join(dir, 'pages/large/[size].jsx'), "export const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = ({ params }) => ({ props: { made: Date.now(), size: Number(params.size) } });\nexport default ({ made, size }) => <><p>{`page=${made};`}</p><i>{'x'.repeat(size * 2 ** 20)}</i></>;\n");
+        writeFileSync(join(dir, 'pages/api/large.js'), "export default async (req, res) => {\n  await res.revalidate(`/large/${req.query.size}`);\n  res.end('done');\n};\n");
+      },
+    });
+    const store = await redis(t);
+    const a = await nextRs(copy(t, nextRs, app, 1), withRedis(store));
+    const own = await client(t, store);
+    const [news] = (await own.keys('*')).filter((key) => key.endsWith(':news'));
+    await refreshMade(a);
+    for (const end = Date.now() + 10_000; !(await own.hKeys(news)).some((field) => field.includes('/made')); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'no news');
+    // Far more than 32 MB, which a connection with a subscription gets at most (`client-output-buffer-limit`).
+    for (let i = 0; i < 40; i++) {
+      const fields = Array.from({ length: 5000 }, (_, n) => `tag:${i}-${n}-${'x'.repeat(100)}`);
+      await own.hSet(news, Object.fromEntries(fields.map((field) => [field, JSON.stringify({ at: Date.now(), what: { tag: { tag: field.slice(4), stale: null, expired: Date.now() } } })])));
+    }
+    const b = await nextRs(copy(t, nextRs, app, 2), withRedis(store));
+    for (const end = Date.now() + 40_000; (await shown(b, '/made')) !== (await shown(a, '/made')); await new Promise((resolve) => setTimeout(resolve, 100))) assert.ok(Date.now() < end, b.log);
+    // The first one is shared, and the second one is too large for that. The others still hear that it is new.
+    for (const size of [38, 70]) {
+      const path = `/large/${size}`;
+      await shown(a, path);
+      const old = await shown(b, path);
+      assert.equal((await fetchRaw(a, `/api/large?size=${size}`)).status, 200);
+      const now = await changed(b, path, old, `${size} MiB: the other server is still old`);
+      if (size < 64) assert.equal(now, await shown(a, path), 'not shared');
+    }
+    assert.doesNotMatch(a.log + b.log, /Redis does not work/);
+  });
+
   for (const [name, away, back] of [['is gone', 'stop', 'start'], ['hangs', 'pause', 'resume']]) {
     test(`CAC-8 a page that another server made from old data while Redis ${name} does not stay`, { skip }, async (t) => {
       const app = await build('fixtures/apps/cache-redis', {
@@ -355,13 +407,18 @@ describe('the extra redis', { concurrency: 3 }, () => {
     assert.doesNotMatch(b.log, /Redis/);
   });
 
-  for (const [name, isFirstAway] of [['that made it again', true], ['that did not hear of it', false]]) test(`CAC-8 a page that was made from old data does not win after a break of Redis for the server ${name}`, { skip }, async (t) => {
+  for (const [name, isFirstAway, isTimed] of [
+    ['that made it again', true, false],
+    ['that did not hear of it', false, false],
+    ['that made it again, also with a timer', true, true],
+    ['that did not hear of it, also with a timer', false, true],
+  ]) test(`CAC-8 a page that was made from old data does not win after a break of Redis for the server ${name}`, { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', {
       prepare(dir) {
         plain({}).prepare(dir);
         // Two pages with the same data, which they keep.
         mkdirSync(join(dir, 'pages/late'), { recursive: true });
-        writeFileSync(join(dir, 'pages/late/[id].jsx'), "import { unstable_cache } from 'next/cache';\nconst read = unstable_cache(async () => Date.now(), ['read'], { revalidate: 3600 });\nexport const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = async () => ({ props: { posts: await read(), made: Date.now() } });\nexport default ({ made, posts }) => <p>{`page=${made} posts=${posts};`}</p>;\n");
+        writeFileSync(join(dir, 'pages/late/[id].jsx'), "import { unstable_cache } from 'next/cache';\nconst read = unstable_cache(async () => Date.now(), ['read'], { revalidate: 3600 });\nexport const getStaticPaths = () => ({ paths: PATHS, fallback: 'blocking' });\nexport const getStaticProps = async () => ({ props: { posts: await read(), made: Date.now() }REVALIDATE });\nexport default ({ made, posts }) => <p>{`page=${made} posts=${posts};`}</p>;\n".replace('PATHS', isTimed ? "['/late/2']" : '[]').replace('REVALIDATE', isTimed ? ', revalidate: 8' : ''));
         writeFileSync(join(dir, 'pages/api/late.js'), "export default async (req, res) => {\n  await res.revalidate('/late/2');\n  res.end('done');\n};\n");
       },
     });
@@ -369,6 +426,8 @@ describe('the extra redis', { concurrency: 3 }, () => {
     const way = await wayTo(t, store);
     const [a, b] = await Promise.all((isFirstAway ? [way, store] : [store, way]).map((to, n) => nextRs(copy(t, nextRs, app, n), withRedis(to))));
     const posts = async (server, path) => Number(/posts=(\d+)/.exec(await shown(server, path))[1]);
+    // The page of the build is old by then, so that a visit makes it again.
+    if (isTimed) await new Promise((resolve) => setTimeout(resolve, 8000));
     const old = await posts(a, '/late/1');
     for (const end = Date.now() + 10_000; (await posts(b, '/late/1')) !== old; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'not shared');
     // So it has the data too, not only a page.
@@ -379,7 +438,9 @@ describe('the extra redis', { concurrency: 3 }, () => {
     assert.ok(now > old);
     await new Promise((resolve) => setTimeout(resolve, 20));
     // The newer page of the two, with the older data.
-    assert.equal(await posts(b, '/late/2'), old);
+    const first = await shown(b, '/late/2');
+    const other = isTimed ? await changed(b, '/late/2', first) : first;
+    assert.ok(Number(/posts=(\d+)/.exec(other)[1]) <= old);
     way.open();
     for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
       const [one, two] = [await shown(b, '/late/2'), await shown(a, '/late/2')];

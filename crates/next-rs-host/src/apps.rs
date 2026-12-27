@@ -138,15 +138,12 @@ impl Site {
                     supervisor.hear(&change);
                     note(&tag.tag);
                 }
-                What::Page(_) => {
-                    let key = what.field();
-                    let path = path_of(&key).map(service::readable);
+                What::Page(key) | What::Asked(key) => {
+                    let path = path_of(key).map(service::readable);
                     if let Some(name) = path.and_then(|path| pages.get(&*path)) {
                         service.replaced(name);
                     }
                 }
-                // Only the workers have it.
-                What::Data(_) => {}
             };
             let run = log::of(Arc::clone(&name), Arc::clone(&shared).run(heard));
             (shared, AbortOnDropHandle::new(tokio::spawn(run)))

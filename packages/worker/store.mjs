@@ -32,7 +32,6 @@ export function openStore(path, onForget) {
   const ask = (body) =>
     new Promise((resolve) => {
       const size = body.reduce((sum, part) => sum + part.length, 0);
-      if (size > MAX_FRAME) console.error(`next-rs worker: a cache entry of ${size} bytes is too long to share`);
       if (!isOpen || size > MAX_FRAME) return resolve({ status: NO_REDIS, replaced: 0 });
       last = (last % 0xffffffff) + 1;
       waiting.set(last, resolve);
@@ -88,7 +87,15 @@ export function openStore(path, onForget) {
      */
     async put(key, at, age, value, isAsked) {
       const name = Buffer.from(key);
-      const { status } = await ask([Buffer.from([isAsked ? 2 : 1]), time(at), number(Math.min(Math.max(Math.ceil(age) || 0, 1), 0xffffffff)), number(name.length), name, ...pack(value)]);
+      const head = (kind) => [Buffer.from([isAsked ? kind + 1 : kind]), time(at), number(Math.min(Math.max(Math.ceil(age) || 0, 1), 0xffffffff)), number(name.length), name];
+      let body = [...head(1), ...pack(value)];
+      const size = body.reduce((sum, part) => sum + part.length, 0);
+      if (size > MAX_FRAME) {
+        console.error(`next-rs worker: a cache entry of ${size} bytes is too long to share`);
+        // The others still have to know that theirs is old.
+        body = head(3);
+      }
+      const { status } = await ask(body);
       return status === YES;
     },
   };

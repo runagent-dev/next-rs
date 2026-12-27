@@ -15,7 +15,7 @@
 //!   servers that start later. It is also the name of the channel that tells the others. Each server that runs
 //!   has a mark in it, `server:<id>`: without its mark, Redis lost the news.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,9 +85,6 @@ pub struct News {
     /// Milliseconds since 1970. The newest wins.
     at: f64,
     pub what: What,
-    /// The app wanted it to be new: a tag, or `res.revalidate()`. Otherwise its time was over.
-    #[serde(default)]
-    is_asked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,11 +92,11 @@ pub struct News {
 pub enum What {
     /// The app revalidated it.
     Tag(Tag),
-    /// A page has a newer version, and those that the others have are old: its key, without `page:`.
+    /// A page of the build has a newer version: its key.
     Page(String),
-    /// The same for other things that the app wanted to be new (`res.revalidate()`): the data in a page, for example.
-    /// The whole key.
-    Data(String),
+    /// The app wanted this to be new (`res.revalidate()`): the key of a page, or of the data in it. Versions from
+    /// before are old, as with a tag. It is not in `Page`, or a later version by the timer would hide it.
+    Asked(String),
 }
 
 impl What {
@@ -107,9 +104,10 @@ impl What {
     pub fn field(&self) -> String {
         match self {
             Self::Tag(tag) => format!("tag:{}", tag.tag),
-            Self::Page(path) => format!("page:{path}"),
-            // Before those of pages, so that nobody makes a new page from old data.
-            Self::Data(key) => format!("data:{key}"),
+            Self::Page(key) => key.clone(),
+            // Data first, so that nobody makes a new page from old data.
+            Self::Asked(key) if key.starts_with("page:") => format!("asked:2:{key}"),
+            Self::Asked(key) => format!("asked:1:{key}"),
         }
     }
 }
@@ -163,10 +161,10 @@ static TELL: LazyLock<Script> = LazyLock::new(|| {
 struct Known {
     all: HashMap<String, News>,
     unsent: BTreeMap<String, News>,
-    /// What the app wanted to be new here and no other server may know yet. `unsent` also has what Redis lost.
-    untold: HashSet<String>,
-    /// When this server heard too late of a page or of data that the app wanted to be new. What anybody made of it
-    /// before can be from old data.
+    /// What the app wanted to be new here and no other server may know yet, and since when. `unsent` also has what
+    /// Redis lost.
+    untold: HashMap<String, f64>,
+    /// When this server heard too late of an `Asked`. What anybody made of it before can be from old data.
     late: HashMap<String, f64>,
 }
 
@@ -192,6 +190,13 @@ fn renew(tag: &mut Tag, now: f64) {
     if tag.expired.is_some_and(|expired| expired <= now) {
         tag.expired = Some(now);
     }
+}
+
+struct Connections {
+    /// Hears the news. Redis ends a connection with a subscription when more than 32 MB wait for it, so it does
+    /// nothing else (`client-output-buffer-limit`).
+    listener: MultiplexedConnection,
+    commands: MultiplexedConnection,
 }
 
 pub struct Shared {
@@ -249,24 +254,19 @@ impl Shared {
 
     /// Tells all servers that the app revalidated a tag here.
     pub fn tell_tag(&self, Change { at, tag }: &Change) {
-        self.tell(What::Tag(tag.clone()), *at, true);
+        self.tell(What::Tag(tag.clone()), *at);
     }
 
     /// What an earlier run of this server knew. Redis can have something newer by now, or only something older.
     pub fn remember(&self, Change { at, tag }: &Change) {
         let (at, what) = (*at, What::Tag(tag.clone()));
         let field = what.field();
-        let news = News {
-            at,
-            what,
-            is_asked: true,
-        };
-        self.hear(news, false, &|_, _| {});
+        self.hear(News { at, what }, false, &|_, _| {});
         // Perhaps Redis was away at the end of that run.
-        self.known().untold.insert(field);
+        self.known().untold.insert(field, at);
     }
 
-    fn tell(&self, what: What, at: f64, is_asked: bool) {
+    fn tell(&self, what: What, at: f64) {
         let field = what.field();
         let mut known = self.known();
         // The clock can go back, and one millisecond can have two of them. The last one is right.
@@ -275,12 +275,13 @@ impl Shared {
             Some(last) if last.at >= at => return,
             _ => at,
         };
-        if is_asked {
-            known.untold.insert(field.clone());
+        match what {
+            What::Tag(_) => drop(known.untold.insert(field.clone(), at)),
+            // Its time can be when a slow function started.
+            What::Asked(_) => drop(known.untold.insert(field.clone(), now())),
+            What::Page(_) => {}
         }
-        // A newer version does not take back what the app wanted.
-        let is_asked = is_asked || known.all.get(&field).is_some_and(|last| last.is_asked);
-        let news = News { at, what, is_asked };
+        let news = News { at, what };
         known.all.insert(field.clone(), news.clone());
         known.unsent.insert(field, news);
         drop(known);
@@ -289,8 +290,14 @@ impl Shared {
 
     /// Waits until the news of the others are here, or until it is clear that they do not come now.
     pub async fn ready(&self) {
-        // An error is impossible: we have the sender.
-        let _ = self.tried.subscribe().wait_for(|tried| *tried).await;
+        let mut tried = self.tried.subscribe();
+        // Not longer, also when Redis has very many news. The visits until then count as made without Redis.
+        if timeout(CONNECT, tried.wait_for(|tried| *tried))
+            .await
+            .is_err()
+        {
+            self.tried.send_replace(true);
+        }
     }
 
     /// Waits a moment until the others know what happened here last.
@@ -314,16 +321,15 @@ impl Shared {
         let mut is_told = false;
         loop {
             let (sender, mut pushes) = mpsc::unbounded_channel();
-            let error = match timeout(CONNECT, self.connect(sender, &heard)).await {
-                Ok(Ok(connection)) => {
+            let error = match self.connect(sender, &heard).await {
+                Ok(connections) => {
                     self.tried.send_replace(true);
                     if std::mem::take(&mut is_told) {
                         log::info(format_args!("Redis works again"));
                     }
-                    self.stay(connection, &mut pushes, &heard).await
+                    self.stay(connections, &mut pushes, &heard).await
                 }
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => "no answer".to_owned(),
+                Err(error) => error.to_string(),
             };
             self.link.send_replace(None);
             self.tried.send_replace(true);
@@ -341,26 +347,23 @@ impl Shared {
         &self,
         pushes: mpsc::UnboundedSender<PushInfo>,
         heard: &(impl Fn(&What, f64) + Send),
-    ) -> Result<MultiplexedConnection, RedisError> {
+    ) -> Result<Connections, RedisError> {
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(PATIENCE))
             // Of everything but the questions of workers, which do not wait as long.
             .set_response_timeout(Some(CONNECT))
             .set_push_sender(pushes);
-        let client = &self.client;
-        let mut connection = client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await?;
+        let open = async || {
+            let open = self
+                .client
+                .get_multiplexed_async_connection_with_config(&config);
+            let late = |_| io::Error::from(io::ErrorKind::TimedOut);
+            timeout(CONNECT, open).await.map_err(late)?
+        };
+        let (mut listener, mut connection) = (open().await?, open().await?);
         // First this one: what comes meanwhile is in one of them or in both.
-        connection.subscribe(self.news_key()).await?;
-        let mut all = redis::cmd("HGETALL");
-        all.arg(self.news_key());
-        let all: HashMap<String, Vec<u8>> = all.query_async(&mut connection).await?;
-        // In their order: data before the pages that have it.
-        let all: BTreeMap<_, News> = all
-            .into_iter()
-            .filter_map(|(field, news)| Some((field, serde_json::from_slice(&news).ok()?)))
-            .collect();
+        listener.subscribe(self.news_key()).await?;
+        let all = self.all_news(&mut connection).await?;
         // A server that just started made nothing yet.
         let was_away = *self.tried.borrow();
         for news in all.values() {
@@ -376,7 +379,7 @@ impl Shared {
                 ..
             } = &mut *known;
             // What an earlier run told them. After a break they can have heard of it too late.
-            untold.retain(|field| {
+            untold.retain(|field, _| {
                 was_away || all.get(field).is_none_or(|there| there.at < own[field].at)
             });
             let missing = own
@@ -389,13 +392,42 @@ impl Shared {
         let _ = self.forget.send(Forget::All);
         self.send_news(&mut connection, was_away, heard).await?;
         self.link.send_replace(Some(connection.clone()));
-        Ok(connection)
+        Ok(Connections {
+            listener,
+            commands: connection,
+        })
+    }
+
+    /// In their order: data before the pages that have it. In parts, as there can be very many.
+    async fn all_news(
+        &self,
+        connection: &mut MultiplexedConnection,
+    ) -> Result<BTreeMap<String, News>, RedisError> {
+        let (mut all, mut cursor) = (BTreeMap::new(), 0);
+        loop {
+            let mut scan = redis::cmd("HSCAN");
+            scan.arg(self.news_key()).arg(cursor);
+            let (next, part): (u64, Vec<(String, Vec<u8>)>) =
+                scan.arg("COUNT").arg(1000).query_async(connection).await?;
+            // Not the marks of the servers.
+            let part = part
+                .into_iter()
+                .filter_map(|(field, news)| Some((field, serde_json::from_slice(&news).ok()?)));
+            all.extend(part);
+            if next == 0 {
+                return Ok(all);
+            }
+            cursor = next;
+        }
     }
 
     /// Until the connection ends. Gives the reason.
     async fn stay(
         &self,
-        mut connection: MultiplexedConnection,
+        Connections {
+            mut listener,
+            commands: mut connection,
+        }: Connections,
         pushes: &mut mpsc::UnboundedReceiver<PushInfo>,
         heard: &(impl Fn(&What, f64) + Send),
     ) -> String {
@@ -415,7 +447,10 @@ impl Shared {
                 },
                 () = self.has_news.notified() => self.send_news(&mut connection, false, heard).await,
                 () = self.doubt.notified() => self.look(&mut connection, heard).await,
-                _ = looks.tick() => self.look(&mut connection, heard).await,
+                _ = looks.tick() => match self.look(&mut connection, heard).await {
+                    Ok(()) => redis::cmd("PING").exec_async(&mut listener).await,
+                    error => error,
+                },
             };
             if let Err(error) = result {
                 return error.to_string();
@@ -471,7 +506,9 @@ impl Shared {
         let (field, news) = unsent.first_key_value()?;
         let (field, mut news) = (field.clone(), news.clone());
         let now = now();
-        if (was_away || now - news.at > LATE) && untold.contains(&field) {
+        let told = untold.get(&field);
+        if told.is_some_and(|told| was_away || now - told > LATE) {
+            untold.insert(field.clone(), now);
             if let What::Tag(tag) = &mut news.what {
                 renew(tag, now);
             }
@@ -499,7 +536,8 @@ impl Shared {
             let _: bool = tell.invoke_async(connection).await?;
             let mut known = self.known();
             // It took too long. Then it goes again, with a new time. Not without end: a Redis can always be so slow.
-            if late < 3 && known.untold.contains(&field) && now() - news.at > LATE {
+            let told = known.untold.get(&field);
+            if late < 3 && told.is_some_and(|told| now() - told > LATE) {
                 late += 1;
                 continue;
             }
@@ -541,7 +579,7 @@ impl Shared {
         let (mut what, at) = (news.what.clone(), news.at);
         match &mut what {
             What::Tag(tag) if is_late => renew(tag, now()),
-            What::Page(_) | What::Data(_) if is_late && news.is_asked => {
+            What::Asked(_) if is_late => {
                 known.late.insert(field.clone(), now());
             }
             _ => {}
@@ -555,13 +593,11 @@ impl Shared {
     /// The workers ask again for a page or data. Who made it may not have reached Redis, and then no `Message::Entry`
     /// came.
     fn forget(&self, what: &What) {
-        let key = match what {
-            What::Tag(_) => return,
-            What::Page(_) => what.field(),
-            What::Data(key) => key.clone(),
+        let (What::Page(key) | What::Asked(key)) = what else {
+            return;
         };
         // An error means that there is no worker.
-        let by = String::new();
+        let (by, key) = (String::new(), key.clone());
         let _ = self.forget.send(Forget::Key { by, key });
     }
 
@@ -669,9 +705,11 @@ impl Asker {
             Some(Question::Get { key, than }) => {
                 let replaced = {
                     let known = self.shared.known();
-                    let field = what_of(key).field();
-                    let late = known.late.get(&field).copied().unwrap_or_default();
-                    known.all.get(&field).map_or(0.0, |news| news.at.max(late))
+                    let asked = What::Asked(key.to_owned()).field();
+                    let late = known.late.get(&asked).copied().unwrap_or_default();
+                    let news = [key, &asked].map(|field| known.all.get(field));
+                    let news = news.into_iter().flatten().map(|news| news.at);
+                    news.fold(late, f64::max)
                 };
                 let (status, value) = self.get(key, than, replaced).await;
                 (status, replaced, value)
@@ -683,13 +721,19 @@ impl Asker {
                 value,
                 is_asked,
             }) => {
-                let status = self.put(key, at, age, value).await;
+                let status = match value {
+                    Some(value) => self.put(key, at, age, value).await,
+                    None => Status::NoRedis,
+                };
                 // Also when it is not in Redis: the others must not show that of the build any more.
                 let is_built =
                     path_of(key).is_some_and(|path| self.pages.contains_key(&*readable(path)));
                 // And what the app wanted: one that has lost Redis can make a newer one from old data meanwhile.
-                if is_built || is_asked {
-                    self.shared.tell(what_of(key), at, is_asked);
+                if is_asked {
+                    self.shared.tell(What::Asked(key.to_owned()), at);
+                }
+                if is_built {
+                    self.shared.tell(What::Page(key.to_owned()), at);
                 }
                 (status, 0.0, vec![])
             }
@@ -758,14 +802,6 @@ impl Asker {
     }
 }
 
-/// What the news say when a worker made something new for its key.
-fn what_of(key: &str) -> What {
-    match key.strip_prefix("page:") {
-        Some(page) => What::Page(page.to_owned()),
-        None => What::Data(key.to_owned()),
-    }
-}
-
 /// The path of a page in its key: `page:/route-cache/<kind>/<hash>/$/index` (`getRouteCacheKey` in
 /// `server/lib/route-cache-key.ts`).
 pub fn path_of(key: &str) -> Option<&str> {
@@ -780,12 +816,13 @@ enum Question<'a> {
     /// 0, the time as `f64`, the key: the value, if it is not older.
     Get { key: &'a str, than: f64 },
     /// 1, the time as `f64`, the seconds until nobody needs it any more as `u32`, the length of the key as `u32`,
-    /// the key, the value. Or 2, when the app wanted a new one.
+    /// the key, the value. Or 2, when the app wanted a new one. Or 3 and 4 for the same without the value, which is
+    /// too large.
     Put {
         key: &'a str,
         at: f64,
         age: u32,
-        value: &'a [u8],
+        value: Option<&'a [u8]>,
         is_asked: bool,
     },
 }
@@ -806,8 +843,8 @@ impl<'a> Question<'a> {
             key: std::str::from_utf8(key).ok()?,
             at: time,
             age: u32::from_be_bytes(*age),
-            value,
-            is_asked: *kind == 2,
+            value: matches!(kind, 1 | 2).then_some(value),
+            is_asked: matches!(kind, 2 | 4),
         })
     }
 }
@@ -939,21 +976,16 @@ mod tests {
         let heard = Mutex::new(vec![]);
         let hear = |at, what| {
             let note = |what: &What, _| heard.lock().expect("a list").push(what.field());
-            let news = News {
-                at,
-                what,
-                is_asked: true,
-            };
-            shared.hear(news, false, &note);
+            shared.hear(News { at, what }, false, &note);
         };
         hear(5.0, tag("a"));
         hear(4.0, tag("a"));
         hear(5.0, tag("a"));
-        hear(5.0, What::Page("a".to_owned()));
+        hear(5.0, What::Page("page:a".to_owned()));
         hear(6.0, tag("a"));
         assert_eq!(*heard.lock().expect("a list"), ["tag:a", "page:a", "tag:a"]);
         // Our own ones come last, whatever our clock says. Those of the others do not go out again.
-        shared.tell(tag("a"), 1.0, true);
+        shared.tell(tag("a"), 1.0);
         let known = shared.known();
         assert!(known.all["tag:a"].at > 6.0);
         assert_eq!(known.unsent.keys().collect::<Vec<_>>(), ["tag:a"]);
@@ -969,20 +1001,15 @@ mod tests {
         let started = now();
         for (at, is_late) in [(1.0, false), (2.0, true)] {
             let what = tag("a");
-            let news = News {
-                at,
-                what,
-                is_asked: true,
-            };
-            shared.hear(news, is_late, &note);
+            shared.hear(News { at, what }, is_late, &note);
         }
         // Ours waited for Redis.
-        shared.tell(tag("b"), 3.0, true);
+        shared.tell(tag("b"), 3.0);
         let (field, news) = shared.next_news(false, &note).expect("news");
         assert_eq!((field.as_str(), news.at >= started), ("tag:b", true));
         let time = |(what, _): &(What, f64)| match what {
             What::Tag(tag) => tag.expired.expect("a time"),
-            What::Page(_) | What::Data(_) => 0.0,
+            What::Page(_) | What::Asked(_) => 0.0,
         };
         let heard = heard.lock().expect("a list");
         assert_eq!((heard[0].clone(), heard[1].1), ((tag("a"), 1.0), 2.0));
@@ -1014,7 +1041,7 @@ mod tests {
             key: "key",
             at: 7.0,
             age: 60,
-            value: b"value",
+            value: Some(b"value"),
             is_asked: false,
         };
         assert_eq!(Question::read(&put), Some(expected));

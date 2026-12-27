@@ -431,8 +431,9 @@ impl Supervisor {
         revalidated(&self.shared, tag, 0);
     }
 
-    /// The same, and waits until the worker that runs now has it. One that is stuck gets a second.
-    pub async fn hear_now(&self, tag: &Tag) {
+    /// The same, and waits until the worker that runs now has it. `false` when that one is stuck: it hears of the tag
+    /// when it goes on.
+    pub async fn hear_now(&self, tag: &Tag) -> bool {
         let number = revalidated(&self.shared, tag, 0);
         let mut heard = self.shared.heard.subscribe();
         let mut status = self.shared.status.subscribe();
@@ -444,7 +445,7 @@ impl Supervisor {
                 _ = status.wait_for(is_gone) => {}
             }
         };
-        let _ = timeout(Duration::from_secs(1), done).await;
+        timeout(Duration::from_secs(10), done).await.is_ok()
     }
 
     /// Says that a request needs the worker, until the result is dropped.

@@ -165,10 +165,15 @@ impl Site {
             stale: None,
             expired: Some(now.unwrap_or_default().as_secs_f64() * 1000.0),
         };
-        self.supervisor.hear_now(&tag).await;
+        let has_heard = self.supervisor.hear_now(&tag).await;
         (self.note)(&tag.tag);
         if let Some((shared, _)) = &self.shared {
             shared.tell_tag(&tag);
+        }
+        if !has_heard {
+            return Err(
+                "the app is too busy to answer. It hears of this when it goes on".to_owned(),
+            );
         }
         Ok(())
     }

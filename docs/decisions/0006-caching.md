@@ -64,7 +64,8 @@ own keeps that one.
 - **Redis can go away.** One request waits up to a second for a Redis that hangs; the others do not wait until it is
   back. Each server then works alone. What the app revalidates meanwhile reaches the others when Redis is back.
 - **Each app and each build has keys of its own,** from its name and a hash of the manifest of the build. So all servers
-  have to run the same build: build once and copy it. Keys that nobody uses end after 30 days.
+  have to run the same build: build once and copy it. A key ends 30 days after its version was made. A server that still
+  has that version shares it again on the next visit.
 
 What the operator has to do:
 

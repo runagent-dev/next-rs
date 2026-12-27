@@ -397,7 +397,7 @@ describe('next-rs purge', { concurrency: 2 }, () => {
     assert.notEqual(await shown(server, '/products/1', headers), old);
   });
 
-  test('CAC-9 CAC-4 the cache handler of the app hears of a purge, and so do the servers that share it', { skip }, async (t) => {
+  test('CAC-9 CAC-4 OBS-2 the cache handler of the app hears of a purge, and so do the servers that share it', { skip }, async (t) => {
     const own = await build('fixtures/apps/cache-redis');
     const { socket } = await redis(t);
     const [a, b] = await Promise.all([1, 2].map((n) => nextRsServe([{ name: 'one', build: join(copy(t, nextRs, own, n), '.next-rs'), hosts: ['app.test'], env: { REDIS_SOCKET: socket } }])));
@@ -405,7 +405,10 @@ describe('next-rs purge', { concurrency: 2 }, () => {
     for (const [path, ...what] of [['/', '--tag', 'posts'], ['/timed', '--path', '/timed']]) {
       const old = await shown(a, path, headers);
       assert.equal(await shown(b, path, headers), old, 'not shared');
+      const explain = async (server) => JSON.parse((await promisify(execFile)(binary, ['cache', 'explain', `http://app.test${path}`, '--json', '-c', join(server.folder, 'next-rs.toml')])).stdout).result;
+      assert.deepEqual([await explain(a), await explain(b)], ['hit', 'hit']);
       await purge(a, 'one', ...what);
+      assert.deepEqual([await explain(a), await explain(b)], ['miss', 'miss']);
       assert.notEqual(await shown(b, path, headers), old, path);
     }
   });

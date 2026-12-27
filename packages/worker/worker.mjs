@@ -188,7 +188,11 @@ async function renderError(thrown, req, res, isBeforePage) {
     }
   }
   // With a function the page can be made again, and only the function knows the current version.
-  if (useOwn && own.page && !own.run) return sendPage(res, own);
+  if (useOwn && own.page && !own.run) {
+    // `renderError` in server/base-server.ts. The error of a page does not get there.
+    if (isBeforePage) res.setHeader('cache-control', NO_STORE);
+    return sendPage(res, own);
+  }
   const handler = (useOwn && own.run) || run;
   if (!handler) return sendFailure(res, isBeforePage);
   await invoke(handler, req, res, { invokeError: isOurs ? error : undefined, customErrorRender: false });

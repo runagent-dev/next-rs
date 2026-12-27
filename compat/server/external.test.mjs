@@ -140,7 +140,10 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
       const headers = { host: 'acme.test', 'x-tenant': 'acme' };
       const slashed = (path) => path.replace(/(\?.*)?$/, (query) => `/${query}`).replace(/\/$|\/(?=\?)/, '/');
       const at = (path) => ['', ...(more.LANGS ? ['/fr'] : [])].map((locale) => `${more.BASE ?? ''}${locale}${more.SLASH ? slashed(path) : path}`);
-      await compare(t, dir, both, [...absent, ...queries, ...tags].flatMap(at).map((path) => ['GET', path, headers]));
+      const ones = ['up', 'in', 'query', 'go', 'head'].map((rule) => `/one/${rule}?tag=one&tag=two`);
+      await compare(t, dir, both, [...absent, ...queries, ...tags, ...ones].flatMap(at).map((path) => ['GET', path, headers]));
+      // The headers of a rule come before the redirect to the address with a slash.
+      if (more.SLASH) await compare(t, dir, both, ['/one/head?tag=one', '/one/head?tag=one&tag=two', '/cookies/7', '/one/go?tag=one', '/query'].map((path) => ['GET', more.BASE + path]));
     });
   }
 

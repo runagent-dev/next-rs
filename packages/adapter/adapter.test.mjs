@@ -67,7 +67,10 @@ test('BLD-1 an unmodified app gives a manifest with every kind of output', { ski
   // The app's own not-found page, already rendered.
   assert.match(m.notFound.run, /_not-found\/page\.js$/);
   assert.equal(m.notFound.page.status, 404);
-  assert.equal(m.routing.beforeMiddleware[0].priority, true);
+  // The headers, then the redirect of Next.js itself, then those of the app (`onBuildComplete`).
+  assert.equal(m.routing.beforeMiddleware.find((route) => route.status >= 300).priority, true);
+  const firstRedirect = m.routing.beforeMiddleware.findIndex((route) => route.status >= 300);
+  assert.ok(m.routing.beforeMiddleware.slice(firstRedirect).every((route) => route.status >= 300));
   // Public files are part of the build, under their URL-encoded path.
   assert.equal(outputs['/deep/a%20b.svg'].contentType, 'image/svg+xml');
   const chunk = Object.entries(outputs).find(([path]) => path.startsWith('/_next/static/chunks/'))[1];

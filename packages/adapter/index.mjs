@@ -107,7 +107,7 @@ function withNames(rule) {
 /**
  * The rules as `next start` applies them.
  *
- * - Its own rules, such as the one for a trailing slash, come before those of the app.
+ * - Its own redirects, such as the one for a trailing slash, come before those of the app, and after all headers.
  * - The build lets dynamic routes end in `.rsc`, for hosts that ask for RSC data by name. In
  *   `next start` that is part of the parameter.
  * - Of a rewrite, the build keeps no difference between the query of the author and the parameters
@@ -135,6 +135,7 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     return [{ ...route, sourceRegex: route.sourceRegex.replace(found[0], ''), destination: route.destination.replace(/\$\d+(?=\?|$)/, '') }];
   });
   const assets = `${basePath}/_next`.replaceAll('/', '\\/');
+  const orderOf = ({ status, priority }) => (status === undefined ? 0 : priority ? 1 : 2);
   const isRedirect = (route) => route.status >= 300 && route.status < 400 && !route.priority;
   /** The parameters that a text of next.config has as one value: `:tag`, and not `:tag*` or `:tag+`. */
   const singleIn = (text) => [...text.matchAll(/:([a-z_]\w*)(?:\([^)]*\))?(?![\w*+(])/gi)].map(([, name]) => name);
@@ -203,7 +204,7 @@ export function routingRules(routing, rewrites, { basePath = '', caseSensitive =
     // Without it, a page has no data under an address without a locale (`handleNextDataRequest`).
     ...((routing.middlewareMatchers?.length > 0 || i18n) && { shouldNormalizeNextData: routing.middlewareMatchers?.length > 0 }),
     ...(caseSensitive && { caseSensitive }),
-    beforeMiddleware: beforeMiddleware.toSorted((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0)),
+    beforeMiddleware: beforeMiddleware.toSorted((a, b) => orderOf(a) - orderOf(b)),
     beforeFiles: withQuery('beforeFiles'),
     afterFiles: withQuery('afterFiles'),
     fallback: withQuery('fallback'),

@@ -53,6 +53,8 @@ pub(crate) struct About {
     pub rsc: Option<String>,
     /// Middleware rewrote the query, and its answer to that wins.
     pub keeps_query: bool,
+    /// The client asks for data that this build does not have (`is_other_data`).
+    pub is_other_data: bool,
 }
 
 pub const REWRITTEN_PATH: &str = "x-nextjs-rewritten-path";
@@ -285,6 +287,7 @@ impl Router {
                 first_query: url.query_pairs().into_owned().collect(),
                 rsc: is_rsc.then(|| url.query().unwrap_or_default().to_owned()),
                 keeps_query: false,
+                is_other_data: self.like_next_start && self.is_other_data(url),
             },
         };
         let mut state = State {
@@ -490,6 +493,7 @@ impl Router {
                 first_query: url.query_pairs().into_owned().collect(),
                 rsc: None,
                 keeps_query: false,
+                is_other_data: false,
             },
         };
         let found = self.dynamic(&url, &request, None);
@@ -799,6 +803,11 @@ impl Router {
 
     /// Sets the target and the headers of `onMatch` rules (`applyOnMatchHeaders`).
     fn set_target(&self, resolution: &mut Resolution, target: Target, request: &Request<'_>) {
+        // Files do not get to the server that looks at it.
+        let is_file = || self.files.values().any(|file| *file == target.pathname);
+        if request.about.is_other_data && !is_file() {
+            return;
+        }
         for rule in &self.on_match {
             if let Some(matched) =
                 match_route(rule, &target.url, &NONE, request, self.like_next_start)

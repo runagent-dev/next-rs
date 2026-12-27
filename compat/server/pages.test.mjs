@@ -1,7 +1,7 @@
 // As responses.test.mjs, for apps with only the Pages Router. Each test has an app of its own.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare, methods } from './compare.mjs';
 import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
@@ -61,6 +61,37 @@ describe('Pages Router apps', { concurrency: 3 }, () => {
     const [a, b] = await Promise.all(servers.map((s) => fetchRaw(s, '/boom?report=1')));
     assert.deepEqual([b.status, b.body, b.headers['content-type'], b.headers['cache-control']], [a.status, a.body, a.headers['content-type'], a.headers['cache-control']]);
   });
+
+  const props = 'export default (props) => <p>{JSON.stringify(props)}</p>;\n';
+  const inApp = 'export default async ({ params }) => <p>app {JSON.stringify(await params)}</p>;';
+  const catchAll = {
+    'a page with getServerSideProps': ['pages-static', { 'pages/[...slug].jsx': `${props}export const getServerSideProps = ({ params }) => ({ props: { params } });` }],
+    'a page with getStaticProps': ['pages-static', { 'pages/[...slug].jsx': `${props}export const getStaticPaths = () => ({ paths: [], fallback: 'blocking' });\nexport const getStaticProps = ({ params }) => (params.slug[0] === '_next' ? { notFound: true } : { props: { params } });` }],
+    'a page of the app folder': ['app-only', { 'app/[...slug]/page.jsx': inApp }],
+    'both folders': ['app-only', { 'app/[...slug]/page.jsx': inApp, 'pages/old/[id].jsx': `${props}export const getServerSideProps = ({ params }) => ({ props: { params } });` }],
+    'a base path': ['pages-base', { 'pages/[...slug].jsx': `${props}export const getServerSideProps = ({ params }) => ({ props: { params } });` }, '/base'],
+    middleware: ['pages-static', { 'pages/[...slug].jsx': `${props}export const getServerSideProps = ({ params }) => ({ props: { params } });`, 'proxy.js': '' }],
+  };
+  for (const [name, [fixture, files, base = '']] of Object.entries(catchAll)) {
+    test(`RTE-1 RTE-3 data of another build is not found with ${name} for all addresses`, { skip, concurrency: 8 }, async (t) => {
+      const app = await build(`fixtures/apps/${fixture}`, {
+        prepare(dir) {
+          for (const [file, text] of Object.entries(files)) {
+            mkdirSync(dirname(join(dir, file)), { recursive: true });
+            if (file === 'proxy.js') cpSync('fixtures/apps/middleware/proxy.js', join(dir, file));
+            else writeFileSync(join(dir, file), text);
+          }
+        },
+      });
+      const servers = await Promise.all([nextStart(app, { hostname: 'localhost' }), nextRs(app, { hostname: 'localhost' })]);
+      const paths = ['/_next/data/OLD/foo.json', '/_next/data/OLD/a/b.json?x=1', '/_next/data/OLD/index.json', '/_next/data/OLD', '/_next/data/BUILD/foo', '/_next/data/BUILD', '/_next/data/OLD/foo',
+        // Reviewed difference: a page of the app folder gets other parameters for data of this build (decision 0005).
+        ...(files['app/[...slug]/page.jsx'] ? [] : ['/_next/data/BUILD/foo.json', '/foo'])];
+      await compare(t, app, servers, paths.flatMap((path) => [
+        ['GET', base + path], ['GET', base + path, { 'x-nextjs-data': '1' }], ['POST', base + path],
+      ]));
+    });
+  }
 
   test('RTE-3 the own page for errors shows also when nothing else renders', { skip, concurrency: 8 }, async (t) => {
     const app = await build('fixtures/apps/pages-own-500');

@@ -90,7 +90,7 @@ as in `next start`. Files keep their address.
 - A rewrite to `/file.:path*` leads to `/file.a/b` for two segments, and in `next start` to `/file.a.b`. The build does not
   say which parameter is a list.
 - The value of a header such as `https://x.test/:path*` has no `:path*` here when it is absent. `next start` sends that text.
-- With `middleware.ts`, `i18n` and `trailingSlash`, `next start` answers the home page with an empty 200. We send the page,
+- With `middleware.ts` and `i18n`, `next start` answers the home page with an empty 200. We send the page,
   as both do with `proxy.ts`.
 - With `i18n` and a base path, middleware that rewrites the data of a page in another language than the default one
   (`nextUrl.clone()` with a new `pathname`) leads to that data. `next start` answers 404.
@@ -98,6 +98,8 @@ as in `next start`. Files keep their address.
   the page for 404.
 - With `i18n`, an address such as `/en/a` can be a page of both folders. `next start` chooses by how the client wrote
   it. `next-rs build` refuses such an app by name.
+- For `/_next/data/<build>/foo.json`, which no client router asks for then, `app/[...slug]` gets the parameters of `/foo`.
+  In `next start` it gets those of the whole address.
 - A client cannot send any `x-middleware-*` header except `x-middleware-prefetch`. `next start` removes only those
   that it uses.
 - With `-H 127.0.0.1`, `next start` does not know itself by the name `localhost` that middleware sees. It sends itself

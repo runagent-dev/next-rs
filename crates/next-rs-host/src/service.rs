@@ -500,7 +500,7 @@ impl Service {
         let is_data = request.uri().path().contains("/_next/data/");
         let is_named = is_data && self.names_data(&request);
         if let Some(mut response) = refuse(&request, output, (kind, error), &headers) {
-            if request.headers().contains_key(DATA) {
+            if is_named || request.headers().contains_key(DATA) {
                 self.name_route(route, response.headers_mut());
             }
             return Ok(response);

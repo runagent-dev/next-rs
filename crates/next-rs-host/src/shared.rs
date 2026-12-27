@@ -20,10 +20,10 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use next_rs_protocol::control::Tag;
-use next_rs_supervisor::log;
+use next_rs_supervisor::{Change, log};
 use redis::aio::MultiplexedConnection;
 use redis::{
     AsyncConnectionConfig, Client, IntoConnectionInfo as _, ProtocolVersion, PushInfo, PushKind,
@@ -175,11 +175,6 @@ pub struct Shared {
     workers: AtomicU64,
 }
 
-fn now() -> f64 {
-    let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    time.unwrap_or_default().as_secs_f64() * 1000.0
-}
-
 impl Shared {
     /// # Errors
     ///
@@ -215,8 +210,14 @@ impl Shared {
     }
 
     /// Tells all servers that the app revalidated a tag here.
-    pub fn tell_tag(&self, tag: &Tag) {
-        self.tell(What::Tag(tag.clone()), now());
+    pub fn tell_tag(&self, Change { at, tag }: &Change) {
+        self.tell(What::Tag(tag.clone()), *at);
+    }
+
+    /// What an earlier run of this server knew. Redis can have something newer by now, or only something older.
+    pub fn remember(&self, Change { at, tag }: &Change) {
+        let (at, what) = (*at, What::Tag(tag.clone()));
+        self.hear(News { at, what }, &|_, _| {});
     }
 
     fn tell(&self, what: What, at: f64) {
@@ -257,8 +258,8 @@ impl Shared {
         }
     }
 
-    /// Stays connected to Redis. `heard` gets what other servers did.
-    pub async fn run(self: Arc<Self>, heard: impl Fn(&What) + Send) {
+    /// Stays connected to Redis. `heard` gets what other servers did, and when.
+    pub async fn run(self: Arc<Self>, heard: impl Fn(&What, f64) + Send) {
         let mut is_told = false;
         loop {
             let (sender, mut pushes) = mpsc::unbounded_channel();
@@ -288,7 +289,7 @@ impl Shared {
     async fn connect(
         &self,
         pushes: mpsc::UnboundedSender<PushInfo>,
-        heard: &(impl Fn(&What) + Send),
+        heard: &(impl Fn(&What, f64) + Send),
     ) -> Result<MultiplexedConnection, RedisError> {
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(PATIENCE))
@@ -333,7 +334,7 @@ impl Shared {
         &self,
         mut connection: MultiplexedConnection,
         pushes: &mut mpsc::UnboundedReceiver<PushInfo>,
-        heard: &(impl Fn(&What) + Send),
+        heard: &(impl Fn(&What, f64) + Send),
     ) -> String {
         let mut looks = interval(LOOK);
         looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -412,7 +413,7 @@ impl Shared {
         }
     }
 
-    fn receive(&self, data: &[Value], heard: &impl Fn(&What)) {
+    fn receive(&self, data: &[Value], heard: &impl Fn(&What, f64)) {
         let [_, Value::BulkString(text)] = data else {
             return;
         };
@@ -425,7 +426,7 @@ impl Shared {
         }
     }
 
-    fn hear(&self, news: News, heard: &impl Fn(&What)) {
+    fn hear(&self, news: News, heard: &impl Fn(&What, f64)) {
         let field = news.what.field();
         let mut known = self.known();
         // Also our own.
@@ -433,10 +434,10 @@ impl Shared {
             return;
         }
         known.unsent.remove(&field);
-        let what = news.what.clone();
+        let (what, at) = (news.what.clone(), news.at);
         known.all.insert(field, news);
         drop(known);
-        heard(&what);
+        heard(&what, at);
     }
 
     /// Answers one worker at a time, until the task is dropped. `pages` has the pages of the build.
@@ -798,7 +799,7 @@ mod tests {
         let shared = shared(build.path(), "");
         let heard = Mutex::new(vec![]);
         let hear = |at, what| {
-            let note = |what: &What| heard.lock().expect("a list").push(what.field());
+            let note = |what: &What, _| heard.lock().expect("a list").push(what.field());
             shared.hear(News { at, what }, &note);
         };
         hear(5.0, tag("a"));

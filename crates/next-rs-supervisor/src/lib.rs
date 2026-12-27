@@ -43,6 +43,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::activity::Activity;
 use crate::log::{Own, Sink};
 use crate::sockets::Sockets;
+pub use crate::tags::Change;
 
 const FIRST_DELAY: Duration = Duration::from_millis(100);
 const MAX_DELAY: Duration = Duration::from_secs(5);
@@ -278,7 +279,7 @@ struct Revalidated {
     /// Increases with each message.
     number: u64,
     generation: u64,
-    tag: Tag,
+    change: Change,
 }
 
 #[derive(Default)]
@@ -290,7 +291,7 @@ struct Tags {
     file: Option<tags::File>,
 }
 
-type OnTag = Box<dyn Fn(&Tag, Origin) + Send + Sync>;
+type OnTag = Box<dyn Fn(&Change, Origin) + Send + Sync>;
 
 /// Where a revalidated tag comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,7 +397,7 @@ impl Supervisor {
     /// Returns an error when the folder for the sockets of a worker cannot be made.
     pub fn new(
         config: Config,
-        on_tag: impl Fn(&Tag, Origin) + Send + Sync + 'static,
+        on_tag: impl Fn(&Change, Origin) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let parents = sockets::parents();
         // Now, not on the first request that needs a worker.
@@ -427,14 +428,14 @@ impl Supervisor {
     }
 
     /// Tells the workers, now and later, of a tag that the app revalidated on another server.
-    pub fn hear(&self, tag: &Tag) {
-        revalidated(&self.shared, tag, 0);
+    pub fn hear(&self, change: &Change) {
+        revalidated(&self.shared, change, 0);
     }
 
     /// The same, and waits until the worker that runs now has it. `false` when that one is stuck: it hears of the tag
     /// when it goes on.
-    pub async fn hear_now(&self, tag: &Tag) -> bool {
-        let number = revalidated(&self.shared, tag, 0);
+    pub async fn hear_now(&self, change: &Change) -> bool {
+        let number = revalidated(&self.shared, change, 0);
         let mut heard = self.shared.heard.subscribe();
         let mut status = self.shared.status.subscribe();
         // The next worker gets it before its first request.
@@ -707,7 +708,7 @@ fn tags_after(shared: &Shared, number: u64, generation: u64) -> (u64, Vec<Tag>) 
         .by_name
         .values()
         .filter(|t| t.number > number && t.generation != generation);
-    (tags.last, new.map(|t| t.tag.clone()).collect())
+    (tags.last, new.map(|t| t.change.tag.clone()).collect())
 }
 
 /// The tags in messages of a limited size.
@@ -1352,8 +1353,9 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
         loop {
             match receive(&mut reader).await {
                 Ok(Some(FromWorker::RevalidateTag(tag))) => {
-                    revalidated(&shared, &tag, generation);
-                    (shared.on_tag)(&tag, Origin::Worker);
+                    let change = Change::now(tag);
+                    revalidated(&shared, &change, generation);
+                    (shared.on_tag)(&change, Origin::Worker);
                 }
                 Ok(Some(FromWorker::TagsHeard { number })) => has_heard(&shared, number),
                 Ok(Some(FromWorker::SignalUnhandled)) => {
@@ -1390,9 +1392,9 @@ fn earlier_tags(shared: &Shared) {
             ));
         }
     };
-    for tag in earlier {
-        (shared.on_tag)(&tag, Origin::File);
-        revalidated(shared, &tag, 0);
+    for change in earlier {
+        (shared.on_tag)(&change, Origin::File);
+        revalidated(shared, &change, 0);
     }
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
     tags.file = Some(file);
@@ -1402,21 +1404,21 @@ fn earlier_tags(shared: &Shared) {
 /// The other way round there is no message: a replaced worker only finishes the requests that it has.
 /// The last message wins, as in the one map of `next start`. The times in it do not tell the order:
 /// `expired` can be in the future.
-fn revalidated(shared: &Shared, tag: &Tag, generation: u64) -> u64 {
+fn revalidated(shared: &Shared, change: &Change, generation: u64) -> u64 {
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
     tags.last += 1;
     let number = tags.last;
     tags.by_name.insert(
-        tag.tag.clone(),
+        change.tag.tag.clone(),
         Revalidated {
             number,
             generation,
-            tag: tag.clone(),
+            change: change.clone(),
         },
     );
     let Tags { by_name, file, .. } = &mut *tags;
     if let Some(open) = file
-        && let Err(e) = open.add(tag, by_name.values().map(|t| &t.tag))
+        && let Err(e) = open.add(change, by_name.values().map(|t| &t.change))
     {
         // Once: a full disk would fill the log too.
         log::error(format_args!(
@@ -1561,8 +1563,9 @@ mod tests {
         let shared = Shared::new(config, Box::new(|_, _| {}));
         shared.latest.store(2, Ordering::Relaxed);
         // The first one of the new worker ends in a year, the one of the old worker at once.
-        revalidated(&shared, &tag(1000.0 + 31_536_000_000.0), 2);
-        revalidated(&shared, &tag(6000.0), 1);
+        let change = |expired| Change::now(tag(expired));
+        revalidated(&shared, &change(1000.0 + 31_536_000_000.0), 2);
+        revalidated(&shared, &change(6000.0), 1);
         assert_eq!(*shared.late_tag.borrow(), 2);
         assert_eq!(tags_after(&shared, 1, 2), (2, vec![tag(6000.0)]));
     }

@@ -1,4 +1,5 @@
 // The one place where the worker uses internals of Next.js (docs/prd.md, rule 3).
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { parse } from 'node:querystring';
 import { BEHIND } from './store.mjs';
@@ -155,6 +156,8 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
   /** The entries in our memory that are the newest of all servers. */
   let pages = new WeakSet();
   const values = new Set();
+  /** The arguments of a function are in its key, so it can be long. */
+  const short = (key) => createHash('sha256').update(key).digest('base64');
   /** Grows with each message that something changed. An answer from before it may be old. */
   let changes = 0;
   const store = open((key) => {
@@ -162,7 +165,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
     if (key === undefined) {
       pages = new WeakSet();
       values.clear();
-    } else if (key.startsWith('value:')) values.delete(key);
+    } else if (key.startsWith('value:')) values.delete(short(key));
     else {
       const entry = FileSystemCache.memoryCache?.get(key.slice(key.indexOf(':') + 1));
       if (entry) pages.delete(entry);
@@ -246,21 +249,31 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
   }
 
   const local = createDefaultCacheHandler(maxMemoryCacheSize);
+  // The tags are not in the handler, and one without memory does not look at them. But Redis has values with tags.
+  const tags = createDefaultCacheHandler(1);
   const know = (key) => {
+    // Without memory nobody asks.
+    if (maxMemoryCacheSize === 0) return;
     // The names of values that nobody asks for any more. To forget all costs one question for each.
     if (values.size > 50_000) values.clear();
-    values.add(key);
+    values.add(short(key));
   };
+  const shareValue = (name, { value, ...entry }, bytes) =>
+    store.put(name, entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } });
   const DefaultCache = {
     async get(key) {
       const name = valueName(key);
       const own = await local.get(key);
-      if (own && values.has(name)) return own;
+      if (own && values.has(short(name))) return own;
       const before = changes;
       const { status, value: remote } = await store.get(name, own?.timestamp ?? 0);
       if (!remote) {
-        if (own && status === BEHIND && changes === before) know(name);
-        return own;
+        if (!own || status !== BEHIND) return own;
+        // As for a page: Redis was away when we made it, or lost it. With an old tag it is nothing for the others.
+        const [mine, other] = own.value.tee();
+        const isNewest = own.revalidate < 0 || (await shareValue(name, own, await streamToBuffer(other)));
+        if (isNewest && changes === before) know(name);
+        return { ...own, value: mine };
       }
       const { bytes, ...entry } = remote.value;
       const copy = () => Promise.resolve({ ...entry, value: streamFromBuffer(bytes) });
@@ -282,21 +295,21 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, open) {
       // At once: whoever asks for the key now waits for it.
       const saved = local.set(key, both.then(({ mine }) => mine));
       try {
-        const { value, ...entry } = (await both).other;
-        const bytes = await streamToBuffer(value);
+        const entry = (await both).other;
+        const bytes = await streamToBuffer(entry.value);
         await saved;
         // It is made again for each request.
         if (entry.expire === 0) return;
-        const isNewest = await store.put(valueName(key), entry.timestamp, Math.min(entry.revalidate, entry.expire), { value: { ...entry, bytes } });
+        const isNewest = await shareValue(valueName(key), entry, bytes);
         if (isNewest && changes === before) know(valueName(key));
       } catch {
         // The function failed, and Next.js says so. There is nothing to share.
         await saved;
       }
     },
-    refreshTags: () => local.refreshTags(),
-    getExpiration: (tags) => local.getExpiration(tags),
-    updateTags: (tags, durations) => local.updateTags(tags, durations),
+    refreshTags: () => tags.refreshTags(),
+    getExpiration: (names) => tags.getExpiration(names),
+    updateTags: (names, durations) => tags.updateTags(names, durations),
   };
   globalThis[Symbol.for('@next/cache-handlers')] = { FetchCache, DefaultCache };
 }

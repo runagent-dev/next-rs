@@ -232,6 +232,9 @@ pub struct Prerender {
     /// `generateETag` of the file as the build wrote it, when a worker can write it again.
     #[serde(default)]
     pub hash: Option<String>,
+    /// The same of the file with its status and headers, if there is one: `file` with the ending `.meta`.
+    #[serde(default)]
+    pub meta_hash: Option<String>,
     /// How many seconds after the file was written the worker has to look at the page.
     #[serde(default)]
     pub revalidate: Option<u64>,

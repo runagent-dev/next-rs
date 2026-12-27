@@ -83,6 +83,13 @@ of the build runs. Another server shows a change some milliseconds later, not at
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
 is not shared.
 
+Redis can lose something at a bad moment, and then an old version is back:
+
+- the news of replaced pages, while no server of the app runs. The servers that start next show the version of the build
+  until somebody revalidates the page again;
+- a newer version of a page of the Pages Router that the build does not have, right before a server restarts. That one
+  can show the older version from its disk once, until a server with the newer one gets a visit.
+
 The build notes when it was made. Without that, a copy of the build with new file times would count as newer than what
 other servers revalidated before the copy.
 
@@ -98,6 +105,12 @@ also by SIGKILL, but the last ones can be lost with the power of the machine. Wh
 log says it once, and the app works as under `next start`.
 
 This is the extra `keep-revalidations`. Without it, the server forgets the tags as `next start` does.
+
+Each line has the time of the change too, so with `redis` the newer one of the two wins, the file or Redis.
+
+A page that is being made while somebody revalidates it counts as new when it is ready, also with data from before.
+`FileSystemCache.set` gives it the time when it ends. That is so under `next start`, and `next-rs purge` does not
+change it: to be sure, purge again after the page is made.
 
 ## Limits
 

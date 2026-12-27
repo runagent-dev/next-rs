@@ -1209,9 +1209,13 @@ impl Service {
         if let Some(version) = self.lock().get(&page.file) {
             return version.answers();
         }
-        let same = tokio::fs::read(&page.file)
-            .await
-            .is_ok_and(|content| etag::generate(&content) == *hash);
+        let hash_of = async |file: &Path| {
+            let content = tokio::fs::read(file).await;
+            content.map(|content| etag::generate(&content))
+        };
+        // A redirect has no body, so all of the news can be in its headers.
+        let same = hash_of(&page.file).await.is_ok_and(|now| now == *hash)
+            && hash_of(&page.file.with_extension("meta")).await.ok() == page.meta_hash;
         let made = tokio::fs::metadata(&page.file).await;
         let made = made.and_then(|meta| meta.modified());
         let version = match (same, page.revalidate) {

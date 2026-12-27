@@ -8,13 +8,34 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use next_rs_protocol::control::Tag;
+use serde::{Deserialize, Serialize};
 
 /// More lines than this for each tag, and the file is written again without the old ones.
 const MOST_LINES: usize = 4;
 /// Below this many lines, nobody minds the old ones.
 const FEW_LINES: usize = 1000;
+
+/// A tag, and when the app revalidated it. The times in the tag do not say it: `expired` can be in the future.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    /// Milliseconds since 1970, by the clock of the server where it happened.
+    #[serde(default)]
+    pub at: f64,
+    #[serde(flatten)]
+    pub tag: Tag,
+}
+
+impl Change {
+    #[must_use]
+    pub fn now(tag: Tag) -> Self {
+        let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let at = time.unwrap_or_default().as_secs_f64() * 1000.0;
+        Self { at, tag }
+    }
+}
 
 pub struct File {
     path: PathBuf,
@@ -27,7 +48,7 @@ impl File {
     /// # Errors
     ///
     /// Returns an error when the folder cannot be made or leads out of the build, or the file cannot be read.
-    pub fn open(build: &Path) -> io::Result<(Self, Vec<Tag>)> {
+    pub fn open(build: &Path) -> io::Result<(Self, Vec<Change>)> {
         let folder = build.join("cache");
         fs::create_dir_all(&folder)?;
         // Two apps could share it through a link.
@@ -51,14 +72,14 @@ impl File {
         let mut lines = 0;
         for line in content.split(|byte| *byte == b'\n') {
             // The end of one can be missing: the machine lost its power.
-            if let Ok(tag) = serde_json::from_slice::<Tag>(line) {
+            if let Ok(change) = serde_json::from_slice::<Change>(line) {
                 lines += 1;
-                last.insert(tag.tag.clone(), (lines, tag));
+                last.insert(change.tag.tag.clone(), (lines, change));
             }
         }
         let mut last: Vec<_> = last.into_values().collect();
         last.sort_unstable_by_key(|(line, _)| *line);
-        let tags: Vec<Tag> = last.into_iter().map(|(_, tag)| tag).collect();
+        let tags: Vec<Change> = last.into_iter().map(|(_, change)| change).collect();
         let mut file = Self { path, lines };
         if tags.len() < lines || !(content.is_empty() || content.ends_with(b"\n")) {
             file.rewrite(tags.iter())?;
@@ -73,14 +94,14 @@ impl File {
     /// Returns an error when the file cannot be written.
     pub fn add<'a>(
         &mut self,
-        tag: &Tag,
-        all: impl ExactSizeIterator<Item = &'a Tag>,
+        change: &Change,
+        all: impl ExactSizeIterator<Item = &'a Change>,
     ) -> io::Result<()> {
         if self.lines >= FEW_LINES.max(all.len() * MOST_LINES) {
             return self.rewrite(all);
         }
         // In one write, at the end: a server that takes over can add its own at the same time.
-        let mut line = serde_json::to_vec(tag)?;
+        let mut line = serde_json::to_vec(change)?;
         line.push(b'\n');
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -90,7 +111,7 @@ impl File {
     }
 
     /// Whoever reads meanwhile gets the old file or the new one, never a part.
-    fn rewrite<'a>(&mut self, tags: impl Iterator<Item = &'a Tag>) -> io::Result<()> {
+    fn rewrite<'a>(&mut self, tags: impl Iterator<Item = &'a Change>) -> io::Result<()> {
         let mut text = vec![];
         self.lines = 0;
         for tag in tags {
@@ -110,12 +131,14 @@ impl File {
 mod tests {
     use super::*;
 
-    fn tag(name: &str, expired: f64) -> Tag {
-        Tag {
+    fn tag(name: &str, expired: f64) -> Change {
+        let tag = Tag {
             tag: name.to_owned(),
             stale: None,
             expired: Some(expired),
-        }
+        };
+        // Not in the lines of an older server.
+        Change { at: 0.0, tag }
     }
 
     #[test]
@@ -123,12 +146,13 @@ mod tests {
         let build = tempfile::tempdir().expect("a folder");
         let (mut file, tags) = File::open(build.path()).expect("opens");
         assert_eq!(tags, vec![]);
-        let changes = [tag("a", 1.0), tag("b\n", 2.0), tag("a", 3.0)];
+        let mut changes = [tag("a", 1.0), tag("b\n", 2.0), tag("a", 3.0)];
+        changes[2].at = 2.5;
         for change in &changes {
             file.add(change, changes.iter()).expect("writes");
         }
         let (_, tags) = File::open(build.path()).expect("opens");
-        assert_eq!(tags, vec![tag("b\n", 2.0), tag("a", 3.0)]);
+        assert_eq!(tags, changes[1..]);
     }
 
     #[test]

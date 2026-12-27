@@ -14,7 +14,7 @@ use hyper::body::Incoming;
 use next_rs_protocol::Manifest;
 use next_rs_protocol::control::Tag;
 use next_rs_router::Router;
-use next_rs_supervisor::{Origin, Supervisor, log};
+use next_rs_supervisor::{Change, Origin, Supervisor, log};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
@@ -105,10 +105,12 @@ impl Site {
         });
         let supervisor = {
             let (note, shared) = (Arc::clone(&note), shared.clone());
-            Arc::new(Supervisor::new(worker, move |tag, origin| {
-                note(&tag.tag);
-                if let Some(shared) = shared.as_ref().filter(|_| origin == Origin::Worker) {
-                    shared.tell_tag(tag);
+            Arc::new(Supervisor::new(worker, move |change, origin| {
+                note(&change.tag.tag);
+                match (&shared, origin) {
+                    (Some(shared), Origin::Worker) => shared.tell_tag(change),
+                    (Some(shared), Origin::File) => shared.remember(change),
+                    (None, _) => {}
                 }
             })?)
         };
@@ -127,9 +129,13 @@ impl Site {
         let shared = shared.map(|shared| {
             let (service, supervisor) = (Arc::clone(&service), Arc::clone(&supervisor));
             let note = Arc::clone(&note);
-            let heard = move |what: &What| match what {
+            let heard = move |what: &What, at| match what {
                 What::Tag(tag) => {
-                    supervisor.hear(tag);
+                    let change = Change {
+                        at,
+                        tag: tag.clone(),
+                    };
+                    supervisor.hear(&change);
                     note(&tag.tag);
                 }
                 What::Page(path) => {
@@ -160,15 +166,17 @@ impl Site {
         let answer = self.service.purge_in_app(&safe);
         log::of(Arc::clone(&self.name), answer).await?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let at = now.unwrap_or_default().as_secs_f64() * 1000.0;
         let tag = Tag {
-            tag: service::header_safe(tag),
+            tag: safe,
             stale: None,
-            expired: Some(now.unwrap_or_default().as_secs_f64() * 1000.0),
+            expired: Some(at),
         };
-        let has_heard = self.supervisor.hear_now(&tag).await;
-        (self.note)(&tag.tag);
+        let change = Change { at, tag };
+        let has_heard = self.supervisor.hear_now(&change).await;
+        (self.note)(&change.tag.tag);
         if let Some((shared, _)) = &self.shared {
-            shared.tell_tag(&tag);
+            shared.tell_tag(&change);
         }
         if !has_heard {
             return Err(

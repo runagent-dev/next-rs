@@ -381,6 +381,11 @@ async function write(ctx, out) {
   }
   const previewId = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8')).preview.previewModeId;
   const etagOf = (file) => generateETag(readFileSync(file, 'utf8'));
+  /** What the server compares after a restart: a worker can write both again. */
+  const hashesOf = (file) => {
+    const meta = file.replace(/\.[^./]+$/, '.meta');
+    return { hash: etagOf(file), ...(existsSync(meta) && { metaHash: etagOf(meta) }) };
+  };
   const pageEtag = (file) => (config.generateEtags === false ? undefined : etagOf(file));
   const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
   // The error page of the app itself. The build also makes one for apps without it, which
@@ -429,7 +434,7 @@ async function write(ctx, out) {
       if (generated) {
         for (const file of readJson(`${source}.nft.json`).files) add(resolve(dirname(source), file));
         page.headers['x-next-cache-tags'] = [headers['x-next-cache-tags']].flat();
-        page.hash = etagOf(o.filePath);
+        Object.assign(page, hashesOf(o.filePath));
         page.bypassToken = previewId;
       }
       result[o.pathname] = { type: 'prerender', kind: 'appRoute', ...(generated && { run: add(source) }), readOnly: true, bypassFor: [], page };
@@ -521,7 +526,7 @@ async function write(ctx, out) {
           headers,
           // Next.js sends no ETag with RSC data and with the answer of a route handler.
           ...(parent.kind !== 'appRoute' && /^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: pageEtag(file) }),
-          hash: etagOf(file),
+          ...hashesOf(file),
           revalidate,
           bypassToken: o.config.bypassToken,
         },
@@ -545,7 +550,7 @@ async function write(ctx, out) {
     if (file.endsWith('.html')) {
       const own = Object.entries(readJson(file.replace(/html$/, 'meta')).headers).map(([k, v]) => [k, [v].flat()]);
       headers = { ...headers, ...Object.fromEntries(own) };
-      Object.assign(page, { file: add(file), etag: pageEtag(file), hash: etagOf(file), bypassToken: previewId });
+      Object.assign(page, { file: add(file), etag: pageEtag(file), ...hashesOf(file), bypassToken: previewId });
     }
     page.headers = { ...headers, vary: [routing.rsc.varyHeader], 'x-nextjs-prerender': ['1'] };
     notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page };

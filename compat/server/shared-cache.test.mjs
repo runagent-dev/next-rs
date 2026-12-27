@@ -121,6 +121,7 @@ describe('the extra redis', { concurrency: 3 }, () => {
     ['pages and data', {}, ['/', '/data', '/timed', '/made']],
     ['pages and data without memory', { cacheMaxMemorySize: 0 }, ['/', '/data', '/timed', '/made']],
     ["the values of 'use cache'", { cacheComponents: true }, ['/', '/data', '/made']],
+    ["the values of 'use cache' without memory", { cacheComponents: true, cacheMaxMemorySize: 0 }, ['/', '/data', '/made']],
   ]) {
     test(`CAC-8 two servers show the same after a revalidation: ${name}`, { skip }, async (t) => {
       const app = await build('fixtures/apps/cache-redis', plain(config));
@@ -140,6 +141,11 @@ describe('the extra redis', { concurrency: 3 }, () => {
         }
         now[path] = last;
       }
+      // Of the path, not of a tag that the data has itself.
+      const old = await shown(a, '/data');
+      await refresh(a, 'path=/data');
+      assert.notEqual(await shown(a, '/data'), old, 'revalidatePath');
+      await changed(b, '/data', old, 'revalidatePath: the other server is still old');
       // A server that starts later, on a machine where the files of the build look newer than all of this.
       const c = await nextRs(copy(t, nextRs, app, 3, { times: false }), withRedis(store));
       for (const path of paths) assert.equal(await shown(c, path), await shown(a, path), `${path}: a new server is old`);
@@ -171,6 +177,43 @@ describe('the extra redis', { concurrency: 3 }, () => {
     for (const server of [a, b]) {
       for (const end = Date.now() + 10_000; (await shown(server, '/')) !== last; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'does not share again');
     }
+  });
+
+  test("CAC-8 values of 'use cache' that were made without Redis become one when it is back", { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({ cacheComponents: true }));
+    const store = await redis(t);
+    await store.stop();
+    const both = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+    const [mine, other] = [await shown(both[0], '/data'), await shown(both[1], '/data')];
+    assert.notEqual(mine, other);
+    await store.start();
+    // A visit is enough for a server to share what it has. The newest one wins.
+    for (const end = Date.now() + 30_000; (await shown(both[0], '/data')) !== other; await new Promise((resolve) => setTimeout(resolve, 50))) {
+      assert.ok(Date.now() < end, 'two versions');
+      assert.equal(await shown(both[1], '/data'), other);
+    }
+  });
+
+  test('CAC-8 CAC-3 an old copy of Redis does not undo what the server kept on disk', { skip }, async (t) => {
+    const app = copy(t, nextRs, await build('fixtures/apps/cache-redis', plain({})), 1);
+    const store = await redis(t);
+    const options = { ...withRedis(store), args: ['--extras', 'keep-revalidations'] };
+    const own = await client(t, store);
+    const first = await nextRs(app, options);
+    await refresh(first, 'path=/timed');
+    const old = await shown(first, '/timed');
+    const saved = await Promise.all((await own.keys('*')).map(async (key) => [key, await own.hGetAll(key)]));
+    assert.ok(saved.some(([key, news]) => key.endsWith(':news') && Object.keys(news).some((field) => field.includes('/timed'))));
+    // Nobody sees this one before the server ends.
+    await refresh(first, 'path=/timed');
+    await first.stop();
+    await own.flushAll();
+    for (const [key, entry] of saved) await own.hSet(key, entry);
+    const second = await nextRs(app, options);
+    assert.notEqual(await shown(second, '/timed'), old);
+    // And the others hear of it again.
+    const third = await nextRs(copy(t, nextRs, app, 2), withRedis(store));
+    assert.equal(await shown(third, '/timed'), await shown(second, '/timed'));
   });
 
   test('CAC-8 nobody waits for a Redis that hangs, except the first ones', { skip }, async (t) => {
@@ -573,6 +616,29 @@ test('CAC-2 a route handler with a timer keeps its own cache-control', { skip },
     assert.deepEqual(ours.headers['cache-control'], next.headers['cache-control'], path);
   }
   assert.deepEqual((await fetchRaw(servers[1], '/own')).headers['cache-control'], ['private, no-store']);
+});
+
+test('CAC-2 a new version with the same body has its own status and headers, also after a restart', { skip }, async (t) => {
+  const app = await build('fixtures/apps/cache-redis', {
+    prepare(dir) {
+      plain({}).prepare(dir);
+      mkdirSync(join(dir, 'app/moved'), { recursive: true });
+      writeFileSync(join(dir, 'app/moved/route.js'), "export const dynamic = 'force-static';\nexport const GET = () => new Response(null, { status: process.env.LATER ? 308 : 307, headers: { location: process.env.LATER ? '/new' : '/old' } });\n");
+    },
+  });
+  const where = async (server) => {
+    const { status, headers } = await fetchRaw(server, '/moved');
+    return [status, headers.location].flat();
+  };
+  for (const start of [nextStart, nextRs]) {
+    const own = copy(t, start, app, 'moved');
+    const first = await start(own, { env: { LATER: '1' } });
+    assert.deepEqual(await where(first), [307, '/old'], start.name);
+    await refresh(first, 'path=/moved');
+    assert.deepEqual(await where(first), [308, '/new'], start.name);
+    await first.stop();
+    assert.deepEqual(await where(await start(own, { env: { LATER: '1' } })), [308, '/new'], `${start.name} after a restart`);
+  }
 });
 
 test('CAC-6 the memory of the worker keeps pages up to its limit', { skip }, async () => {

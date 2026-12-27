@@ -449,8 +449,11 @@ test('CAC-7 an image is made also when the machine is too busy for it', { skip, 
 });
 
 test('SEC-7 an image that takes too much processor time is given up', { skip, timeout: 60_000 }, async () => {
-  const noise = await sharp({ create: { width: 3840, height: 2880, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).jpeg().toBuffer();
-  const program = execFile(binary, ['optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '1', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  const tile = await sharp({ create: { width: 480, height: 480, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).png().toBuffer();
+  const noise = await sharp({ create: { width: 3840, height: 5760, channels: 3, background: '#888' } }).composite([{ input: tile, tile: true }]).jpeg().toBuffer();
+  // For WebP the limit is 2 s, and this image needs more than twice that. For AVIF it is 6 s (`processor_seconds`), and
+  // the process gives way to all others: a small busy machine then needs longer than this test has.
+  const program = execFile(binary, ['optimize-image', 'jpeg', 'webp', '3840', '75', '0', 'true', '1', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
   program.stdin.on('error', () => {}).end(noise);
   assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU']);
 });

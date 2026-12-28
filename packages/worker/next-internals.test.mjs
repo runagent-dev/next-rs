@@ -15,6 +15,10 @@ const folder = mkdtempSync(join(tmpdir(), 'next-rs-test-'));
 after(() => rmSync(folder, { recursive: true, force: true }));
 
 const puts = [];
+/** The time of what we shared last under each key. */
+const times = new Map();
+/** Another server has something new. */
+let forget;
 let answer;
 /** Whether Redis takes what we share. */
 let isThere = true;
@@ -25,8 +29,8 @@ before(() => {
   if (skip) return;
   require('next/dist/build/adapter/setup-node-env.external.js');
   ({ tagsManifest } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js'));
-  const store = { get: () => answer(), put: async (key) => isThere && Boolean(puts.push(key)) };
-  shareCache(require, { builtAt: 0, maxMemoryCacheSize: 5e7 }, folder, () => store);
+  const store = { get: () => answer(), put: async (key, at) => (times.set(key, at), isThere && Boolean(puts.push(key))) };
+  shareCache(require, { builtAt: 0, maxMemoryCacheSize: 5e7 }, folder, (onForget) => ((forget = onForget), store));
   handlers = globalThis[Symbol.for('@next/cache-handlers')];
   fetchCache = new handlers.FetchCache({ fs: require('next/dist/server/lib/node-fs-methods.js').nodeFs, flushToDisk: false, serverDistDir: folder, revalidatedTags: [], maxMemoryCacheSize: 5e7 });
 });
@@ -149,6 +153,33 @@ test("CAC-8 a value of 'use cache' that this server made meanwhile is old when t
   isThere = true;
   const found = await during(() => DefaultCache.get('d'), () => DefaultCache.set('d', value('newer', Date.now() - 200)), { status: BEHIND, replaced: Date.now() - 100 });
   assert.equal(await read(found), undefined);
+});
+
+test('CAC-8 a version that is too large for the memory replaces the one that is there', { skip }, async () => {
+  const large = 'x'.repeat(5e7 + 1);
+  const { nodeFs } = require('next/dist/server/lib/node-fs-methods.js');
+  const { default: FileSystemCache } = require('next/dist/server/lib/incremental-cache/file-system-cache.js');
+  const cache = new handlers.FetchCache({ fs: nodeFs, flushToDisk: true, serverDistDir: folder, revalidatedTags: [], maxMemoryCacheSize: 5e7 });
+  answer = behind;
+  await cache.set('/e', page('small'), context);
+  FileSystemCache.memoryCache.get('/e').lastModified -= 1000;
+  times.clear();
+  await cache.set('/e', page(large), context);
+  assert.ok(times.get('page:/e') > Date.now() - 900, 'shared with the time of the old one');
+  assert.equal((await cache.get('/e', context)).value.html.length, large.length);
+
+  const { DefaultCache } = handlers;
+  await DefaultCache.set('e', value('small', Date.now() - 500));
+  await DefaultCache.set('e', value(large, Date.now()));
+  // It is nowhere then, and Redis has it.
+  assert.equal(await read(await DefaultCache.get('e')), undefined);
+  // The same with one of another server.
+  await DefaultCache.set('f', value('small', Date.now() - 500));
+  forget('value:"f"');
+  const other = { value: { bytes: Buffer.from(large), tags: [], stale: 300, timestamp: Date.now(), expire: 3600, revalidate: 900 } };
+  answer = async () => ({ status: 1, replaced: 0, value: other });
+  for (let visit = 0; visit < 2; visit++) assert.equal((await read(await DefaultCache.get('f'))).length, large.length);
+  answer = behind;
 });
 
 test('OBS-2 no request gets the cache of a question', { skip }, async () => {

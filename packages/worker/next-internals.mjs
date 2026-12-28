@@ -312,7 +312,11 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
         return;
       }
       const [own, written] = await writeFiles(key, async () => {
-        await this.#local.set(key, data, ctx);
+        const old = FileSystemCache.memoryCache?.get(key);
+        const saving = this.#local.set(key, data, ctx);
+        // `LRUCache.set` does not take what is too large, and keeps the old one. Then only the files have the new one.
+        if (old && FileSystemCache.memoryCache.get(key) === old) FileSystemCache.memoryCache.remove(key);
+        await saving;
         const entry = FileSystemCache.memoryCache?.get(key);
         const mine = entry?.value === data ? entry : undefined;
         // Without memory the file has the time. With another one, the next visit would find its own page too old.
@@ -326,6 +330,12 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
   }
 
   const local = createDefaultCacheHandler(maxMemoryCacheSize);
+  /** `LRUCache.set` does not take what is too large, and keeps the old one. So that one has to go. */
+  const dropOld = async (key, timestamp) => {
+    const kept = await local.get(key);
+    // To remove an entry the handler has only this (`evicted` in server/lib/cache-handlers/default.ts).
+    if (kept && kept.timestamp < timestamp) await local.set(key, Promise.resolve({ ...kept, value: streamFromBuffer(Buffer.alloc(0)), expire: -1 }));
+  };
   // The tags are not in the handler, and one without memory does not look at them. But Redis has values with tags.
   const tags = createDefaultCacheHandler(1);
   const know = (key) => {
@@ -367,6 +377,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       const found = await judge.get(key);
       if (!found) return own;
       await local.set(key, copy());
+      await dropOld(key, entry.timestamp);
       if (changes === before) know(name);
       return found;
     },
@@ -383,6 +394,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
         const entry = (await both).other;
         const bytes = await streamToBuffer(entry.value);
         await saved;
+        await dropOld(key, entry.timestamp);
         // It is made again for each request.
         if (entry.expire === 0) return;
         const isNewest = await shareValue(valueName(key), entry, bytes, isAsked);

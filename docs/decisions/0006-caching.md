@@ -87,6 +87,9 @@ Next.js writes the files of a page over the old ones, one by one, and a visit in
 `next start` that is over at once, but here all servers would get it and keep it. So with `redis` a visit that needs the
 files waits until they are written, and the writer waits for those who read them.
 
+The memory of Next.js does not take a version that is larger than all of it, and keeps the small one from before. With
+`redis` that one goes, or the server would show it for ever, and share the new version with the time of the old one.
+
 Limits: an entry of more than 64 MiB is not shared. When the app wanted it to be new, or the build has the page, the others
 hear that theirs is old; otherwise the timer of each server decides, as without Redis. Two servers that show such a page
 of the build make it again on each visit in turn after a revalidation. The names of all revalidated tags stay for as long

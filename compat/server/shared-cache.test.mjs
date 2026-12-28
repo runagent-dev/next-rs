@@ -289,6 +289,34 @@ describe('the extra redis', { concurrency: 3 }, () => {
     assert.ok(visits > 100, `${visits} visits`);
   });
 
+  for (const [name, config] of [['page', {}], ["value of 'use cache'", { cacheComponents: true }]]) test(`CAC-8 a ${name} that became too large for the memory is new everywhere`, { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({ ...config, cacheMaxMemorySize: 50_000 }).prepare(dir);
+        // Small in the build and large later.
+        const size = "process.env.NEXT_PHASE === 'phase-production-build' ? 1 : 60_000";
+        writeFileSync(join(dir, 'pages/made.jsx'), `export const getStaticProps = () => ({ props: { made: Date.now(), text: 'x'.repeat(${size}) } });\nexport default ({ made, text }) => <><p>{\`page=\${made};\`}</p><i>{text}</i></>;\n`);
+        if (!config.cacheComponents) return;
+        writeFileSync(join(dir, 'app/posts.js'), `export async function posts() {\n  'use cache';\n  return Date.now() + ';' + 'x'.repeat(${size});\n}\n`);
+        writeFileSync(join(dir, 'pages/api/made.js'), "export default async (req, res) => {\n  await res.revalidate('/');\n  res.end('done');\n};\n");
+      },
+    });
+    const store = await redis(t);
+    const [a, b] = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+    for (const path of config.cacheComponents ? ['/', '/data'] : ['/made']) {
+      let last = await shown(a, path);
+      assert.equal(await shown(b, path), last);
+      for (const [from, to] of [[a, b], [b, a], [a, b]]) {
+        await refreshMade(from);
+        const now = await shown(from, path);
+        assert.notEqual(now, last, `${path}: the server itself is still old`);
+        assert.equal(await changed(to, path, last, `${path}: the other server is still old`), now);
+        for (const server of [from, to]) assert.equal(await shown(server, path), now, `${path}: the old one came back`);
+        last = now;
+      }
+    }
+  });
+
   test('CAC-8 many apps wait for a Redis that hangs no longer than one when the server stops', { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', plain({}));
     const store = await redis(t);

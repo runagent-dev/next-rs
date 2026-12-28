@@ -1,7 +1,7 @@
 // The one place where the worker uses internals of Next.js (docs/prd.md, rule 3).
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'node:querystring';
 import { BEHIND } from './store.mjs';
@@ -234,6 +234,9 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
 
   class FetchCache {
     #local;
+    #writeFile;
+    /** The `.meta` files of the pages that are written now, with what comes into them. */
+    #metas = new Map();
     /** The page that was not found when this request asked, and whether another server has a page there. */
     #missing;
     #isAsked;
@@ -241,11 +244,44 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       this.#isAsked = isOnDemand(ctx._requestHeaders);
       // A page of the build has no time but that of its file, and that can be when somebody copied the build.
       const stat = async (file) => ({ mtime: new Date(Math.min((await ctx.fs.stat(file)).mtime.getTime(), builtAt)) });
-      this.#local = new FileSystemCache({ ...ctx, fs: { ...ctx.fs, stat } });
+      this.#writeFile = (file, data) => ctx.fs.writeFile(file, data);
+      const writeFile = async (file, data) => {
+        const meta = this.#metas.get(file);
+        if (meta) return void (meta.text = data);
+        await Promise.all([...this.#metas.values()].map(({ isEmpty }) => isEmpty));
+        await this.#writeFile(file, data);
+      };
+      this.#local = new FileSystemCache({ ...ctx, fs: { ...ctx.fs, stat, writeFile } });
       locals.set(this, this.#local);
     }
     resetRequestCache() {
       this.#local.resetRequestCache();
+    }
+    /**
+     * Writes a page so that nobody ever takes a part of it for the page, also when the disk is full or the process ends:
+     * its `.meta` file is empty until all others are there, and without that one `FileSystemCache.get` finds nothing.
+     */
+    async #save(key, data, ctx) {
+      const file = ['PAGES', 'APP_PAGE', 'APP_ROUTE'].includes(data?.kind) && this.#local.getFilePath(`${key}.meta`, data.kind);
+      const old = FileSystemCache.memoryCache?.get(key);
+      const meta = {};
+      if (file) {
+        this.#metas.set(file, meta);
+        // Without the file there is nothing to do, and without the right to write it the others stay as they are too.
+        if (existsSync(file)) meta.isEmpty = this.#writeFile(file, '').catch(() => {});
+      }
+      try {
+        // At once in memory, and then in the files.
+        const saving = this.#local.set(key, data, ctx);
+        // `LRUCache.set` does not take what is too large, and keeps the old one. Then only the files have the new one.
+        if (old && FileSystemCache.memoryCache.get(key) === old) FileSystemCache.memoryCache.remove(key);
+        await saving;
+        if (meta.text !== undefined) await this.#writeFile(file, meta.text);
+        this.#metas.delete(file);
+      } finally {
+        // After a failure `file` stays in `#metas`: Next.js does not wait for its other files, and this one can come late.
+        await meta.isEmpty;
+      }
     }
     revalidateTag(...args) {
       return this.#local.revalidateTag(...args);
@@ -311,21 +347,21 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
         if (changes === before) pages.add(entry);
         return;
       }
+      let failure;
       const [own, written] = await writeFiles(key, async () => {
-        const old = FileSystemCache.memoryCache?.get(key);
-        const saving = this.#local.set(key, data, ctx);
-        // `LRUCache.set` does not take what is too large, and keeps the old one. Then only the files have the new one.
-        if (old && FileSystemCache.memoryCache.get(key) === old) FileSystemCache.memoryCache.remove(key);
-        await saving;
+        // The others still get it when it does not get to the disk here.
+        await this.#save(key, data, ctx).catch((error) => (failure = { error }));
         const entry = FileSystemCache.memoryCache?.get(key);
         const mine = entry?.value === data ? entry : undefined;
         // Without memory the file has the time. With another one, the next visit would find its own page too old.
-        return [mine, mine ?? (data && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })))];
+        return [mine, mine ?? (data && !failure && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })))];
       });
       const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
       const lastModified = written?.lastModified ?? Date.now();
       const isNewest = await share(key, ctx.fetchCache, { lastModified, cacheControl, value: data }, this.#isAsked);
       if (own && isNewest && changes === before) pages.add(own);
+      // Next.js logs it.
+      if (failure) throw failure.error;
     }
   }
 

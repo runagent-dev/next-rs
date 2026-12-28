@@ -17,6 +17,7 @@ after(() => rmSync(folder, { recursive: true, force: true }));
 const puts = [];
 /** The time of what we shared last under each key. */
 const times = new Map();
+const values = new Map();
 /** Another server has something new. */
 let forget;
 let answer;
@@ -29,7 +30,7 @@ before(() => {
   if (skip) return;
   require('next/dist/build/adapter/setup-node-env.external.js');
   ({ tagsManifest } = require('next/dist/server/lib/incremental-cache/tags-manifest.external.js'));
-  const store = { get: () => answer(), put: async (key, at) => (times.set(key, at), isThere && Boolean(puts.push(key))) };
+  const store = { get: () => answer(), put: async (key, at, age, value) => (times.set(key, at), values.set(key, value), isThere && Boolean(puts.push(key))) };
   shareCache(require, { builtAt: 0, maxMemoryCacheSize: 5e7 }, folder, (onForget) => ((forget = onForget), store));
   handlers = globalThis[Symbol.for('@next/cache-handlers')];
   fetchCache = new handlers.FetchCache({ fs: require('next/dist/server/lib/node-fs-methods.js').nodeFs, flushToDisk: false, serverDistDir: folder, revalidatedTags: [], maxMemoryCacheSize: 5e7 });
@@ -153,6 +154,63 @@ test("CAC-8 a value of 'use cache' that this server made meanwhile is old when t
   isThere = true;
   const found = await during(() => DefaultCache.get('d'), () => DefaultCache.set('d', value('newer', Date.now() - 200)), { status: BEHIND, replaced: Date.now() - 100 });
   assert.equal(await read(found), undefined);
+});
+
+test('CAC-8 a page that does not get to the disk still gets to the others, and never a part of it', { skip }, async () => {
+  const { default: FileSystemCache } = require('next/dist/server/lib/incremental-cache/file-system-cache.js');
+  const { nodeFs } = require('next/dist/server/lib/node-fs-methods.js');
+  /** What happens to the large file of a page. The small ones still fit. */
+  let write = nodeFs.writeFile;
+  const fs = { ...nodeFs, writeFile: (file, data) => (file.endsWith('.html') ? write(file, data) : nodeFs.writeFile(file, data)) };
+  const memory = FileSystemCache.memoryCache;
+  answer = behind;
+  try {
+    for (const hasMemory of [false, true]) {
+      FileSystemCache.memoryCache = hasMemory ? memory : undefined;
+      const key = `/full/${hasMemory}`;
+      const options = { flushToDisk: true, serverDistDir: folder, revalidatedTags: [], maxMemoryCacheSize: hasMemory ? 5e7 : 0 };
+      const cache = new handlers.FetchCache({ fs, ...options });
+      await cache.set(key, page('the old page'), context);
+      times.clear();
+      write = async (file, data) => {
+        await nodeFs.writeFile(file, data.slice(0, 5));
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      };
+      const start = Date.now();
+      // Next.js logs it.
+      await assert.rejects(cache.set(key, page('the new page'), context), /no space/);
+      assert.ok(times.get(`page:${key}`) >= start - 1, 'the others do not hear of it');
+      assert.equal(values.get(`page:${key}`).value.html, 'the new page');
+      memory.remove(key);
+      times.clear();
+      assert.equal(await cache.get(key, context), null);
+      assert.equal(times.size, 0, 'a part of it is shared');
+
+      // The process ends while it writes: what another one finds then.
+      write = nodeFs.writeFile;
+      await cache.set(key, page('the old page'), context);
+      let go;
+      const wait = new Promise((resolve) => (go = resolve));
+      let isWriting = false;
+      write = async (file, data) => {
+        await nodeFs.writeFile(file, data.slice(0, 5));
+        isWriting = true;
+        await wait;
+        await nodeFs.writeFile(file, data);
+      };
+      const written = cache.set(key, page('the new page'), context);
+      while (!isWriting) await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      memory.remove(key);
+      assert.equal(await new FileSystemCache({ fs: nodeFs, ...options }).get(key, context), null);
+      go();
+      await written;
+      memory.remove(key);
+      assert.equal((await cache.get(key, context)).value.html, 'the new page');
+    }
+  } finally {
+    FileSystemCache.memoryCache = memory;
+  }
 });
 
 test('CAC-8 a version that is too large for the memory replaces the one that is there', { skip }, async () => {

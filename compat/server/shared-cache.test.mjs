@@ -317,6 +317,24 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  test('CAC-8 a server that cannot write to its folder still shares what it makes', { skip: skip || (process.getuid() === 0 && 'root can write everywhere') }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const dirs = [1, 2].map((n) => copy(t, nextRs, app, n));
+    const rights = (mode) => Promise.all(dirs.map((dir) => promisify(execFile)('chmod', ['-R', mode, join(dir, '.next-rs')])));
+    await rights('a-w');
+    try {
+      const [a, b] = await Promise.all(dirs.map((dir) => nextRs(dir, withRedis(store))));
+      const old = await shown(b, '/made');
+      await refreshMade(a);
+      // Before anybody visits the page on the first one, which would share it too.
+      const now = await changed(b, '/made', old, 'the other server is still old');
+      assert.equal(await shown(a, '/made'), now);
+    } finally {
+      await rights('u+w');
+    }
+  });
+
   test('CAC-8 many apps wait for a Redis that hangs no longer than one when the server stops', { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', plain({}));
     const store = await redis(t);

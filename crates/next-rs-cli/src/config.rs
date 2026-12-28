@@ -6,8 +6,10 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use next_rs_host::Redis;
 use serde::Deserialize;
 
+use crate::extras::Extras;
 use crate::start::Profile;
 
 pub const DEFAULT_FILE: &str = "next-rs.toml";
@@ -60,6 +62,39 @@ impl TryFrom<String> for Mebibytes {
     }
 }
 
+/// Where apps share their cache. An empty text is nowhere, for one app of many.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RedisAddress(pub Option<Redis>);
+
+impl TryFrom<String> for RedisAddress {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, &'static str> {
+        if text.is_empty() {
+            return Ok(Self(None));
+        }
+        text.parse().map(|redis| Self(Some(redis)))
+    }
+}
+
+impl Mebibytes {
+    pub fn bytes(self) -> u64 {
+        u64::from(self.0) << 20
+    }
+}
+
+/// `[cache]`: what Next.js keeps of the pages and values that the running apps make. Without a limit, it is
+/// as in Next.js.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cache {
+    /// Of all apps together.
+    pub disk_limit: Option<Mebibytes>,
+    /// Of each worker.
+    pub memory_limit: Option<Mebibytes>,
+}
+
 fn split_unit<T: std::str::FromStr>(text: &str) -> (Option<T>, &str) {
     let digits = text.find(|c: char| !c.is_ascii_digit());
     let (number, unit) = text.split_at(digits.unwrap_or(text.len()));
@@ -73,6 +108,8 @@ struct File {
     server: Server,
     #[serde(default)]
     defaults: Defaults,
+    #[serde(default)]
+    cache: Cache,
     apps: Vec<AppTable>,
 }
 
@@ -105,6 +142,8 @@ struct Defaults {
     memory_profile: Option<Profile>,
     max_heap: Option<Mebibytes>,
     queue_limit: Option<NonZeroUsize>,
+    extras: Option<Extras>,
+    redis: Option<RedisAddress>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +161,8 @@ struct AppTable {
     memory_profile: Option<Profile>,
     max_heap: Option<Mebibytes>,
     queue_limit: Option<NonZeroUsize>,
+    extras: Option<Extras>,
+    redis: Option<RedisAddress>,
 }
 
 /// The whole file, checked and with the defaults in each app.
@@ -129,6 +170,7 @@ struct AppTable {
 pub struct Config {
     pub server: Server,
     pub drain_timeout: Duration,
+    pub cache: Cache,
     pub apps: Vec<App>,
 }
 
@@ -147,6 +189,9 @@ pub struct App {
     /// In MiB.
     pub max_heap: u32,
     pub queue_limit: usize,
+    pub extras: Extras,
+    /// `None` when the file does not say it.
+    pub redis: Option<RedisAddress>,
 }
 
 /// Reads the file. Its relative paths start at its own folder.
@@ -160,7 +205,7 @@ pub fn load(file: &Path) -> Result<Config, String> {
 }
 
 /// What an error can name.
-const SETTINGS: [&str; 18] = [
+const SETTINGS: [&str; 23] = [
     "server",
     "defaults",
     "apps",
@@ -179,6 +224,11 @@ const SETTINGS: [&str; 18] = [
     "memory_profile",
     "max_heap",
     "queue_limit",
+    "extras",
+    "redis",
+    "cache",
+    "disk_limit",
+    "memory_limit",
 ];
 
 /// Without the text of the line, which can be a secret (SEC-1). Of that, only the name of a setting.
@@ -208,6 +258,7 @@ fn parse(text: &str, folder: &Path) -> Result<Config, String> {
     let File {
         mut server,
         defaults,
+        cache,
         apps,
     } = toml::from_str(text).map_err(|e| describe(text, &e))?;
     if apps.is_empty() {
@@ -241,6 +292,7 @@ fn parse(text: &str, folder: &Path) -> Result<Config, String> {
     Ok(Config {
         server,
         drain_timeout: drain.unwrap_or(Duration::from_secs(30)),
+        cache,
         apps: checked,
     })
 }
@@ -281,6 +333,8 @@ fn check(app: AppTable, defaults: &Defaults, folder: &Path) -> Result<App, Strin
             .queue_limit
             .or(defaults.queue_limit)
             .map_or(256, usize::from),
+        extras: app.extras.or(defaults.extras).unwrap_or_default(),
+        redis: app.redis.or_else(|| defaults.redis.clone()),
         name: app.name,
     })
 }
@@ -369,6 +423,77 @@ mod tests {
     }
 
     #[test]
+    fn cac_3_an_app_selects_its_extras_and_has_none_by_default() {
+        let app =
+            |own: &str| format!("[[apps]]\nname = 'a'\nbuild = 'a'\nhosts = ['a.test']\n{own}");
+        let kept = |text: &str| {
+            let config = parse(text, Path::new("/"));
+            config.map(|config| config.apps[0].extras.keep_revalidations)
+        };
+        let all = "[defaults]\nextras = 'all'\n";
+        assert_eq!(kept(&app("")), Ok(false));
+        assert_eq!(kept(&app("extras = 'all'")), Ok(true));
+        assert_eq!(kept(&app("extras = ['keep-revalidations']")), Ok(true));
+        assert_eq!(kept(&format!("{all}{}", app(""))), Ok(true));
+        // Its own word counts.
+        assert_eq!(kept(&format!("{all}{}", app("extras = []"))), Ok(false));
+        for bad in ["'hunter2'", "['hunter2']", "7"] {
+            let error = kept(&app(&format!("extras = {bad}"))).expect_err(bad);
+            assert!(error.starts_with("line 5: `extras`: "), "{error}");
+            assert!(
+                !error.contains("hunter2") && error.contains("all"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cac_8_an_app_selects_its_redis_and_has_none_by_default() {
+        let app =
+            |own: &str| format!("[[apps]]\nname = 'a'\nbuild = 'a'\nhosts = ['a.test']\n{own}");
+        // Whether the file says something, and whether that is an address.
+        let redis = |text: &str| {
+            let config = parse(text, Path::new("/"))?;
+            Ok(config.apps[0]
+                .redis
+                .as_ref()
+                .map(|address| address.0.is_some()))
+        };
+        let all = "[defaults]\nredis = 'redis://10.0.0.1'\n";
+        assert_eq!(redis(&app("")), Ok(None));
+        assert_eq!(
+            redis(&app("redis = 'rediss://u:p@host:7/1'")),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            redis(&app("redis = 'unix:///run/redis.sock'")),
+            Ok(Some(true))
+        );
+        assert_eq!(redis(&format!("{all}{}", app(""))), Ok(Some(true)));
+        assert_eq!(
+            redis(&format!("{all}{}", app("redis = ''"))),
+            Ok(Some(false))
+        );
+        let error: String = redis(&app("redis = 'hunter2'")).expect_err("not an address");
+        assert!(error.starts_with("line 5: `redis`: expected"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn cac_6_the_cache_has_a_limit_only_when_the_file_has_one() {
+        let app = "[[apps]]\nname = 'a'\nbuild = 'a'\nhosts = ['a.test']\n";
+        let cache = |own: &str| parse(&format!("{own}{app}"), Path::new("/")).map(|c| c.cache);
+        let none = cache("").expect("parses");
+        assert_eq!((none.disk_limit, none.memory_limit), (None, None));
+        let both = "[cache]\ndisk_limit = '5GiB'\nmemory_limit = '64MiB'\n";
+        let both = cache(both).expect("parses");
+        assert_eq!(both.disk_limit.map(Mebibytes::bytes), Some(5 << 30));
+        assert_eq!(both.memory_limit.map(Mebibytes::bytes), Some(64 << 20));
+        let error = cache("[cache]\ndisk_limit = 5\n").expect_err("no unit");
+        assert!(error.starts_with("line 2: `disk_limit`"), "{error}");
+    }
+
+    #[test]
     fn app_1_an_app_can_say_a_host_twice() {
         let one = "\"jobs.example.com\"";
         let text = TWO.replace(one, &format!("{one}, \"Jobs.example.com.\""));
@@ -408,7 +533,7 @@ mod tests {
                 "idle_timout",
             ),
             ("queue_limit = 7", "max_workers = 2", "max_workers"),
-            ("[defaults]", "[cache]", "cache"),
+            ("[defaults]", "[deploys]", "deploys"),
             ("queue_limit = 7", "queue_limit = 0", "nonzero"),
             ("queue_limit = 7", "queue_limit = -7", "`queue_limit`"),
             (

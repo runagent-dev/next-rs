@@ -5,11 +5,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use next_rs_image::{Checked, Params};
 use next_rs_protocol::{Kind, Manifest, Output, Prerender};
@@ -23,6 +24,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::body::{self, BadBody, Body, Error, RequestBody};
+use crate::explain::{Address, Entry, Explained, Question, is_question};
 use crate::external::External;
 use crate::forwarded::{self, Network};
 use crate::headers::{
@@ -31,7 +33,7 @@ use crate::headers::{
 use crate::images::{self, Failure, Images, Load};
 use crate::middleware::{self, KeepsCookies, Turn};
 use crate::proxy::Proxy;
-use crate::{compress, etag, files, params, rsc};
+use crate::{compress, etag, explain, files, params, rsc};
 
 /// `getCacheControlHeader` for a page that no timer revalidates.
 const ONE_YEAR: &str = "s-maxage=31536000";
@@ -91,13 +93,24 @@ const ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
 
 /// What a page file has.
 enum Version {
-    /// What the build wrote.
-    Build,
+    /// What the build wrote. With a timer, it answers until this time.
+    Build(Option<SystemTime>),
     /// The worker may write to the file now. Until it is done, this copy of the build's version answers,
     /// for the number of revalidations that run.
     Held(Bytes, usize),
     /// Something newer. The worker answers.
     Newer,
+}
+
+impl Version {
+    /// Whether the build's version answers.
+    fn answers(&self) -> bool {
+        match self {
+            Self::Build(until) => until.is_none_or(|until| SystemTime::now() < until),
+            Self::Held(..) => true,
+            Self::Newer => false,
+        }
+    }
 }
 
 /// The files that the worker may write while it makes a page again.
@@ -284,6 +297,7 @@ impl Service {
             return redirect(&location, StatusCode::PERMANENT_REDIRECT);
         }
         forwarded::distrust(request.headers_mut(), peer, &self.settings.trusted);
+        explain::pretend(&mut request);
         if self.router.has_middleware() && middleware::is_data(&url, &self.manifest.base_path) {
             // Middleware and the client router then speak of pages, not of data (`setIsNextDataRequest`).
             let one = HeaderValue::from_static("1");
@@ -323,6 +337,9 @@ impl Service {
         if let Some((location, status)) = &resolution.redirect {
             let status = StatusCode::from_u16(*status)?;
             return redirect(&relative(location, &url), status);
+        }
+        if let Some(explained) = self.explain_others(&request, &resolution) {
+            return Ok(explained.into_answer());
         }
         if let Some(url) = &resolution.external_rewrite {
             // The headers of next.config do not go with it (`resolve-routes.ts`), only what the client
@@ -447,6 +464,211 @@ impl Service {
         })
     }
 
+    /// Makes a page of the Pages Router again. For one of the App Router gives the tags that make it old
+    /// (`revalidatePath` in `server/web/spec-extension/revalidate.ts`).
+    pub async fn purge(self: &Arc<Self>, path: &str) -> Result<Vec<String>, String> {
+        let base = &self.manifest.base_path;
+        let own = path.strip_prefix(base.as_str());
+        let own = own.filter(|own| own.is_empty() || own.starts_with('/'));
+        let own = own.unwrap_or(path).trim_end_matches('/');
+        let path = if own.is_empty() { "/" } else { own };
+        if !path.starts_with('/') {
+            return Err("a path starts with a slash".to_owned());
+        }
+        let nothing = || "the app has no such page".to_owned();
+        let kind_of = |output: &Output| match output {
+            Output::Function { kind, .. } | Output::Prerender { kind, .. } => Some(*kind),
+            _ => None,
+        };
+        // The name of a route stands for all of its pages. `[` can be a part of a path too.
+        let route = self.manifest.outputs.get(&format!("{base}{path}"));
+        if let Some(kind) = route.filter(|_| path.contains('[')).and_then(kind_of) {
+            return match kind {
+                Kind::AppPage | Kind::AppRoute => {
+                    let file = route.and_then(|output| self.app_file(output));
+                    let end = if kind == Kind::AppPage {
+                        "page"
+                    } else {
+                        "route"
+                    };
+                    Ok(vec![format!(
+                        "_N_T_{}",
+                        file.unwrap_or_else(|| format!("{path}/{end}"))
+                    )])
+                }
+                _ => Err(
+                    "a route of the Pages Router has no name for all of its pages. Name each page"
+                        .to_owned(),
+                ),
+            };
+        }
+        let request = self.ask_self(&Method::GET, &format!("{base}{path}"));
+        let mut request = request.map_err(|_| nothing())?;
+        let url = url_of(&request).ok_or_else(nothing)?;
+        let target = self.router.page(&url, request.headers()).target;
+        let output = target.and_then(|t| self.manifest.output(&t.pathname).map(|(_, o)| o));
+        match output.and_then(kind_of).ok_or_else(nothing)? {
+            Kind::AppPage | Kind::AppRoute => {
+                let mut tags = vec![format!("_N_T_{path}")];
+                if path == "/" {
+                    tags.push("_N_T_/index".to_owned());
+                }
+                return Ok(tags);
+            }
+            Kind::PagesApi => return Err("an API route has no pages".to_owned()),
+            Kind::Pages => {}
+        }
+        let id = self.manifest.preview_id.as_deref();
+        let id = id.and_then(|id| HeaderValue::from_str(id).ok());
+        let id = id.ok_or("the build has no ID for this. Build the app again")?;
+        request.headers_mut().insert(REVALIDATE, id);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+        let answer = self.answer(request, peer, Asker::Optimizer).await;
+        let answer = answer.map_err(|e| e.to_string())?;
+        // As `res.revalidate()`: a page that is gone is a success too.
+        let (status, cache) = (answer.status(), text(answer.headers(), "x-nextjs-cache"));
+        let is_new = cache == Some("REVALIDATED") || status.is_success();
+        // The new version is whole when its answer is.
+        let end = answer.into_body().collect().await;
+        if !is_new || end.is_err() {
+            return Err(format!(
+                "the app answered {status}, so the old page stays. Its log says why"
+            ));
+        }
+        Ok(vec![])
+    }
+
+    /// The file of a route within the app folder, as the tags of Next.js have it: with the groups that no address
+    /// shows, such as `/(shop)/products/[id]/page` (`getDerivedTags` in `server/lib/implicit-tags.ts`).
+    fn app_file(&self, output: &Output) -> Option<String> {
+        let (Output::Function { run, .. } | Output::Prerender { run: Some(run), .. }) = output
+        else {
+            return None;
+        };
+        let app = self.manifest.dist_dir.join("server/app");
+        let file = self.settings.build.join("files").join(run);
+        let (app, file) = (app.canonicalize().ok()?, file.canonicalize().ok()?);
+        let file = file.strip_prefix(app).ok()?.with_extension("");
+        Some(format!("/{}", file.to_str()?))
+    }
+
+    /// Lets the cache handlers of the app hear of a tag, as `revalidateTag` does. Other servers may share what they
+    /// keep. Does nothing for an app without one.
+    pub async fn purge_in_app(&self, tag: &str) -> Result<(), String> {
+        if !self.manifest.own_cache {
+            return Ok(());
+        }
+        let run = self
+            .manifest
+            .outputs
+            .values()
+            .find_map(|output| match output {
+                Output::Function { kind, run }
+                | Output::Prerender {
+                    kind,
+                    run: Some(run),
+                    ..
+                } if *kind != Kind::PagesApi => Some(run),
+                _ => None,
+            });
+        let run = run.ok_or("the app has no page")?;
+        let message = serde_json::json!({
+            "purge": [tag],
+            "run": run,
+            "authority": self.settings.authority,
+        });
+        let request = self.ask_self(&Method::POST, "/");
+        let mut request = request.map_err(|_| "the server has no address".to_owned())?;
+        let told = async {
+            request.headers_mut().insert(INVOKE, for_worker(&message)?);
+            let target = PathAndQuery::from_static("/");
+            let answer = self.proxy.send(request, target).await?;
+            let status = answer.status();
+            let why = answer.into_body().collect().await?.to_bytes();
+            Ok::<_, Error>((status, String::from_utf8_lossy(&why).into_owned()))
+        };
+        match told.await {
+            Ok((StatusCode::OK, _)) => Ok(()),
+            Ok((_, why)) => Err(format!("the cache handler of the app failed: {why}")),
+            Err(e) => Err(format!("the cache handler of the app cannot be told: {e}")),
+        }
+    }
+
+    /// What the cache has for a visit of an address (OBS-2).
+    pub async fn explain(self: &Arc<Self>, address: &Address) -> Result<Explained, String> {
+        let request = self.ask_self(&Method::GET, &address.path);
+        let mut request = request.map_err(|_| "the app cannot have this address".to_owned())?;
+        let host = HeaderValue::from_str(&address.host).map_err(|e| e.to_string())?;
+        request.headers_mut().insert(header::HOST, host);
+        request.extensions_mut().insert(Question {
+            is_https: address.is_https,
+        });
+        let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+        let answer = self.answer(request, peer, Asker::Client).await;
+        let mut answer = answer.map_err(|e| e.to_string())?;
+        let explained = answer.extensions_mut().remove();
+        Ok(explained.unwrap_or_else(|| Explained::of_answer(&answer)))
+    }
+
+    /// What to say when something else than a page answers. A visit would send some of them to other servers.
+    fn explain_others(
+        &self,
+        request: &Request<RequestBody>,
+        resolution: &Resolution,
+    ) -> Option<Explained> {
+        if !is_question(request.extensions()) {
+            return None;
+        }
+        if let Some(url) = &resolution.external_rewrite {
+            let why = format!("A rule or the middleware sends it to {url}");
+            return Some(Explained::none(why));
+        }
+        let target = resolution.target.as_ref();
+        let output = target.and_then(|target| self.manifest.output(&target.pathname));
+        let output = output.filter(|(name, _)| !self.error_pages.contains(*name));
+        let Some((_, output)) = output else {
+            let is_redirect = resolution.headers.contains_key(header::LOCATION);
+            let why = "The app has no page for this address, so the visitor gets the one for 404";
+            return (!is_redirect).then(|| Explained::none(why));
+        };
+        let why = match output {
+            Output::Static { .. } => "A file of the build, which never gets old",
+            Output::Image => {
+                "An image. `x-nextjs-cache` of its answer says what the cache of images has"
+            }
+            Output::Function { kind, .. } | Output::Prerender { kind, .. }
+                if *kind == Kind::PagesApi =>
+            {
+                "An API route, which runs for each visit"
+            }
+            _ => return None,
+        };
+        Some(Explained::none(why))
+    }
+
+    async fn explain_build(&self, page: &Prerender, route: &str) -> Explained {
+        let made = tokio::fs::metadata(&page.file).await;
+        let made = made.and_then(|meta| meta.modified()).ok();
+        let tags = page.headers.get(TAGS).into_iter().flatten();
+        let tags = tags.flat_map(|tags| tags.split(',')).map(str::to_owned);
+        Explained::of_build(page, self.page_name(route), tags.collect(), made)
+    }
+
+    async fn explain_worker(
+        &self,
+        request: Request<RequestBody>,
+        invoke: Invoke<'_>,
+        route: &str,
+    ) -> Result<Response<Body>, Error> {
+        let answer = self.invoke(request, invoke).await?;
+        if text(answer.headers(), INVOKE.as_str()) != Some("explained") {
+            return Ok(answer);
+        }
+        let entry = answer.into_body().collect().await?.to_bytes();
+        let entry: Entry = serde_json::from_slice(&entry)?;
+        Ok(Explained::of_worker(entry, self.page_name(route)).into_answer())
+    }
+
     /// A request for an image of the app, with no header of the client: the result is for everybody. As in
     /// `next start`, the app still learns the address of the one who asked first.
     fn ask_self(&self, method: &Method, href: &str) -> Result<Request<RequestBody>, Failure> {
@@ -522,15 +744,17 @@ impl Service {
         // A path that is not UTF-8 is an error of the client, also for a page that is only a file.
         let is_text = !matches!(params, Some(Err(_)));
         let run = run.or(self.manifest.error.run.as_ref().filter(|_| !is_text));
-        // Without a function, the page of the build is the only answer.
-        if let Some(page) = variant
-            && is_text
-            && (run.is_none()
-                || (readable
-                    && !must_run
-                    && self.is_current(page, request.headers())
-                    && self.is_from_build(page).await))
-        {
+        let answers = match variant {
+            Some(page) if is_text && run.is_some() => {
+                readable && !must_run && self.answers(name, page, request.headers()).await
+            }
+            // Without a function, the page of the build is the only answer.
+            _ => is_text,
+        };
+        if let Some(page) = variant.filter(|_| answers && is_question(request.extensions())) {
+            return Ok(self.explain_build(page, route).await.into_answer());
+        }
+        if let Some(page) = variant.filter(|_| answers) {
             let page = Page {
                 prerender: page,
                 status,
@@ -547,8 +771,7 @@ impl Service {
                 if request.headers().contains_key(DATA) && is_ok {
                     self.name_route(route, response.headers_mut());
                 }
-                let has_name = is_ok || is_known(status, response.status());
-                if is_data && !(is_named && has_name) {
+                if is_data && !(is_named && (is_ok || is_known(status, response.status()))) {
                     response.headers_mut().remove("x-nextjs-matched-path");
                 }
                 return Ok(response);
@@ -582,6 +805,9 @@ impl Service {
         route: &str,
     ) -> Result<Response<Body>, Error> {
         let names_route = invoke.names_route;
+        if is_question(request.extensions()) {
+            return self.explain_worker(request, invoke, route).await;
+        }
         let mut response = if self.is_revalidation(request.headers()) {
             self.replace(Some(name), request, invoke).await?
         } else {
@@ -869,6 +1095,18 @@ impl Service {
                 .any(|tag| revalidated.contains(tag))
     }
 
+    /// Whether the build's version of the page `name` still answers. When its time is over, it never does again.
+    async fn answers(&self, name: &str, page: &Prerender, headers: &HeaderMap) -> bool {
+        if !self.is_current(page, headers) {
+            return false;
+        }
+        let answers = self.is_from_build(page).await;
+        if !answers && page.revalidate.is_some() {
+            self.expire(name, page);
+        }
+        answers
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, Version>> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -906,7 +1144,7 @@ impl Service {
         let errors = errors.into_iter().flatten().chain(not_found);
         let all = own.into_iter().map(|page| (page, true));
         for (page, is_own) in all.chain(errors.map(|page| (page, false))) {
-            if held.files.iter().any(|(file, _)| *file == page.file) {
+            if held.files.iter().any(|(file, _)| file == page.own_file()) {
                 continue;
             }
             // The worker writes only what a function makes. It could not answer for the others.
@@ -915,14 +1153,14 @@ impl Service {
             }
             let content = tokio::fs::read(&page.file).await?;
             let mut files = self.lock();
-            match files.get_mut(&page.file) {
+            match files.get_mut(page.own_file()) {
                 Some(Version::Held(_, count)) => *count += 1,
                 Some(Version::Newer) => continue,
-                Some(Version::Build) | None => {
-                    files.insert(page.file.clone(), Version::Held(content.into(), 1));
+                Some(Version::Build(_)) | None => {
+                    files.insert(page.own_file().to_owned(), Version::Held(content.into(), 1));
                 }
             }
-            held.files.push((page.file.clone(), is_own));
+            held.files.push((page.own_file().to_owned(), is_own));
         }
         let response = self.invoke(request, invoke).await?;
         held.status = Some(response.status());
@@ -968,27 +1206,70 @@ impl Service {
         let Some(hash) = &page.hash else {
             return true;
         };
-        if let Some(version) = self.lock().get(&page.file) {
-            return !matches!(version, Version::Newer);
+        if let Some(version) = self.lock().get(page.own_file()) {
+            return version.answers();
         }
-        let same = tokio::fs::read(&page.file)
-            .await
-            .is_ok_and(|content| etag::generate(&content) == *hash);
-        let version = if same { Version::Build } else { Version::Newer };
+        let hash_of = async |file: &Path| {
+            let content = tokio::fs::read(file).await;
+            content.map(|content| etag::generate(&content))
+        };
+        // A redirect has no body, so all of the news can be in its headers.
+        let is_replaced = match &page.newer {
+            Some(newer) => tokio::fs::try_exists(newer).await.unwrap_or(true),
+            None => false,
+        };
+        let same = !is_replaced
+            && hash_of(&page.file).await.is_ok_and(|now| now == *hash)
+            && hash_of(&page.file.with_extension("meta")).await.ok() == page.meta_hash;
+        let made = tokio::fs::metadata(&page.file).await;
+        let made = made.and_then(|meta| meta.modified());
+        let version = match (same, page.revalidate) {
+            (true, None) => Version::Build(None),
+            // As `FileSystemCache.get`: a file of the build has no other time. After `calculateRevalidate`.
+            (true, Some(seconds)) => made.map_or(Version::Newer, |made| {
+                Version::Build(made.checked_add(Duration::from_secs(seconds)))
+            }),
+            (false, _) => Version::Newer,
+        };
         // `replace` may have been here meanwhile, and it knows better.
         let mut files = self.lock();
-        let version = files.entry(page.file.clone()).or_insert(version);
-        !matches!(version, Version::Newer)
+        let version = files.entry(page.own_file().to_owned()).or_insert(version);
+        version.answers()
+    }
+
+    /// The time of a page is over: the worker answers, and may write to its files. So from now on none of them
+    /// is the build's, also when it looks new again.
+    fn expire(&self, name: &str, page: &Prerender) {
+        self.give_up(self.pages_of(name).into_iter().chain([page]));
+    }
+
+    /// Another server made a newer version of a page. The worker knows where to get it.
+    pub fn replaced(&self, name: &str) {
+        let not_found = match &self.manifest.not_found {
+            Output::Prerender { page, .. } if self.error_pages.contains(name) => page.as_ref(),
+            _ => None,
+        };
+        self.give_up(self.pages_of(name).into_iter().chain(not_found));
+    }
+
+    fn give_up<'a>(&self, pages: impl Iterator<Item = &'a Prerender>) {
+        let mut files = self.lock();
+        for page in pages {
+            // `replace` says itself what comes after it.
+            if !matches!(files.get(page.own_file()), Some(Version::Held(..))) {
+                files.insert(page.own_file().to_owned(), Version::Newer);
+            }
+        }
     }
 
     /// The build's version of a page, whole. `None` when a newer one came meanwhile.
     async fn content(&self, page: &Prerender) -> io::Result<Option<Bytes>> {
         let content = tokio::fs::read(&page.file).await;
         // `replace` comes before the worker writes. So without it, what we read is whole.
-        match self.lock().get(&page.file) {
+        match self.lock().get(page.own_file()) {
             Some(Version::Held(copy, _)) => Ok(Some(copy.clone())),
             Some(Version::Newer) => Ok(None),
-            Some(Version::Build) | None => content.map(|content| Some(content.into())),
+            Some(Version::Build(_)) | None => content.map(|content| Some(content.into())),
         }
     }
 
@@ -1019,12 +1300,18 @@ impl Service {
             if kind == Kind::AppPage {
                 // `app-page-runtime` replaces what is there, also from next.config.
                 headers.insert(header::VARY, vary);
-            } else if kind == Kind::AppRoute || !page.headers.contains_key("vary") {
+            } else if match page.headers.get("vary") {
+                // The build can have noted what the server adds.
+                Some(own) => kind == Kind::AppRoute && !own.iter().any(|own| vary == own),
+                None => true,
+            } {
                 headers.append(header::VARY, vary);
             }
         }
-        if let (Kind::Pages, Some(value)) = (kind, config_headers.get(header::CACHE_CONTROL)) {
-            // `pages-handler` keeps what is set already.
+        if let Some(value) = config_headers.get(header::CACHE_CONTROL)
+            && (kind == Kind::Pages || page.revalidate.is_some())
+        {
+            // `pages-handler` keeps what is set already, and `sendRenderResult` with the time of a page.
             headers.insert(header::CACHE_CONTROL, value.clone());
         }
         if kind == Kind::AppRoute {
@@ -1216,6 +1503,7 @@ impl Service {
             // `false`: they cannot be decoded.
             "params": invoke.params.map(|p| p.unwrap_or(false.into())),
             "refused": invoke.is_refused,
+            "explain": is_question(request.extensions()),
             "authority": self.settings.authority,
         });
         request.headers_mut().insert(INVOKE, for_worker(&message)?);
@@ -1264,6 +1552,43 @@ fn locale_of(request: &Request<RequestBody>) -> Option<&str> {
 pub fn for_worker(message: &serde_json::Value) -> Result<HeaderValue, Error> {
     let message = utf8_percent_encode(&message.to_string(), ESCAPE).to_string();
     Ok(HeaderValue::from_str(&message)?)
+}
+
+/// `encodeHeaderSafe` (`server/lib/encode-header-safe.ts`): how Next.js keeps a cache tag.
+pub fn header_safe(tag: &str) -> String {
+    percent_encoding::utf8_percent_encode(tag, &OUT_OF_CLASS).to_string()
+}
+
+/// Everything outside ASCII comes on top.
+const OUT_OF_CLASS: AsciiSet = CONTROLS.remove(b'\t');
+
+/// A path without its percent-encoding: Next.js uses both ways.
+pub fn readable(path: &str) -> std::borrow::Cow<'_, str> {
+    percent_encoding::percent_decode_str(path).decode_utf8_lossy()
+}
+
+/// The names of the pages that the build made, by the path that Next.js has in the key of its cache
+/// (`normalizePagePath` in `shared/lib/page-path/normalize-page-path.ts`).
+pub fn pages(manifest: &Manifest) -> HashMap<String, String> {
+    let base = &manifest.base_path;
+    let data = format!("{base}/_next/data/");
+    let made = manifest.outputs.iter().filter(|(name, output)| {
+        !name.starts_with(&data) && matches!(output, Output::Prerender { page: Some(_), .. })
+    });
+    let names = made.map(|(name, _)| name.clone());
+    let not_found = format!("{base}/_not-found");
+    names
+        .chain([not_found])
+        .map(|name| {
+            let path = name.strip_prefix(base).unwrap_or(&name);
+            let path = match path {
+                "" | "/" => "/index".to_owned(),
+                path if path == "/index" || path.starts_with("/index/") => format!("/index{path}"),
+                path => path.to_owned(),
+            };
+            (readable(&path).into_owned(), name)
+        })
+        .collect()
 }
 
 /// The cache tags of the pages that the build made.

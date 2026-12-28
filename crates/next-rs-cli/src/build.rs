@@ -15,7 +15,7 @@ of the route, when the app uses something that next-rs does not support yet.";
 /// The JavaScript parts, so that the command is one file. The worker is part of the build: a build
 /// always runs with the worker that it was made for.
 const ADAPTER: &str = include_str!("../../../packages/adapter/index.mjs");
-const WORKER: [(&str, &str); 2] = [
+const WORKER: [(&str, &str); 3] = [
     (
         "worker.mjs",
         include_str!("../../../packages/worker/worker.mjs"),
@@ -23,6 +23,10 @@ const WORKER: [(&str, &str); 2] = [
     (
         "next-internals.mjs",
         include_str!("../../../packages/worker/next-internals.mjs"),
+    ),
+    (
+        "store.mjs",
+        include_str!("../../../packages/worker/store.mjs"),
     ),
 ];
 

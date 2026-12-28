@@ -4,3 +4,4 @@ node_modules/
 *.tsbuildinfo
 .claude/settings.local.json
 /compat/oracle/.work-*/
+/compat/redis/

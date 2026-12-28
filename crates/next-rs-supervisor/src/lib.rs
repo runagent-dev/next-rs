@@ -9,6 +9,7 @@
 mod activity;
 pub mod log;
 mod sockets;
+mod tags;
 pub mod usage;
 
 use std::collections::BTreeMap;
@@ -37,10 +38,12 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::activity::Activity;
 use crate::log::{Own, Sink};
 use crate::sockets::Sockets;
+pub use crate::tags::Change;
 
 const FIRST_DELAY: Duration = Duration::from_millis(100);
 const MAX_DELAY: Duration = Duration::from_secs(5);
@@ -109,7 +112,16 @@ pub struct Config {
     pub start_timeout: Duration,
     /// `NEXT_MANUAL_SIG_HANDLE`: after a signal the app itself ends the worker.
     pub manual_signals: bool,
+    /// Whether the next run of the server knows what the app revalidated. `next start` forgets it.
+    pub keep_revalidations: bool,
+    /// Answers each worker about a cache that it shares with other servers, at a socket of its own.
+    pub store: Option<Store>,
+    /// The most bytes of pages and values that a worker keeps in memory, if the app does not say less.
+    pub memory_cache: Option<u64>,
 }
+
+/// Starts to answer at the socket of one worker, until the task is dropped.
+pub type Store = Box<dyn Fn(UnixListener) -> JoinHandle<()> + Send + Sync>;
 
 impl Config {
     /// Whether the server has other apps too. Then the app gets nothing from the place where the server runs.
@@ -267,7 +279,7 @@ struct Revalidated {
     /// Increases with each message.
     number: u64,
     generation: u64,
-    tag: Tag,
+    change: Change,
 }
 
 #[derive(Default)]
@@ -275,9 +287,20 @@ struct Tags {
     /// The number of the last one.
     last: u64,
     by_name: BTreeMap<String, Revalidated>,
+    /// For the next run of the server. `None` when that is not possible.
+    file: Option<tags::File>,
 }
 
-type OnTag = Box<dyn Fn(&str) + Send + Sync>;
+type OnTag = Box<dyn Fn(&Change, Origin) + Send + Sync>;
+
+/// Where a revalidated tag comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The app revalidated it just now.
+    Worker,
+    /// An earlier run of the server.
+    File,
+}
 
 struct Shared {
     config: Config,
@@ -286,6 +309,8 @@ struct Shared {
     tags: std::sync::Mutex<Tags>,
     /// The number of the last tag from a worker that was already replaced. Its successor runs.
     late_tag: watch::Sender<u64>,
+    /// The number of the last tag that the current worker has for sure.
+    heard: watch::Sender<u64>,
     /// The generation that started last.
     latest: AtomicU64,
     demand: Notify,
@@ -325,6 +350,7 @@ impl Shared {
             on_tag,
             tags: std::sync::Mutex::default(),
             late_tag: watch::channel(0).0,
+            heard: watch::channel(0).0,
             latest: AtomicU64::new(0),
             demand: Notify::new(),
             lost: watch::channel(0).0,
@@ -369,7 +395,10 @@ impl Supervisor {
     /// # Errors
     ///
     /// Returns an error when the folder for the sockets of a worker cannot be made.
-    pub fn new(config: Config, on_tag: impl Fn(&str) + Send + Sync + 'static) -> io::Result<Self> {
+    pub fn new(
+        config: Config,
+        on_tag: impl Fn(&Change, Origin) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let parents = sockets::parents();
         // Now, not on the first request that needs a worker.
         drop(Sockets::new(&parents)?);
@@ -377,6 +406,9 @@ impl Supervisor {
             sockets::remove_abandoned(parent);
         }
         let shared = Arc::new(Shared::new(config, Box::new(on_tag)));
+        if shared.config.keep_revalidations {
+            earlier_tags(&shared);
+        }
         let stop = CancellationToken::new();
         let name = Arc::clone(&shared.config.name);
         let task = tokio::spawn(log::of(name, run(Arc::clone(&shared), stop.clone())));
@@ -393,6 +425,28 @@ impl Supervisor {
         if matches!(self.shared.config.sleep, Sleep::AlwaysOn { .. }) {
             self.shared.demand.notify_one();
         }
+    }
+
+    /// Tells the workers, now and later, of a tag that the app revalidated on another server.
+    pub fn hear(&self, change: &Change) {
+        revalidated(&self.shared, change, 0);
+    }
+
+    /// The same, and waits until the worker that runs now has it. `false` when that one is stuck: it hears of the tag
+    /// when it goes on.
+    pub async fn hear_now(&self, change: &Change) -> bool {
+        let number = revalidated(&self.shared, change, 0);
+        let mut heard = self.shared.heard.subscribe();
+        let mut status = self.shared.status.subscribe();
+        // The next worker gets it before its first request.
+        let is_gone = |status: &Status| !matches!(status.state, State::Starting | State::Ready(_));
+        let done = async {
+            tokio::select! {
+                _ = heard.wait_for(|heard| *heard >= number) => {}
+                _ = status.wait_for(is_gone) => {}
+            }
+        };
+        timeout(Duration::from_secs(10), done).await.is_ok()
     }
 
     /// Says that a request needs the worker, until the result is dropped.
@@ -437,6 +491,19 @@ impl Supervisor {
                 return Err(Unavailable("the supervisor ended".into()));
             }
         }
+    }
+
+    /// How many workers started so far.
+    #[must_use]
+    pub fn starts(&self) -> u64 {
+        self.shared.latest.load(Ordering::Relaxed)
+    }
+
+    /// Whether a worker runs or starts.
+    #[must_use]
+    pub fn is_awake(&self) -> bool {
+        let state = &self.shared.status.borrow().state;
+        matches!(state, State::Starting | State::Ready(_))
     }
 
     /// The worker if one is ready. Starts nothing.
@@ -535,6 +602,7 @@ struct Running {
     group: Option<Pid>,
     alive: Option<Alive>,
     _sockets: Sockets,
+    _store: Option<AbortOnDropHandle<()>>,
     child: Child,
     /// Messages to the worker. A task writes them, so that a worker that does not read holds nothing
     /// else up.
@@ -609,7 +677,11 @@ async fn watch_over(running: &mut Running, shared: &Shared, stop: &CancellationT
             // An error means that the worker is gone; its exit comes next.
             let tags = tags_after(shared, running.tags, generation);
             running.tags = tags.0;
-            for message in tag_messages(tags.1) {
+            let end = ToWorker::Tags {
+                tags: vec![],
+                number: Some(tags.0),
+            };
+            for message in tag_messages(tags.1).into_iter().chain([end]) {
                 let _ = running.control.send(message);
             }
         }
@@ -649,7 +721,7 @@ fn tags_after(shared: &Shared, number: u64, generation: u64) -> (u64, Vec<Tag>) 
         .by_name
         .values()
         .filter(|t| t.number > number && t.generation != generation);
-    (tags.last, new.map(|t| t.tag.clone()).collect())
+    (tags.last, new.map(|t| t.change.tag.clone()).collect())
 }
 
 /// The tags in messages of a limited size.
@@ -668,14 +740,17 @@ fn tag_messages(tags: Vec<Tag>) -> Vec<ToWorker> {
         };
         if size + length > TAGS_PER_MESSAGE && !part.is_empty() {
             let tags = std::mem::take(&mut part);
-            messages.push(ToWorker::Tags { tags });
+            messages.push(ToWorker::Tags { tags, number: None });
             size = 0;
         }
         size += length;
         part.push(tag);
     }
     if !part.is_empty() {
-        messages.push(ToWorker::Tags { tags: part });
+        messages.push(ToWorker::Tags {
+            tags: part,
+            number: None,
+        });
     }
     messages
 }
@@ -734,6 +809,8 @@ async fn finish(mut running: Running, shared: &Shared, most: Option<Duration>) {
 
 /// Does what is left after the end of a worker.
 async fn clean_up(running: Running, shared: &Shared) {
+    // What it revalidated last is for the next run of the server too.
+    let _ = timeout(LAST_WORDS, running.messages).await;
     end_group(shared.config.sleep, running.group).await;
     let most = if shared.config.is_one_of_many() {
         SLOW_READER
@@ -1075,6 +1152,9 @@ fn command(config: &Config, heap: Option<Heap>, http: &Path, control: &Path) -> 
             // (SEC-1). This folder has none; the worker reads those of the app itself.
             .current_dir(&config.build);
     }
+    if let Some(bytes) = config.memory_cache {
+        command.arg(format!("memory-cache={bytes}"));
+    }
     command
 }
 
@@ -1129,14 +1209,28 @@ async fn start(
     let listener = UnixListener::bind(&control)
         .map_err(|e| plain(format!("cannot make the socket {}: {e}", control.display())))?;
 
-    let mut child = command(config, heap, &http, &control)
-        .spawn()
-        .map_err(|e| {
-            let runtime = config.runtime.display();
-            plain(format!(
-                "cannot start the runtime {runtime}: {e}. Is it installed?"
-            ))
-        })?;
+    let store_path = config.store.as_ref().map(|_| sockets.store());
+    let store = store_path.as_ref().zip(config.store.as_ref());
+    let store = store.map(|(path, store)| {
+        let listener = UnixListener::bind(path);
+        listener.map(|listener| AbortOnDropHandle::new(store(listener)))
+    });
+    let store = store
+        .transpose()
+        .map_err(|e| plain(format!("cannot make the socket of the cache: {e}")))?;
+
+    let mut command = command(config, heap, &http, &control);
+    if let Some(path) = &store_path {
+        let mut flag = OsString::from("store=");
+        flag.push(path);
+        command.arg(flag);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        let runtime = config.runtime.display();
+        plain(format!(
+            "cannot start the runtime {runtime}: {e}. Is it installed?"
+        ))
+    })?;
     let alive = child.id().map(|pid| Alive::new(shared, pid));
     let group = child
         .id()
@@ -1171,6 +1265,7 @@ async fn start(
     match result {
         Ok((reader, control, pid, tags)) => {
             shared.activity.started(generation);
+            has_heard(shared, tags);
             unfinished.0 = None;
             Ok(Running {
                 worker: Arc::new(Worker {
@@ -1181,6 +1276,7 @@ async fn start(
                 group,
                 alive,
                 _sockets: sockets,
+                _store: store,
                 child,
                 control: write_all(control),
                 signal: None,
@@ -1270,9 +1366,11 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
         loop {
             match receive(&mut reader).await {
                 Ok(Some(FromWorker::RevalidateTag(tag))) => {
-                    (shared.on_tag)(&tag.tag);
-                    revalidated(&shared, tag, generation);
+                    let change = Change::now(tag);
+                    revalidated(&shared, &change, generation);
+                    (shared.on_tag)(&change, Origin::Worker);
                 }
+                Ok(Some(FromWorker::TagsHeard { number })) => has_heard(&shared, number),
                 Ok(Some(FromWorker::SignalUnhandled)) => {
                     let after = Some(AfterSignal::Unhandled);
                     shared.after_signal.send_replace(after);
@@ -1297,25 +1395,60 @@ fn listen(shared: &Arc<Shared>, mut reader: OwnedReadHalf, generation: u64) -> J
     }))
 }
 
+/// What the app revalidated in an earlier run of the server. Without the file the app works all the same.
+fn earlier_tags(shared: &Shared) {
+    let (file, earlier) = match tags::File::open(&shared.config.build) {
+        Ok(found) => found,
+        Err(e) => {
+            return log::error(format_args!(
+                "what the app revalidates is lost after a restart: {e}"
+            ));
+        }
+    };
+    for change in earlier {
+        (shared.on_tag)(&change, Origin::File);
+        revalidated(shared, &change, 0);
+    }
+    let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
+    tags.file = Some(file);
+}
+
 /// Keeps the tag for the next worker. When a replaced worker sent it, the current one hears of it too.
 /// The other way round there is no message: a replaced worker only finishes the requests that it has.
 /// The last message wins, as in the one map of `next start`. The times in it do not tell the order:
 /// `expired` can be in the future.
-fn revalidated(shared: &Shared, tag: Tag, generation: u64) {
+fn revalidated(shared: &Shared, change: &Change, generation: u64) -> u64 {
     let mut tags = shared.tags.lock().unwrap_or_else(PoisonError::into_inner);
     tags.last += 1;
     let number = tags.last;
     tags.by_name.insert(
-        tag.tag.clone(),
+        change.tag.tag.clone(),
         Revalidated {
             number,
             generation,
-            tag,
+            change: change.clone(),
         },
     );
+    let Tags { by_name, file, .. } = &mut *tags;
+    if let Some(open) = file
+        && let Err(e) = open.add(change, by_name.values().map(|t| &t.change))
+    {
+        // Once: a full disk would fill the log too.
+        log::error(format_args!(
+            "what the app revalidates from now on is lost after a restart: {e}"
+        ));
+        *file = None;
+    }
     if generation < shared.latest.load(Ordering::Relaxed) {
         shared.late_tag.send_replace(number);
     }
+    number
+}
+
+fn has_heard(shared: &Shared, number: u64) {
+    shared
+        .heard
+        .send_modify(|heard| *heard = number.max(*heard));
 }
 
 /// The next message, or `None` when the worker closed the socket.
@@ -1436,12 +1569,16 @@ mod tests {
             env: vec![],
             start_timeout: Duration::ZERO,
             manual_signals: false,
+            keep_revalidations: false,
+            store: None,
+            memory_cache: None,
         };
-        let shared = Shared::new(config, Box::new(|_| {}));
+        let shared = Shared::new(config, Box::new(|_, _| {}));
         shared.latest.store(2, Ordering::Relaxed);
         // The first one of the new worker ends in a year, the one of the old worker at once.
-        revalidated(&shared, tag(1000.0 + 31_536_000_000.0), 2);
-        revalidated(&shared, tag(6000.0), 1);
+        let change = |expired| Change::now(tag(expired));
+        revalidated(&shared, &change(1000.0 + 31_536_000_000.0), 2);
+        revalidated(&shared, &change(6000.0), 1);
         assert_eq!(*shared.late_tag.borrow(), 2);
         assert_eq!(tags_after(&shared, 1, 2), (2, vec![tag(6000.0)]));
     }

@@ -1,7 +1,7 @@
 // Builds a fixture and serves it with `next start` and with `next-rs start`.
 import { execFile, spawn } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -73,6 +73,13 @@ async function start(command, args, options, port) {
   return server;
 }
 
+/** How many milliseconds a process and its children had a core: `utime` and `stime` in proc_pid_stat(5). */
+export function cpuTime(pid) {
+  const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
+  const children = readdirSync(`/proc/${pid}/task`).flatMap((id) => readFileSync(`/proc/${pid}/task/${id}/children`, 'utf8').split(' ').filter(Boolean));
+  return children.reduce((sum, child) => sum + cpuTime(child), (Number(fields[11]) + Number(fields[12])) * 10);
+}
+
 /** Where both servers listen. For `localhost` that is ::1 on some computers. */
 const firstAddress = async (hostname) => (await lookup(hostname, { order: 'verbatim' })).address;
 
@@ -104,7 +111,7 @@ const toToml = (table) => Object.entries(table).map(([key, value]) => `${key} = 
  * `next-rs serve` for many apps. Each app has `name`, `build` and `hosts`, and `env` as an object for its `env_file`.
  * `server.folder` has the config and the admin socket.
  */
-export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare } = {}) {
+export async function nextRsServe(apps, { defaults = {}, cache, env: more = {}, prepare } = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'next-rs-serve-'));
   cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
   const tables = apps.map(({ env: own, ...app }) => {
@@ -115,6 +122,7 @@ export async function nextRsServe(apps, { defaults = {}, env: more = {}, prepare
   const config = [
     `[server]\n${toToml({ listen: '127.0.0.1:0', admin_socket: 'admin.sock' })}`,
     `[defaults]\n${toToml({ runtime, ...defaults })}`,
+    ...(cache ? [`[cache]\n${toToml(cache)}`] : []),
     ...tables.map((app) => `[[apps]]\n${toToml(app)}`),
   ];
   writeFileSync(join(folder, 'next-rs.toml'), config.join('\n'));

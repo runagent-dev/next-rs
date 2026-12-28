@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sets up a dev machine for next-rs. Safe to run again.
-# usage: scripts/setup.sh         check the toolchains, install the oracle and the git hooks
+# usage: scripts/setup.sh         check the toolchains, install the oracle, the Redis of the tests and the git hooks
 #        scripts/setup.sh help    this text
 # Needs: rustup (https://rustup.rs), a C toolchain (Ubuntu: build-essential), Node >= 22, npm.
 set -euo pipefail
@@ -22,5 +22,6 @@ node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)
 # rust-toolchain.toml names the toolchain; this installs it when it is missing.
 rustup show active-toolchain >/dev/null
 scripts/oracle.sh install
+scripts/redis.sh install
 scripts/git-hooks/install.sh
 echo "setup: done. Run scripts/verify.sh before you push."

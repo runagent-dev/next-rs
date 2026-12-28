@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { compare, methods } from './compare.mjs';
-import { build, cleanup, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
+import { build, cleanup, cpuTime, fetchRaw, nextRs, nextStart, skip } from './harness.mjs';
 
 after(cleanup);
 
@@ -106,9 +106,11 @@ describe('i18n', { concurrency: 3 }, () => {
       await compare(t, dir, servers, get(['/'], headers));
       let took = Infinity;
       for (let i = 0; i < 5 && took >= 1000; i += 1) {
+        const cpu = cpuTime(servers[1].child.pid);
         const start = performance.now();
         await fetchRaw(servers[1], '/', { headers });
-        took = Math.min(took, performance.now() - start);
+        // On a busy machine it waits for a free core most of the time.
+        took = Math.min(took, performance.now() - start, cpuTime(servers[1].child.pid) - cpu);
       }
       assert.ok(took < 1000, `SEC-8 ${language.slice(0, 20)} took ${took} ms`);
     }

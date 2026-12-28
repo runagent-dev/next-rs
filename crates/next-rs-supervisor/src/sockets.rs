@@ -59,6 +59,10 @@ impl Sockets {
     pub fn control(&self) -> PathBuf {
         self.dir.path().join("control.sock")
     }
+
+    pub fn store(&self) -> PathBuf {
+        self.dir.path().join("store.sock")
+    }
 }
 
 /// Where the folder can be: the usual place, and a short path for when that one is too long.

@@ -1,15 +1,19 @@
 // Runs the built Next.js handlers of one app. The next-rs server starts it, on Node or Bun:
 //
-//   node worker.mjs <build-dir> <http-socket> <control-socket> [one-of-many]
+//   node worker.mjs <build-dir> <http-socket> <control-socket> [one-of-many] [store=<store-socket>] [memory-cache=<bytes>]
 //
 // With `one-of-many`, the server has other apps too. Then the variables of this process stay as they are,
 // where otherwise a `$NAME` in one that a .env file of the app has too becomes a value, as under `next start`.
 // And with NEXT_MANUAL_SIG_HANDLE the app ends its worker, and only that, within the drain timeout.
+// With `memory-cache`, the caches of Next.js in memory have this limit, if the app does not set a lower one.
+// With `store`, the app shares its cache with other servers over that socket (store.mjs).
 //
 // HTTP requests arrive over <http-socket>. The header x-next-rs says what to run, as URL-encoded JSON:
 // { run: <file of the handler>, authority: <host:port for request.url>, status, headers, query,
 // lists, params, refused, keepCookies, locale, defaultLocale }. `headers` and `query` are lists of [name, value]; `lists` names the parameters
 // of the query that are lists; with `keepCookies`, those in `headers` stay when the handler sets others.
+// With `explain`, nothing of the app runs: the answer is JSON that says what the cache has (`explainCache`).
+// Or { purge: <tags>, run, authority } tells the cache handlers of the app that these tags are old.
 // Or { middleware: <path and query>, authority } runs the middleware. Its answer is in x-next-rs too:
 // { status, headers, inferred }, with the body as it is; `inferred` says that Next.js added the locale to a rewrite. Without this header the response is a page for an error. The server removes any copy a client sent. Messages for the server go over <control-socket>:
 // a 4-byte big-endian length, then JSON (crates/next-rs-protocol/src/control.rs).
@@ -21,7 +25,8 @@ import { connect } from 'node:net';
 import { constants } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { addTags, earlierMeta, etagOf, prepare, properError, runMiddleware, watchRevalidation } from './next-internals.mjs';
+import { addTags, apiCache, earlierMeta, etagOf, explainCache, limitMemory, prepare, properError, purgeTags, runMiddleware, shareCache, watchRevalidation } from './next-internals.mjs';
+import { openStore } from './store.mjs';
 
 const PROTOCOL = 5;
 /** `DRAINED` in the same file: says that the server, not the app, ended this process. */
@@ -67,7 +72,10 @@ const projectDir = join(files, manifest.projectDir);
 // Handlers find their manifests from the working directory, as under `next start`.
 process.chdir(projectDir);
 process.env.NODE_ENV ??= 'production';
-const isOneOfMany = process.argv[5] === 'one-of-many';
+const flags = process.argv.slice(5);
+const isOneOfMany = flags.includes('one-of-many');
+const flag = (name) => flags.find((flag) => flag.startsWith(`${name}=`))?.slice(name.length + 1);
+const [storeSocket, memoryLimit] = [flag('store'), flag('memory-cache')];
 const given = isOneOfMany ? { ...process.env } : {};
 // `@next/env` also looks for names in the values that a .env file uses, so it does not get to see a `$`.
 const hidden = [];
@@ -85,6 +93,8 @@ Object.assign(process.env, given);
 
 const require = createRequire(join(projectDir, 'package.json'));
 prepare(require);
+if (memoryLimit) manifest.maxMemoryCacheSize = limitMemory(require, Math.min(memoryLimit, manifest.maxMemoryCacheSize));
+if (storeSocket) shareCache(require, manifest, join(projectDir, manifest.distDir), (onForget) => openStore(storeSocket, onForget));
 const control = connect(controlSocket);
 const send = (message) => {
   const body = Buffer.from(JSON.stringify(message));
@@ -98,6 +108,8 @@ const send = (message) => {
 const revalidated = [];
 
 const handlers = new Map();
+/** What a handler asks for the cache. */
+const routeModules = new WeakMap();
 /** The handler that a file exports, loaded on first use. */
 function load(file) {
   let handler = handlers.get(file);
@@ -105,7 +117,10 @@ function load(file) {
     // A module with top-level await is a promise.
     handler = Promise.resolve(require(join(files, file))).then((m) => {
       watchRevalidation(require, revalidated, (tag, { stale, expired } = {}) => send({ type: 'cache.revalidateTag', tag, stale, expired }));
-      return m.handler ?? m.default?.handler ?? m.default;
+      const handler = m.handler ?? m.default?.handler ?? m.default;
+      const routeModule = m.routeModule ?? m.default?.routeModule;
+      if (routeModule) routeModules.set(handler, routeModule);
+      return handler;
     });
     handlers.set(file, handler);
     // Try again next time: the failure may be one of start-up order (a database, for example).
@@ -285,9 +300,40 @@ async function answerMiddleware(path, req, res, { initProtocol, initURL }, autho
 /** What the server says about each request. A second handler, for an error page, needs it too. */
 const metas = new WeakMap();
 
+const apiRoutes = new Set(Object.values(manifest.outputs).filter(({ kind }) => kind === 'pagesApi').map(({ run }) => run));
+let prepareApi;
+
 async function invoke(file, req, res, meta) {
   const handler = await load(file);
+  if (apiRoutes.has(file)) await (prepareApi ??= apiCache(require, projectDir, manifest.distDir))(req);
   await handler(req, res, { waitUntil, requestMeta: { relativeProjectDir: '.', render404, revalidate, ...earlierMeta(req), ...metas.get(req), ...meta } });
+}
+
+async function answerPurge(file, tags, res) {
+  try {
+    await purgeTags(require, routeModules.get(await load(file)), join(projectDir, manifest.distDir), tags);
+    res.end();
+  } catch (error) {
+    console.error(error);
+    res.statusCode = 500;
+    res.end(String(error?.message ?? error));
+  }
+}
+
+/** Says what the cache has for a request, without the app. */
+async function explain(file, req, res, meta) {
+  const routeModule = routeModules.get(await load(file));
+  if (!routeModule) throw new Error('this build has no cache to ask');
+  const found = await new Promise((resolve, reject) => {
+    explainCache(require, routeModule, req, (error, found) => (error ? reject(error) : resolve(found)));
+    // It ends by itself only when it does not ask for the cache.
+    invoke(file, req, res, meta).then(() => resolve(), reject);
+  });
+  if (!found || res.headersSent) return res.end();
+  for (const name of res.getHeaderNames()) res.removeHeader(name);
+  res.statusCode = 200;
+  res.setHeader(INVOKE_HEADER, 'explained');
+  res.end(JSON.stringify(found));
 }
 
 /** Removes a header in each place where the app can see it. */
@@ -311,7 +357,8 @@ function takeMessage(req) {
 const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => {
   let isBeforePage = false;
   try {
-    const { middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, locale, defaultLocale, hasHost } = takeMessage(req);
+    const { purge, middleware, run, authority, status, headers = [], query, lists, params, refused, keepCookies: keeps, explain: isQuestion, locale, defaultLocale, hasHost } = takeMessage(req);
+    if (purge) return await answerPurge(run, purge, res);
     if (hasHost === false) dropHeader(req, 'host');
     if (manifest.compress) sendHeadFirst(res);
     // Before the handler runs, as `next start` does: a handler may keep or replace them.
@@ -328,7 +375,7 @@ const server = createServer({ maxHeaderSize: 1024 * 1024 }, async (req, res) => 
     if (middleware) return await answerMiddleware(middleware, req, res, meta, authority);
     if (refused) throw new Error('To use a multi-match in the destination you must add `*` at the end of the param name to signify it should repeat. https://nextjs.org/docs/messages/invalid-multi-match');
     if (!isDecoded) throw new NotDecodable('Failed to decode a parameter of the path');
-    await invoke(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
+    await (isQuestion ? explain : invoke)(run, req, res, { ...(query && { query: toQuery(query, lists) }), ...(params && { params }) });
   } catch (error) {
     console.error(error);
     if (res.headersSent) return res.destroy();
@@ -376,7 +423,10 @@ control.on('data', (chunk) => {
     const end = 4 + buffer.readUInt32BE(0);
     const message = JSON.parse(buffer.subarray(4, end).toString());
     buffer = buffer.subarray(end);
-    if (message.type === 'tags') addTags(message.tags, revalidated);
+    if (message.type === 'tags') {
+      addTags(message.tags, revalidated);
+      if (message.number) send({ type: 'tags.heard', number: message.number });
+    }
     // The server connects many times at once when it wakes us. The system lowers the number to its own limit.
     if (message.type === 'start') server.listen({ path: httpSocket, backlog: 4096 }, () => send({ type: 'ready' }));
     if (message.type === 'signal') onSignal(message.signal);

@@ -10,7 +10,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 
 /// The manifest version that this server reads (BLD-4).
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +21,10 @@ pub struct Manifest {
     pub next_version: String,
     pub build_id: String,
     pub base_path: String,
+    /// The folder of the app in `files`.
+    pub project_dir: PathBuf,
+    /// `.next`, from there. After `load` the whole path.
+    pub dist_dir: PathBuf,
     #[serde(default)]
     pub trailing_slash: bool,
     /// `skipProxyUrlNormalize` of next.config.
@@ -51,6 +55,12 @@ pub struct Manifest {
     #[serde(default)]
     pub asset_prefix: String,
     pub routing: Routing,
+    /// The values of `fetch` and `unstable_cache` that the build made, by the names of their files.
+    #[serde(default)]
+    pub values: Vec<PathBuf>,
+    /// The app has a `cacheHandler` or `cacheHandlers`.
+    #[serde(default)]
+    pub own_cache: bool,
     /// By URL pathname, percent-encoded as in a request.
     pub outputs: BTreeMap<String, Output>,
     /// The RSC data of pages, by the name that the build gives it. Not for URLs: `next start` knows
@@ -211,17 +221,39 @@ pub enum Output {
     },
 }
 
+impl Prerender {
+    /// The file that tells whether there is a newer version. No other page has the same.
+    #[must_use]
+    pub fn own_file(&self) -> &Path {
+        self.newer.as_deref().unwrap_or(&self.file)
+    }
+}
+
+fn is_plain(file: &Path) -> bool {
+    file.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// A complete prerender that no timer revalidates.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prerender {
     pub file: PathBuf,
+    /// Where a worker writes a newer version, when that is not `file`: a page that said "not found" during the build has
+    /// the file of the 404 page.
+    #[serde(default)]
+    pub newer: Option<PathBuf>,
     pub status: u16,
     pub headers: BTreeMap<String, Vec<String>>,
     pub etag: Option<String>,
     /// `generateETag` of the file as the build wrote it, when a worker can write it again.
     #[serde(default)]
     pub hash: Option<String>,
+    /// The same of the file with its status and headers, if there is one: `file` with the ending `.meta`.
+    #[serde(default)]
+    pub meta_hash: Option<String>,
+    /// How many seconds after the file was written the worker has to look at the page.
+    #[serde(default)]
+    pub revalidate: Option<u64>,
     /// The value of the draft mode cookie.
     pub bypass_token: Option<String>,
 }
@@ -272,6 +304,26 @@ impl Manifest {
         own.unwrap_or(&self.not_found)
     }
 
+    /// The files that the build made for the cache: the pages that the server sends itself, and the values.
+    #[must_use]
+    pub fn cache_files(&self) -> Vec<PathBuf> {
+        let values = self.dist_dir.join("cache/fetch-cache");
+        let values = self.values.iter().map(|name| values.join(name));
+        let by_locale = self.by_locale.values();
+        let not_found = by_locale.filter_map(|own| own.not_found.as_ref());
+        let all = self.outputs.values().chain(self.data.values());
+        all.chain(not_found)
+            .chain([&self.not_found])
+            .filter_map(|output| match output {
+                Output::Prerender { page, .. } => page.as_ref(),
+                _ => None,
+            })
+            .flat_map(|page| [Some(page.file.clone()), page.newer.clone()])
+            .flatten()
+            .chain(values)
+            .collect()
+    }
+
     /// The output with this pathname, also when it has a slash at the end, and its own pathname.
     #[must_use]
     pub fn output(&self, pathname: &str) -> Option<(&str, &Output)> {
@@ -308,7 +360,7 @@ impl Manifest {
             .canonicalize()
             .map_err(|e| ManifestError::Read(files.clone(), e))?;
         let absolute = |output: &str, file: &mut PathBuf| {
-            let inside = file.components().all(|c| matches!(c, Component::Normal(_)));
+            let inside = is_plain(file);
             let real = root.join(&*file).canonicalize().ok();
             if inside && real.is_some_and(|real| real.starts_with(&root)) {
                 // The path as named, not `real`: Next.js may replace the file.
@@ -320,6 +372,29 @@ impl Manifest {
                 file: file.clone(),
             })
         };
+        // The server removes old entries of the cache there.
+        let dist = root.join(&manifest.project_dir).join(&manifest.dist_dir);
+        // `distDir` can lead out of the project (`../out`). The files have such a path without the `..`.
+        let mut plain = PathBuf::new();
+        for part in dist.components() {
+            if part == Component::ParentDir {
+                plain.pop();
+            } else {
+                plain.push(part);
+            }
+        }
+        let dist = plain;
+        let is_inside = dist != root
+            && dist.starts_with(&root)
+            // An app with only files has none.
+            && dist.canonicalize().map_or(true, |real| real != root && real.starts_with(&root));
+        if !is_inside {
+            return Err(ManifestError::BadFile {
+                output: "distDir".to_owned(),
+                file: dist,
+            });
+        }
+        manifest.dist_dir = dist;
         let outputs = manifest.outputs.iter_mut().chain(&mut manifest.data);
         let not_found = String::from("not found");
         let by_locale = manifest.by_locale.values_mut();
@@ -337,6 +412,16 @@ impl Manifest {
                     }
                     if let Some(page) = page {
                         absolute(name, &mut page.file)?;
+                        if let Some(newer) = &mut page.newer {
+                            // It is not there yet.
+                            if !is_plain(newer) {
+                                return Err(ManifestError::BadFile {
+                                    output: name.clone(),
+                                    file: newer.clone(),
+                                });
+                            }
+                            *newer = root.join(&*newer);
+                        }
                     }
                 }
             }

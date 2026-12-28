@@ -7,7 +7,7 @@ import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
 import { compare } from './compare.mjs';
-import { build, cleanup, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
+import { build, cleanup, cpuTime, fetchRaw, nextRs, nextRsServe, nextStart, skip } from './harness.mjs';
 
 /** The other server. It says what it got, or misbehaves by the path. */
 const upstream = createServer(async (req, res) => {
@@ -172,13 +172,15 @@ describe('rewrites to another server', { concurrency: 8 }, () => {
     await compare(t, app, servers, paths.map((path) => ['GET', path]));
     // A page of the app itself takes 1 to 2 s to render such a query, also with `next start`.
     for (const path of paths.filter((path) => !path.startsWith('/search-in'))) {
-      // It is about 50 ms. It was 8000 ms when each value looked through all others. A busy machine only adds time, so
-      // the fastest of some tries counts.
+      // It is about 50 ms. It was 8000 ms when each value looked through all others. On a busy machine most of the time
+      // is the wait for a free core, so there the time counts that the server and its worker had one. Other tests use
+      // them too, so the fastest of some tries counts.
       let took = Infinity;
       for (let i = 0; i < 5 && took >= 1000; i += 1) {
+        const cpu = cpuTime(servers[1].child.pid);
         const start = performance.now();
         await fetchRaw(servers[1], path);
-        took = Math.min(took, Math.round(performance.now() - start));
+        took = Math.min(took, Math.round(performance.now() - start), cpuTime(servers[1].child.pid) - cpu);
       }
       assert.ok(took < 1000, `${path.slice(0, 20)} took ${took} ms`);
     }

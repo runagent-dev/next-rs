@@ -194,11 +194,13 @@ P0 is needed by the end of Phase 2, P1 by 1.0, and P2 comes later. R marks resea
 | --- | --- | --- | --- |
 | CAC-1 | P0 | Serve immutable assets and complete prerenders from Rust | No worker starts for these requests |
 | CAC-2 | P1 | Support timed revalidation with stale-while-revalidate | One refresh runs per key, however many requests arrive |
-| CAC-3 | P1 | Support `revalidatePath`, `revalidateTag` and `updateTag` | The next read follows Next.js semantics, including after a restart |
+| CAC-3 | P1 | Support `revalidatePath`, `revalidateTag` and `updateTag` | The next read follows Next.js semantics; with the extra `keep-revalidations` also after a restart |
 | CAC-4 | P1 | Implement `cacheHandler` and `cacheHandlers` | Fetch cache and `'use cache'` tests pass |
 | CAC-5 | P1 | Build cache keys from the manifest’s allowed query and headers | Personalized responses never reach another user |
 | CAC-6 | P1 | Limit disk and memory cache size | Eviction keeps both under the configured limits |
 | CAC-7 | P1 | Provide `/_next/image` in Rust | Image tests pass and only configured sources are fetched |
+| CAC-8 | P1 | Extra: with `redis` in the config, the servers of an app share its cache through Redis without code in the app | Two servers show the same page after a revalidation; without Redis the app still answers; two apps never share a key |
+| CAC-9 | P1 | `next-rs purge` refreshes a path or a tag of a running app | The next visit gets a new page |
 
 ### Multi-app lifecycle
 
@@ -267,6 +269,7 @@ P0 is needed by the end of Phase 2, P1 by 1.0, and P2 comes later. R marks resea
 | `next-rs rollback <app>` | Return to the previous build |
 | `next-rs status [--json]` | Show app state and resource use |
 | `next-rs cache explain <url>` | Explain a cache result |
+| `next-rs purge <app>` | Refresh a path or a tag |
 
 Later commands: `next-rs advise <app>` shows caching suggestions (Phase 3), and `next-rs analyze <dir>` shows the tier and reason for each route (Phase 0 prototype, supported from Phase 6).
 
@@ -441,9 +444,11 @@ Sizes are relative. Set dates after Phase 1 shows the team’s real speed.
 
 **Decided on 2026-12-25:** images (CAC-7, SEC-7) move ahead of Phase 2 ([decision](decisions/0003-image-optimizer.md)).
 
+**Decided on 2026-12-27:** what next-rs adds to Next.js is off until `extras` in the config asks for it, and CAC-8 and CAC-9 are new ([decision](decisions/0006-caching.md)).
+
 **Build:** revalidation, tags, both cache interfaces, images, worker scaling, shared rendering, short caching, caching advice and overload protection.
 
-- [ ] CAC-2 to CAC-7, BSY-1 to BSY-5, OBS-2 and SEC-7 pass.
+- [ ] CAC-2 to CAC-9, BSY-1 to BSY-5, OBS-2 and SEC-7 pass.
 - [ ] Cache data survives restart without serving another user’s content.
 - [ ] PERF-4, PERF-5, PERF-10 and PERF-11 meet their required values.
 

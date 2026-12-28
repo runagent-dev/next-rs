@@ -306,26 +306,31 @@ describe('many apps', { concurrency: 4 }, () => {
   });
 
   test('APP-4 a program that keeps the output of a crashed app open does not hold up the next start', { skip }, async (t) => {
-    const server = await nextRsServe(copies(t, 1));
-    // The quickest of three: a busy machine can hold up one of them, but the wait of a second would be in all.
-    const times = [];
-    for (let i = 1; i <= 3; i++) {
-      await get(server, 'app0', '/api/child?inherit', { method: 'POST' });
+    const server = await nextRsServe(copies(t, 2));
+    const crash = async (app, i) => {
       const began = Date.now();
-      await get(server, 'app0', '/api/crash?text=no%20end', { method: 'POST' });
-      while (server.log.split('the worker stopped').length <= i) await pause(5);
-      times.push(Date.now() - began);
+      await get(server, app, '/api/crash?text=no%20end', { method: 'POST' });
+      while (server.log.split(`[${app}] the worker stopped`).length <= i) await pause(5);
+      return Date.now() - began;
+    };
+    // Beside an app without such a program, which has the same machine, however busy. The quickest of three: something
+    // can hold up one of them, but the wait of a second would be in all.
+    const [times, others] = [[], []];
+    for (let i = 1; i <= 3; i++) {
+      await Promise.all([get(server, 'app0', '/api/child?inherit', { method: 'POST' }), get(server, 'app1', '/dash')]);
+      const [time, other] = await Promise.all([crash('app0', i), crash('app1', i)]);
+      times.push(time);
+      others.push(other);
     }
-    assert.ok(Math.min(...times) < 900, `${times} ms`);
+    assert.ok(Math.min(...times) - Math.min(...others) < 900, `${times} ms, and ${others} ms without the program`);
     // The next line in the log is that of another app, or ours.
     assert.match(server.log, /^\[app0\] no end$/m);
     // Nor one that goes on writing, which we do not end.
-    const { pid } = JSON.parse((await get(server, 'app0', '/api/child?writes', { method: 'POST' })).body);
+    const [{ body }] = await Promise.all([get(server, 'app0', '/api/child?writes', { method: 'POST' }), get(server, 'app1', '/dash')]);
+    const { pid } = JSON.parse(body);
     t.after(() => process.kill(-pid, 'SIGKILL'));
-    await get(server, 'app0', '/api/crash', { method: 'POST' });
-    const began = Date.now();
-    while (server.log.split('the worker stopped').length <= 4) await pause(5);
-    assert.ok(Date.now() - began < 3000, `${Date.now() - began} ms`);
+    const [time, other] = await Promise.all([crash('app0', 4), crash('app1', 4)]);
+    assert.ok(time - other < 3000, `${time} ms, and ${other} ms without the program`);
   });
 
   test('APP-2 a replaced worker that hangs ends after the drain timeout', { skip }, async (t) => {

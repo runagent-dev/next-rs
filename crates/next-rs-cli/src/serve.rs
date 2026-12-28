@@ -8,11 +8,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use next_rs_host::{App, Options};
+use next_rs_host::{App, Options, Redis};
 use next_rs_supervisor::{Sleep, log};
 use serde::Deserialize;
 
-use crate::start::{own_program, resolve_address, run_server, worker};
+use crate::config::Mebibytes;
+use crate::start::{own_program, redis_from_environment, resolve_address, run_server, worker};
 use crate::{config, env_file};
 
 pub const USAGE: &str = "\
@@ -40,6 +41,15 @@ relative path starts at the folder of the file:
   memory_profile = \"balanced\"   # or \"compact\" or \"performance\"
   max_heap = \"2GiB\"             # for compact and balanced; Bun has no limit
   queue_limit = 256             # the requests that can wait for a worker; others get 503
+  extras = []                   # what Next.js does not do, or \"all\". There is \"keep-revalidations\":
+                                # what the app revalidated is still there after a restart
+  redis = \"redis://host:6379\"  # the servers of an app share its cache there (default: none, or
+                                # $NEXT_RS_REDIS, which keeps a password out of this file).
+                                # \"\" turns it off for one app
+
+  [cache]                       # of the pages and values that running apps make (default: no limits)
+  disk_limit = \"5GiB\"           # of all apps together; the oldest go first
+  memory_limit = \"64MiB\"        # of each worker, when cacheMaxMemorySize of the app is more
 
   [[apps]]
   name = \"shop\"
@@ -76,11 +86,13 @@ pub fn run(args: &[&str]) -> ExitCode {
 fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
     let config = config::load(file.as_ref())?;
     let drain = config.drain_timeout;
+    let redis = redis_from_environment()?;
     let (mut builds, mut seen) = (HashMap::new(), HashMap::new());
     let mut apps = vec![];
     for app in config.apps {
         let name = app.name.clone();
-        let app = to_serve(app, drain).map_err(|e| format!("the app {name}: {e}"))?;
+        let mut app =
+            to_serve(app, drain, redis.clone()).map_err(|e| format!("the app {name}: {e}"))?;
         for folder in ["", "files", "cache"] {
             // Each of them can be a link. What is missing has no pages to share.
             let path = app.build.join(folder);
@@ -120,6 +132,7 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
                 return Err(format!("{other} and {name} share the {kind} {path}. {why}").into());
             }
         }
+        app.worker.memory_cache = config.cache.memory_limit.map(Mebibytes::bytes);
         apps.push(app);
     }
     let proxies = config.server.trusted_proxies.iter().map(|range| {
@@ -135,6 +148,7 @@ fn serve(file: &str) -> Result<u8, Box<dyn std::error::Error>> {
         drain_timeout: drain,
         program: own_program()?,
         admin_socket: config.server.admin_socket,
+        cache_disk_limit: config.cache.disk_limit.map(Mebibytes::bytes),
     };
     run_server(apps, options)
 }
@@ -186,7 +200,7 @@ fn written(build: &Path) -> Vec<PathBuf> {
     all
 }
 
-fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
+fn to_serve(app: config::App, drain: Duration, redis: Option<Redis>) -> Result<App, String> {
     let build = app.build.canonicalize();
     let build = build.map_err(|e| format!("cannot open the build {}: {e}", app.build.display()))?;
     let mut worker = worker(&build, app.runtime, app.memory_profile, app.max_heap);
@@ -197,6 +211,7 @@ fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
     worker.name = Arc::from(app.name);
     worker.start_timeout = app.start_timeout;
     worker.queue_limit = Some(app.queue_limit);
+    worker.keep_revalidations = app.extras.keep_revalidations;
     worker.sleep = if app.always_on {
         Sleep::AlwaysOn { drain }
     } else {
@@ -207,6 +222,7 @@ fn to_serve(app: config::App, drain: Duration) -> Result<App, String> {
     worker.manual_signals = false;
     worker.env = environment(app.env_file)?;
     Ok(App {
+        redis: app.redis.map_or(redis, |address| address.0),
         build,
         hosts: Some(app.hosts),
         worker,

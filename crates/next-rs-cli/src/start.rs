@@ -6,11 +6,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use next_rs_host::{App, Network, Options, serve};
+use next_rs_host::{App, Network, Options, Redis, serve};
 use next_rs_supervisor::{Config, Heap, Sleep, log};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use crate::build::worker_script;
+use crate::config::{Cache, Mebibytes};
+use crate::extras::Extras;
 
 pub const USAGE: &str = "\
 usage: next-rs start [<build>] [options]
@@ -32,7 +34,32 @@ files and prerendered pages need no JavaScript; the first other request starts t
   --drain-timeout <s>      the time that open requests get after SIGTERM or SIGINT (default: 30).
                            Keep it below the time after which your process manager kills
   --trusted-proxy <range>  believe the x-forwarded-* headers of this address or range, for example
-                           10.0.0.0/8. Repeat it for more. Default: believe nobody";
+                           10.0.0.0/8. Repeat it for more. Default: believe nobody
+  --cache-disk-limit <MiB> the most that pages and values from the running app can have on disk.
+                           The oldest go first (default: no limit)
+  --cache-memory-limit <MiB>
+                           the same in the memory of the worker, when cacheMaxMemorySize of the app
+                           is more
+  --extras <names>         what Next.js does not do, with commas between them, or all. Default: none
+                           keep-revalidations: a page that the app revalidated does not come back
+                           old when the server restarts before the next visit. Not yet for one that
+                           is \"not found\" now
+
+With an address in $NEXT_RS_REDIS, such as redis://user:password@host:6379, rediss:// for TLS or
+unix:///run/redis.sock, all `next-rs start` with the same build share its cache there, without code in
+the app. An app of `next-rs serve` shares with those of the same name. When Redis is down, each server
+works alone. An app with a cacheHandler of its own keeps that one.
+Give staging and production a Redis each: with the same build they would share their pages.";
+
+/// The address of the shared cache. Not an option: everybody on the machine can see those.
+pub fn redis_from_environment() -> Result<Option<Redis>, String> {
+    let address = std::env::var("NEXT_RS_REDIS").unwrap_or_default();
+    if address.is_empty() {
+        return Ok(None);
+    }
+    let redis = address.parse();
+    redis.map(Some).map_err(|e| format!("NEXT_RS_REDIS: {e}"))
+}
 
 struct Args {
     build: PathBuf,
@@ -44,6 +71,8 @@ struct Args {
     request_timeout: Duration,
     drain_timeout: Duration,
     trusted_proxies: Vec<Network>,
+    extras: Extras,
+    cache: Cache,
 }
 
 /// How a worker trades CPU for memory (RUN-3). Compact and balanced start with a small heap, and
@@ -84,6 +113,10 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
         text.parse::<u16>()
             .map_err(|_| format!("{text} is not a port"))
     };
+    let mebibytes = |text: &str| {
+        let size = text.parse();
+        size.map_err(|_| format!("{text} is not a number of MiB"))
+    };
     let seconds = |text: &str| {
         let seconds = text.parse().map(Duration::from_secs);
         seconds.map_err(|_| format!("{text} is not a number of seconds"))
@@ -98,6 +131,8 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
         request_timeout: Duration::from_mins(5),
         drain_timeout: Duration::from_secs(30),
         trusted_proxies: vec![],
+        extras: Extras::default(),
+        cache: Cache::default(),
     };
     let mut build = None;
     let mut args = args.iter();
@@ -118,10 +153,13 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
             "--runtime" => out.runtime = PathBuf::from(value()?),
             "--memory-profile" => out.profile = Profile::parse(value()?)?,
             "--max-heap" => {
-                let text = value()?;
-                out.max_heap = text
-                    .parse()
-                    .map_err(|_| format!("{text} is not a number of MiB"))?;
+                out.max_heap = mebibytes(value()?)?;
+            }
+            "--cache-disk-limit" => {
+                out.cache.disk_limit = Some(Mebibytes(mebibytes(value()?)?));
+            }
+            "--cache-memory-limit" => {
+                out.cache.memory_limit = Some(Mebibytes(mebibytes(value()?)?));
             }
             "--request-timeout" => out.request_timeout = seconds(value()?)?,
             "--drain-timeout" => out.drain_timeout = seconds(value()?)?,
@@ -129,6 +167,7 @@ fn parse(args: &[&str], port: Option<&str>) -> Result<Args, String> {
                 let network = value()?.parse().map_err(|e| format!("{name}: {e}"))?;
                 out.trusted_proxies.push(network);
             }
+            "--extras" => out.extras = Extras::parse(value()?)?,
             _ if name.starts_with('-') => return Err(format!("unknown option {name}")),
             _ if build.is_some() => return Err(format!("unexpected argument {arg}")),
             _ => build = Some(PathBuf::from(arg)),
@@ -186,6 +225,7 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         drain_timeout: args.drain_timeout,
         program: own_program()?,
         admin_socket: None,
+        cache_disk_limit: args.cache.disk_limit.map(Mebibytes::bytes),
     };
     if is_bun(&args.runtime) && args.profile.limits().is_some() {
         let name = format!("{:?}", args.profile).to_lowercase();
@@ -194,12 +234,15 @@ fn start(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         ));
     }
     let mut worker = worker(&build, args.runtime, args.profile, args.max_heap);
+    worker.keep_revalidations = args.extras.keep_revalidations;
+    worker.memory_cache = args.cache.memory_limit.map(Mebibytes::bytes);
     // One app: our environment is its environment, except for what is only for us.
     worker.env = std::env::vars_os()
         .filter(|(name, _)| !name.to_string_lossy().starts_with("NEXT_RS_"))
         .collect();
     let app = App {
         build,
+        redis: redis_from_environment()?,
         hosts: None,
         worker,
     };
@@ -253,6 +296,9 @@ pub fn worker(build: &Path, runtime: PathBuf, profile: Profile, max_heap: u32) -
         build: build.to_owned(),
         env: vec![],
         start_timeout: Duration::from_secs(30),
+        keep_revalidations: false,
+        store: None,
+        memory_cache: None,
         manual_signals: std::env::var_os("NEXT_MANUAL_SIG_HANDLE").is_some_and(|v| !v.is_empty()),
     }
 }
@@ -325,6 +371,7 @@ mod tests {
             &["--trusted-proxy", "x"],
             &["--memory-profile", "tiny"],
             &["--drain-timeout", "soon"],
+            &["--extras", "no-such"],
         ] {
             assert!(parse(bad, None).is_err(), "{bad:?}");
         }

@@ -129,7 +129,7 @@ const answers = {
   '/ok/junk.jpg': (res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(Buffer.concat([gzipSync(files['photo.jpg']), Buffer.from('more')])),
   '/ok/window.jpg': (res) => res.writeHead(200, { 'content-encoding': 'br' }).end(brotliCompressSync(files['photo.jpg'], { params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: 1, [constants.BROTLI_PARAM_LGWIN]: 28 } })),
   // Empty blocks: 400 MB between the encodings, and nothing at the end.
-  '/ok/hollow.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate, gzip, gzip' }).end(gzipSync(gzipSync(Buffer.alloc(400_000_000, Buffer.from([0, 0, 0, 255, 255])), { level: 1 }))),
+  '/ok/hollow.jpg': (res) => res.writeHead(200, { 'content-encoding': 'deflate, gzip, gzip' }).end(remote.hollow),
   '/ok/headers.jpg': (res) => { for (let n = 0; n < 150; n++) res.setHeader(`x-${n}`, 'x'); res.writeHead(200).end(files['photo.jpg']); },
   '/ok/large.jpg': (res) => res.writeHead(200).end(Buffer.alloc(3_000_001, 'x')),
   '/ok/empty.jpg': (res) => res.writeHead(200).end(),
@@ -155,6 +155,8 @@ let secure;
 const env = { LOCAL: '1' };
 before(async () => {
   if (skip) return;
+  // Made here: it takes this process seconds, in which it answers nobody, and the test would count them.
+  remote.hollow = gzipSync(gzipSync(Buffer.alloc(400_000_000, Buffer.from([0, 0, 0, 255, 255])), { level: 1 }));
   const answer = (req, res) => {
     remote.seen.push([req.url, req.headers]);
     answers[req.url]?.(res);
@@ -447,8 +449,11 @@ test('CAC-7 an image is made also when the machine is too busy for it', { skip, 
 });
 
 test('SEC-7 an image that takes too much processor time is given up', { skip, timeout: 60_000 }, async () => {
-  const noise = await sharp({ create: { width: 3840, height: 2880, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).jpeg().toBuffer();
-  const program = execFile(binary, ['optimize-image', 'jpeg', 'avif', '3840', '75', '0', 'true', '1', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
+  const tile = await sharp({ create: { width: 480, height: 480, channels: 3, background: '#888', noise: { type: 'gaussian', mean: 128, sigma: 60 } } }).png().toBuffer();
+  const noise = await sharp({ create: { width: 3840, height: 5760, channels: 3, background: '#888' } }).composite([{ input: tile, tile: true }]).jpeg().toBuffer();
+  // For WebP the limit is 2 s, and this image needs more than twice that. For AVIF it is 6 s (`processor_seconds`), and
+  // the process gives way to all others: a small busy machine then needs longer than this test has.
+  const program = execFile(binary, ['optimize-image', 'jpeg', 'webp', '3840', '75', '0', 'true', '1', '1'], { encoding: 'buffer', maxBuffer: 1 << 28 });
   program.stdin.on('error', () => {}).end(noise);
   assert.deepEqual(await once(program, 'exit'), [null, 'SIGXCPU']);
 });

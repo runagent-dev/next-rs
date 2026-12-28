@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 /** Increase it when an older server cannot read the manifest (BLD-4). */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /** As `handleNextImageRequest`: only with the default loader. */
 const usesOptimizer = ({ images }) => !images.unoptimized && images.loader === 'default';
@@ -303,6 +303,7 @@ async function write(ctx, out) {
   // Next.js's own content types and ETags, so that the responses equal those of `next start`.
   const { mime } = next('next/dist/compiled/send');
   const { generateETag } = next('next/dist/server/lib/etag');
+  const { getRouteCacheKey } = next('next/dist/server/lib/route-cache-key');
   const contentType = (file) => {
     const type = mime.lookup(file);
     const charset = mime.charsets.lookup(type);
@@ -379,8 +380,23 @@ async function write(ctx, out) {
   for (const [path, file] of publicFiles) {
     result[encodePath(config.basePath + file)] = { type: 'static', file: add(path, { follow: true }), contentType: contentType(path), immutable: false };
   }
-  const previewId = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8')).preview.previewModeId;
+  const prerenders = JSON.parse(readFileSync(join(distDir, 'prerender-manifest.json'), 'utf8'));
+  const previewId = prerenders.preview.previewModeId;
   const etagOf = (file) => generateETag(readFileSync(file, 'utf8'));
+  /** What the server compares after a restart: a worker can write both again. */
+  const hashesOf = (file) => {
+    const meta = file.replace(/\.[^./]+$/, '.meta');
+    return { hash: etagOf(file), ...(existsSync(meta) && { metaHash: etagOf(meta) }) };
+  };
+  /** Where `next start` looks first for a page that said "not found" during the build: the build gives it the file of the 404 page. */
+  const newerOf = (o, parent) => {
+    const isPageData = o.pathname.startsWith(`${config.basePath}/_next/data/`);
+    const path = isPageData ? o.pathname.slice(`${config.basePath}/_next/data/${ctx.buildId}`.length).replace(/\.json$/, '') : o.pathname.slice(config.basePath.length);
+    const route = path === '/index' || path === '' ? '/' : path;
+    if (parent.kind !== 'pages' || !prerenders.notFoundRoutes.includes(route)) return {};
+    const key = getRouteCacheKey(route, { kind: 'PAGES', sourceRoute: withoutLocale(parent.pathname).slice(config.basePath.length) || '/' });
+    return { newer: posix(relative(repoRoot, join(distDir, 'server', `${key}${isPageData ? '.json' : '.html'}`))) };
+  };
   const pageEtag = (file) => (config.generateEtags === false ? undefined : etagOf(file));
   const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
   // The error page of the app itself. The build also makes one for apps without it, which
@@ -429,7 +445,7 @@ async function write(ctx, out) {
       if (generated) {
         for (const file of readJson(`${source}.nft.json`).files) add(resolve(dirname(source), file));
         page.headers['x-next-cache-tags'] = [headers['x-next-cache-tags']].flat();
-        page.hash = etagOf(o.filePath);
+        Object.assign(page, hashesOf(o.filePath));
         page.bypassToken = previewId;
       }
       result[o.pathname] = { type: 'prerender', kind: 'appRoute', ...(generated && { run: add(source) }), readOnly: true, bypassFor: [], page };
@@ -461,11 +477,14 @@ async function write(ctx, out) {
     }
     if ((isDynamic(parent.pathname) || (hasPages && outputs.appPages.length > 0)) && isHidden(o.pathname)) continue;
     const file = f?.filePath && existsSync(f.filePath) ? f.filePath : undefined;
-    // Static: complete, and nothing revalidates it by time. Next.js serves the others itself, from
-    // its own cache, until the cache moves to the server (Phase 3).
-    // Without a timer, a page can still become too old to show (`cacheLife`).
+    // Complete, so the server can send it. Without a timer, a page can still become too old to show (`cacheLife`).
     const expires = f?.initialExpiration < 31_536_000;
-    const isStatic = Boolean(file) && f.initialRevalidate === false && !expires && !f.postponedState && !isDynamic(o.pathname);
+    const isComplete = Boolean(file) && !f.postponedState && !isDynamic(o.pathname);
+    // With a timer only as long as it is new: then Next.js makes the next version, and sends that from its own cache.
+    // The pages for errors have rules of their own, and `cacheLife` has more than one time.
+    const isError = ['/404', '/500', '/_error', '/_not-found'].includes(withoutLocale(parent.pathname).slice(config.basePath.length));
+    const revalidate = isComplete && f.initialRevalidate > 0 && !config.cacheComponents && !isError ? f.initialRevalidate : undefined;
+    const isStatic = isComplete && ((f.initialRevalidate === false && !expires) || revalidate !== undefined);
     const headers = Object.fromEntries(Object.entries(f?.initialHeaders ?? {}).map(([k, v]) => [k, [v].flat()]));
     if (parent.kind === 'pages') {
       // The build adds the headers of the App Router to every prerender.
@@ -486,6 +505,12 @@ async function write(ctx, out) {
     if (config.deploymentId && (isPageData || (parent.kind === 'appPage' && o.pathname.endsWith('.rsc')))) headers['x-nextjs-deployment-id'] = [config.deploymentId];
     // No cache keeps a page for errors (`pages-handler`).
     if (parent.kind === 'pages' && ['/404', '/500'].includes(withoutLocale(parent.pathname).slice(config.basePath.length))) headers['cache-control'] = [NO_STORE];
+    // A route handler can have one of its own (`app-route`).
+    if (revalidate !== undefined && !(parent.kind === 'appRoute' && headers['cache-control'])) {
+      // `getCacheControlHeader` (server/lib/cache-control.ts).
+      const { initialExpiration: expire = config.expireTime } = f;
+      headers['cache-control'] = [`s-maxage=${revalidate}${revalidate < expire ? `, stale-while-revalidate=${expire - revalidate}` : ''}`];
+    }
     // The data of a page that says "not found" has its status; a redirect is part of the data
     // (`app-page-runtime`). With Cache Components the data always has 200.
     const status = f?.initialStatus ?? (parent.kind === 'appPage' && !config.cacheComponents && o.config.renderingMode !== 'PARTIALLY_STATIC' && errorStatus(o.pathname));
@@ -512,7 +537,9 @@ async function write(ctx, out) {
           headers,
           // Next.js sends no ETag with RSC data and with the answer of a route handler.
           ...(parent.kind !== 'appRoute' && /^(text\/html|application\/json)/.test(headers['content-type']?.[0]) && { etag: pageEtag(file) }),
-          hash: etagOf(file),
+          ...hashesOf(file),
+          ...newerOf(o, parent),
+          revalidate,
           bypassToken: o.config.bypassToken,
         },
       }),
@@ -520,7 +547,7 @@ async function write(ctx, out) {
   }
   // The output for "not found". An App Router app has a function for it, and `/404` is its prerender
   // only when the build could make one.
-  const prerendered = readJson(join(distDir, 'prerender-manifest.json')).routes;
+  const prerendered = prerenders.routes;
   const ofDefault = (path) => withLocale(config.basePath + path, config.i18n?.defaultLocale);
   const [appNotFound, page404, error] = [`${config.basePath}/_not-found`, ofDefault('/404'), ofDefault('/_error')];
   // A path `/404` of a dynamic page is not the page for it.
@@ -535,7 +562,7 @@ async function write(ctx, out) {
     if (file.endsWith('.html')) {
       const own = Object.entries(readJson(file.replace(/html$/, 'meta')).headers).map(([k, v]) => [k, [v].flat()]);
       headers = { ...headers, ...Object.fromEntries(own) };
-      Object.assign(page, { file: add(file), etag: pageEtag(file), hash: etagOf(file), bypassToken: previewId });
+      Object.assign(page, { file: add(file), etag: pageEtag(file), ...hashesOf(file), bypassToken: previewId });
     }
     page.headers = { ...headers, vary: [routing.rsc.varyHeader], 'x-nextjs-prerender': ['1'] };
     notFound = { ...notFound, type: 'prerender', readOnly: true, bypassFor: [], page };
@@ -574,9 +601,17 @@ async function write(ctx, out) {
     if (existsSync(join(projectDir, name))) console.warn(`next-rs: ${name} is not part of the output, because it is for this machine only. Set its variables where the server runs.`);
   }
   const env = next.resolve('@next/env', { paths: [dirname(realpathSync(next.resolve('next/package.json')))] });
+  // The worker runs in it, and with a `distDir` outside of the project it can have no files.
+  mkdirSync(join(out, 'files', relative(repoRoot, projectDir)), { recursive: true });
   mkdirSync(join(out, 'env'), { recursive: true });
   cpSync(realpathSync(env), join(out, 'env/index.cjs'));
 
+  // For the extra `redis`, which somebody can turn on later (`shareCache` in packages/worker/next-internals.mjs).
+  for (const entry of ['next/dist/server/lib/incremental-cache/file-system-cache.js', 'next/dist/server/lib/cache-handlers/default.js', 'next/dist/server/lib/route-cache-key.js', 'next/dist/shared/lib/i18n/normalize-locale-path.js']) {
+    for (const file of await traced(next, entry, repoRoot)) add(file);
+  }
+  // For the cache of API routes, whose files do not give their module (`apiCache` there).
+  if (outputs.pagesApi?.length) for (const file of await traced(next, 'next/dist/server/route-modules/route-module.js', repoRoot)) add(file);
   if (outputs.middleware) {
     const entries = ['next/dist/server/web/utils.js', ...(outputs.middleware.runtime === 'edge' ? ['next/dist/server/web/sandbox/index.js'] : [])];
     for (const entry of entries) for (const file of await traced(next, entry, repoRoot)) add(file);
@@ -587,6 +622,12 @@ async function write(ctx, out) {
     schemaVersion: SCHEMA_VERSION,
     nextVersion: ctx.nextVersion,
     buildId: ctx.buildId,
+    // For the worker: the pages of the build are not newer than this, whatever the times of their files say.
+    builtAt: Date.now(),
+    maxMemoryCacheSize: config.cacheMaxMemorySize,
+    // The values of `fetch` and `unstable_cache` that the build made. The limit of the disk does not count them.
+    values: walk(join(distDir, 'cache/fetch-cache')).map((path) => basename(path)),
+    ownCache: Boolean(config.cacheHandler) || Object.values(config.cacheHandlers ?? {}).some(Boolean),
     basePath: config.basePath,
     trailingSlash: Boolean(config.trailingSlash),
     skipsUrlNormalize: Boolean(config.skipProxyUrlNormalize),
@@ -630,8 +671,9 @@ export default {
   name: 'next-rs',
   async onBuildComplete(ctx) {
     const out = resolve(process.env.NEXT_RS_OUT ?? join(ctx.projectDir, '.next-rs'));
-    // Only what this adapter writes; the directory may hold other files of `next-rs build`.
-    for (const name of ['files', 'env', 'next-rs-manifest.json']) rmSync(join(out, name), { recursive: true, force: true });
+    // Only what this adapter writes; the directory may hold other files of `next-rs build`. And what the app revalidated
+    // since the last build (`tags.rs`): all pages are new now.
+    for (const name of ['files', 'env', 'next-rs-manifest.json', 'cache/revalidated']) rmSync(join(out, name), { recursive: true, force: true });
     const refused = unsupported(ctx);
     if (refused.length > 0) {
       throw new Error(`next-rs cannot run this app:\n${refused.map((r) => `  - ${r}`).join('\n')}`);

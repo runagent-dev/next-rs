@@ -12,7 +12,7 @@ fn build(name: &str, version: u32, file: &str) -> PathBuf {
     fs::write(dir.join("files/a.txt"), "a").expect("file");
     fs::write(dir.join("secret.txt"), "s").expect("file");
     let manifest = format!(
-        r#"{{"schemaVersion":{version},"nextVersion":"16.5.3","buildId":"b","basePath":"","poweredByHeader":true,"compress":true,"validateRsc":true,"etags":true,"notFound":{{"type":"function","kind":"pages","run":"a.txt"}},
+        r#"{{"schemaVersion":{version},"nextVersion":"16.5.3","buildId":"b","projectDir":"app","distDir":".next","basePath":"","poweredByHeader":true,"compress":true,"validateRsc":true,"etags":true,"notFound":{{"type":"function","kind":"pages","run":"a.txt"}},
         "routing":{{}},"outputs":{{"/a":{{"type":"static","file":"{file}","contentType":"text/plain","immutable":false}},
         "/p":{{"type":"prerender","kind":"pages","readOnly":true,"bypassFor":[],"run":"a.txt"}}}}}}"#
     );
@@ -46,6 +46,39 @@ fn sec_4_files_outside_the_build_are_refused() {
             matches!(error, ManifestError::BadFile { .. }),
             "{file}: {error}"
         );
+    }
+    // Where the server removes what is old.
+    for (name, folder, value) in [
+        ("up-project", "projectDir", "../../out"),
+        ("absolute-dist", "distDir", "/etc"),
+        ("up-dist", "distDir", "../../.."),
+        ("all", "distDir", ".."),
+    ] {
+        let dir = build(name, SCHEMA_VERSION, "a.txt");
+        fs::create_dir_all(dir.join("files/app/.next")).expect("folder");
+        let path = dir.join("next-rs-manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read")).expect("JSON");
+        assert!(Manifest::load(&dir).is_ok());
+        manifest[folder] = value.into();
+        fs::write(&path, manifest.to_string()).expect("written");
+        let error = Manifest::load(&dir).expect_err(value);
+        assert!(error.to_string().contains("distDir"), "{error}");
+    }
+    // Where a worker will write a page is not there yet.
+    for (name, newer, is_ok) in [
+        ("newer", "app/1.html", true),
+        ("newer-up", "app/../../x", false),
+        ("newer-root", "/etc/hostname", false),
+    ] {
+        let dir = build(name, SCHEMA_VERSION, "a.txt");
+        let path = dir.join("next-rs-manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read")).expect("JSON");
+        manifest["outputs"]["/p"]["page"] =
+            serde_json::json!({ "file": "a.txt", "newer": newer, "status": 404, "headers": {} });
+        fs::write(&path, manifest.to_string()).expect("written");
+        assert_eq!(Manifest::load(&dir).is_ok(), is_ok, "{newer}");
     }
     let dir = build("link", SCHEMA_VERSION, "link.txt");
     std::os::unix::fs::symlink("../secret.txt", dir.join("files/link.txt")).expect("link");

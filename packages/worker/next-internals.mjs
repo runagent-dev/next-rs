@@ -201,6 +201,37 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
   /** Whether `res.revalidate()` made this request: `checkIsOnDemandRevalidate` in server/api-utils/index.ts. */
   const isOnDemand = (headers) => Boolean(manifest) && headers?.['x-prerender-revalidate'] === manifest.preview.previewModeId;
 
+  /**
+   * `FileSystemCache.set` writes the files of a page over the old ones, one by one. Under `next start` a visit can read
+   * an empty page then, once. Here all servers would get it, and keep it. So for each key nobody reads while it is
+   * written, and it is not written while somebody reads.
+   */
+  const reads = new Map();
+  const writes = new Map();
+  const readFiles = async (key, read) => {
+    while (writes.has(key)) {
+      // What is in memory is there at once, and all of it.
+      if (FileSystemCache.memoryCache?.get(key)) break;
+      await writes.get(key);
+    }
+    const all = reads.get(key) ?? new Set();
+    const reading = read();
+    reads.set(key, all.add(reading));
+    try {
+      return await reading;
+    } finally {
+      all.delete(reading);
+      if (all.size === 0) reads.delete(key);
+    }
+  };
+  const writeFiles = async (key, write) => {
+    while (writes.has(key)) await writes.get(key);
+    const writing = Promise.allSettled(reads.get(key) ?? []).then(write);
+    const end = () => void writes.delete(key);
+    writes.set(key, writing.then(end, end));
+    return writing;
+  };
+
   class FetchCache {
     #local;
     /** The page that was not found when this request asked, and whether another server has a page there. */
@@ -231,7 +262,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       return { value: null, lastModified: isWrong ? -1 : builtAt };
     }
     async get(key, ctx) {
-      const local = await this.#local.get(key, ctx);
+      const local = await readFiles(key, () => this.#local.get(key, ctx));
       if (local && local.value === null) this.#missing = { key, isWrong: false };
       if (local && pages.has(local)) return give(local);
       const since = retained.get(local) ?? local?.lastModified ?? 0;
@@ -280,11 +311,13 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
         if (changes === before) pages.add(entry);
         return;
       }
-      await this.#local.set(key, data, ctx);
-      const entry = FileSystemCache.memoryCache?.get(key);
-      const own = entry?.value === data ? entry : undefined;
-      // Without memory the file has the time. With another one, the next visit would find its own page too old.
-      const written = own ?? (data && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })));
+      const [own, written] = await writeFiles(key, async () => {
+        await this.#local.set(key, data, ctx);
+        const entry = FileSystemCache.memoryCache?.get(key);
+        const mine = entry?.value === data ? entry : undefined;
+        // Without memory the file has the time. With another one, the next visit would find its own page too old.
+        return [mine, mine ?? (data && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })))];
+      });
       const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
       const lastModified = written?.lastModified ?? Date.now();
       const isNewest = await share(key, ctx.fetchCache, { lastModified, cacheControl, value: data }, this.#isAsked);

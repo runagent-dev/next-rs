@@ -253,6 +253,57 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  test('CAC-8 a visit while a page is written does not share a part of it', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', {
+      prepare(dir) {
+        plain({ cacheMaxMemorySize: 0 }).prepare(dir);
+        writeFileSync(join(dir, 'pages/made.jsx'), "export const getStaticProps = () => ({ props: { made: Date.now() } });\nexport default ({ made }) => <><p>{`page=${made};`}</p><i>{'x'.repeat(20_000)}</i><b>the end</b></>;\n");
+      },
+    });
+    const store = await redis(t);
+    const both = await Promise.all([1, 2].map((n) => nextRs(copy(t, nextRs, app, n), withRedis(store))));
+    let isOver = false;
+    let visits = 0;
+    const visitors = Array.from({ length: 6 }, async (_, n) => {
+      while (!isOver) {
+        const { status, body } = await fetchRaw(both[n % 2], '/made');
+        visits++;
+        assert.ok(status === 200 && body.includes('the end'), `${status} with ${body.length} bytes`);
+      }
+    });
+    const rounds = async () => {
+      for (let round = 0; round < 25; round++) {
+        const old = await shown(both[1], '/made');
+        await refreshMade(both[0]);
+        const now = await shown(both[0], '/made');
+        assert.notEqual(now, old, 'the server itself is still old');
+        assert.equal(await changed(both[1], '/made', old, 'the other server is still old'), now);
+      }
+    };
+    try {
+      await Promise.race([rounds(), Promise.all(visitors)]);
+    } finally {
+      isOver = true;
+      await Promise.allSettled(visitors);
+    }
+    assert.ok(visits > 100, `${visits} visits`);
+  });
+
+  test('CAC-8 many apps wait for a Redis that hangs no longer than one when the server stops', { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({}));
+    const store = await redis(t);
+    const apps = Array.from({ length: 12 }, (_, n) => ({ name: `app${n}`, build: join(copy(t, nextRs, app, n), '.next-rs'), hosts: [`app${n}.test`] }));
+    const server = await nextRsServe(apps, { defaults: { redis: `unix://${store.socket}` } });
+    await store.pause();
+    const start = performance.now();
+    await server.stop();
+    const took = performance.now() - start;
+    await store.resume();
+    // One after another they need 1 s each.
+    assert.ok(took < 6000, `${took} ms`);
+    assert.doesNotMatch(server.log, /panicked/);
+  });
+
   test("CAC-8 values of 'use cache' that were made without Redis become one when it is back", { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', plain({ cacheComponents: true }));
     const store = await redis(t);

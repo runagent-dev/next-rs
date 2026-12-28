@@ -296,9 +296,8 @@ impl Apps {
             }
         }
         // What the apps revalidated last is for the other servers too.
-        for (shared, _) in self.all.iter().filter_map(|site| site.shared.as_ref()) {
-            shared.finish().await;
-        }
+        let shared = self.all.iter().filter_map(|site| site.shared.as_ref());
+        Shared::finish_all(shared.map(|(shared, _)| Arc::clone(shared))).await;
         code
     }
 }

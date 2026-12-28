@@ -301,8 +301,15 @@ impl Shared {
         }
     }
 
-    /// Waits a moment until the others know what happened here last.
-    pub async fn finish(&self) {
+    /// Waits a moment until the others know what happened here last, for all apps at the same time.
+    pub async fn finish_all(all: impl IntoIterator<Item = Arc<Self>>) {
+        let ending = all
+            .into_iter()
+            .map(|shared| async move { shared.finish().await });
+        ending.collect::<JoinSet<()>>().join_all().await;
+    }
+
+    async fn finish(&self) {
         let all_sent = async {
             while !self.known().unsent.is_empty() {
                 sleep(Duration::from_millis(5)).await;

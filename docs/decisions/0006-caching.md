@@ -83,8 +83,14 @@ What the operator has to do:
 When a server cannot make a new version of a page, it keeps the old one for some seconds, as Next.js does, and only for
 itself. The others do not get it.
 
-Limits: an entry of more than 64 MiB is not shared (the others hear that theirs is old), and the names of all revalidated tags stay for as long as a server
-of the build runs, and so do those of what `res.revalidate()` made again. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
+Next.js writes the files of a page over the old ones, one by one, and a visit in that moment can read an empty page. Under
+`next start` that is over at once, but here all servers would get it and keep it. So with `redis` a visit that needs the
+files waits until they are written, and the writer waits for those who read them.
+
+Limits: an entry of more than 64 MiB is not shared. When the app wanted it to be new, or the build has the page, the others
+hear that theirs is old; otherwise the timer of each server decides, as without Redis. Two servers that show such a page
+of the build make it again on each visit in turn after a revalidation. The names of all revalidated tags stay for as long
+as a server of the build runs, and so do those of what `res.revalidate()` made again. Another server shows a change some milliseconds later, not at once. The clocks of the servers have to agree
 (NTP), as with every shared cache of Next.js: its entries and its tags have the times of the machines that made them.
 It needs Redis 6 or Valkey, at one address: no Redis Cluster. The cache of `fetch` in middleware on the Edge runtime
 is not shared.

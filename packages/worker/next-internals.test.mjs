@@ -70,6 +70,58 @@ test('CAC-8 a page whose tag expires while we ask is not shared', { skip }, asyn
   assert.deepEqual(puts, []);
 });
 
+test('CAC-8 nobody gets or shares a page of which only a part is on disk', { skip }, async () => {
+  const { default: FileSystemCache } = require('next/dist/server/lib/incremental-cache/file-system-cache.js');
+  const { nodeFs } = require('next/dist/server/lib/node-fs-methods.js');
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 20));
+  let reads = 0;
+  const fs = {
+    ...nodeFs,
+    // As a slow disk does it: the file is empty at first, and one part comes after the other.
+    async writeFile(file, data) {
+      await nodeFs.writeFile(file, '');
+      if (!file.endsWith('.meta')) await wait();
+      await nodeFs.writeFile(file, data);
+    },
+    async readFile(...args) {
+      reads++;
+      const data = await nodeFs.readFile(...args);
+      await wait();
+      return data;
+    },
+  };
+  const memory = FileSystemCache.memoryCache;
+  const visit = async (cache) => (await cache.get('/d', context))?.value.html;
+  answer = behind;
+  try {
+    for (const hasMemory of [false, true]) {
+      FileSystemCache.memoryCache = hasMemory ? memory : undefined;
+      const cache = new handlers.FetchCache({ fs, flushToDisk: true, serverDistDir: folder, revalidatedTags: [], maxMemoryCacheSize: hasMemory ? 5e7 : 0 });
+      await cache.set('/d', page('one'), context);
+      // A visit while the page is written.
+      const written = cache.set('/d', page('two'), context);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.equal(await visit(cache), 'two');
+      await written;
+      // A page is written while somebody reads the old one, which is no more in memory.
+      memory.remove('/d');
+      reads = 0;
+      const visited = visit(cache);
+      while (reads === 0) await new Promise((resolve) => setImmediate(resolve));
+      await cache.set('/d', page('three'), context);
+      // With memory it sees that this server made a newer one meanwhile.
+      assert.equal(await visited, hasMemory ? 'three' : 'two');
+      assert.equal(await visit(cache), 'three');
+      // Two at once: the last one stays, all of it.
+      await Promise.all([cache.set('/d', page('four'), context), cache.set('/d', page('five'), context)]);
+      memory.remove('/d');
+      assert.equal(await visit(cache), 'five');
+    }
+  } finally {
+    FileSystemCache.memoryCache = memory;
+  }
+});
+
 const value = (text, timestamp, tags = []) => Promise.resolve({ value: new Response(text).body, tags, stale: 300, timestamp, expire: 3600, revalidate: 900 });
 const read = async (entry) => entry && new Response(entry.value).text();
 

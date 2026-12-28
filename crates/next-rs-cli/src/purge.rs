@@ -13,7 +13,8 @@ usage: next-rs purge <app> [--path <path>]... [--tag <tag>]... [-c <file> | --so
 
 Makes pages or values of an app of a running `next-rs serve` new, without code in the app: the next visit
 gets a new version. As `revalidatePath` and `revalidateTag` of Next.js do it, or `res.revalidate()` for a
-page of the Pages Router. Servers that share a cache in Redis all hear of it.
+page of the Pages Router. Servers that share a cache in Redis all hear of it. Without Redis, a page that
+is \"not found\" now can come back when the app sleeps or restarts.
 
   --path <path>            a page, such as /blog/hello, or all pages of a route, such as '/blog/[slug]'.
                            Without the basePath of the app

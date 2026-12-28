@@ -89,7 +89,7 @@ files waits until they are written, and the writer waits for those who read them
 
 When a server cannot write a page, because its folder is read-only or the disk is full, the others still get it. The
 `.meta` file of a page is empty until its other files are there, so nobody takes a part of a page for the page, also not
-after the end of a worker that was writing.
+after the end of a worker that was writing. This is within one server: each needs a folder of its own.
 
 The memory of Next.js does not take a version that is larger than all of it, and keeps the small one from before. With
 `redis` that one goes, or the server would show it for ever, and share the new version with the time of the old one.
@@ -140,6 +140,11 @@ log says it once, and the app works as under `next start`.
 This is the extra `keep-revalidations`. Without it, the server forgets the tags as `next start` does.
 
 Each line has the time of the change too, so with `redis` the newer one of the two wins, the file or Redis.
+
+Known bug, older than this change and the next one to fix: a page that was there and is "not found" after
+`res.revalidate()` or a purge can come back. `FileSystemCache.set` keeps a 404 only in memory, so when the app slept, or its
+worker ended, the next worker finds the old page on disk. `next start` forgets it only at a restart, because it never
+sleeps. The same goes for every new version with `isrFlushToDisk: false`. With `redis` both are right.
 
 A page that is being made while somebody revalidates it counts as new when it is ready, also with data from before.
 `FileSystemCache.set` gives it the time when it ends. That is so under `next start`, and `next-rs purge` does not

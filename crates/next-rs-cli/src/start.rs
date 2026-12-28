@@ -42,7 +42,8 @@ files and prerendered pages need no JavaScript; the first other request starts t
                            is more
   --extras <names>         what Next.js does not do, with commas between them, or all. Default: none
                            keep-revalidations: a page that the app revalidated does not come back
-                           old when the server restarts before the next visit
+                           old when the server restarts before the next visit. Not yet for one that
+                           is \"not found\" now
 
 With an address in $NEXT_RS_REDIS, such as redis://user:password@host:6379, rediss:// for TLS or
 unix:///run/redis.sock, all `next-rs start` with the same build share its cache there, without code in

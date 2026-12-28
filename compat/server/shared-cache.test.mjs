@@ -335,6 +335,28 @@ describe('the extra redis', { concurrency: 3 }, () => {
     }
   });
 
+  for (const [name, config] of [['', {}], [', also without memory', { cacheMaxMemorySize: 0 }]]) test(`CAC-8 an app that does not want its pages on disk shares them, and the build stays as it is${name}`, { skip }, async (t) => {
+    const app = await build('fixtures/apps/cache-redis', plain({ ...config, experimental: { isrFlushToDisk: false } }));
+    const store = await redis(t);
+    const dirs = [1, 2].map((n) => copy(t, nextRs, app, n));
+    const pages = (dir) => {
+      const files = readdirSync(join(dir, '.next-rs'), { recursive: true }).filter((file) => /made\.(html|json|meta)$/.test(file)).sort();
+      return files.map((file) => [file, readFileSync(join(dir, '.next-rs', file), 'utf8')]);
+    };
+    const built = pages(app);
+    assert.ok(built.length >= 3);
+    const [a, b] = await Promise.all(dirs.map((dir) => nextRs(dir, withRedis(store))));
+    let last = await shown(b, '/made');
+    for (let round = 0; round < 3; round++) {
+      await refreshMade(a);
+      const now = await changed(b, '/made', last, `round ${round}: the other server is still old`);
+      assert.equal(await shown(a, '/made'), now);
+      last = now;
+    }
+    await Promise.all([a.stop(), b.stop()]);
+    for (const dir of dirs) assert.deepEqual(pages(dir), built);
+  });
+
   test('CAC-8 many apps wait for a Redis that hangs no longer than one when the server stops', { skip }, async (t) => {
     const app = await build('fixtures/apps/cache-redis', plain({}));
     const store = await redis(t);

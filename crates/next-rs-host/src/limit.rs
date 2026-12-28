@@ -129,7 +129,8 @@ fn made_by_build(dist: &Path, sent: &[PathBuf]) -> HashSet<PathBuf> {
     metas
         .filter(|(path, _)| {
             let text = fs::read_to_string(path);
-            text.is_ok_and(|text| !text.contains("\"routeCacheLastModified\""))
+            // It is empty when a worker did not get the page done.
+            text.is_ok_and(|text| !text.is_empty() && !text.contains("\"routeCacheLastModified\""))
         })
         .map(|(path, _)| page_of(&path))
         .chain(sent)
@@ -235,6 +236,37 @@ pub async fn watch(apps: Vec<Folders>, limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker empties the `.meta` file while it writes a page, and it can end before the page is complete.
+    #[test]
+    fn cac_6_a_page_that_is_not_complete_counts_and_goes() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let dist = folder.path().to_owned();
+        let pages = dist.join("server/route-cache/PAGES/0a/$");
+        fs::create_dir_all(&pages).expect("makes");
+        for (name, content) in [
+            ("built.html", "b"),
+            ("built.meta", "{}"),
+            // The build made this one, and then a worker did not get it done.
+            ("sent.html", "s"),
+            ("sent.meta", ""),
+            ("cut.html", "c"),
+            ("cut.meta", ""),
+        ] {
+            fs::write(pages.join(name), content).expect("writes");
+        }
+        let made = made_by_build(&dist, &[pages.join("sent.html")]);
+        clean(std::slice::from_ref(&dist), &made, 1);
+        for (name, stays) in [("built", true), ("sent", true), ("cut", false)] {
+            for end in ["html", "meta"] {
+                assert_eq!(
+                    pages.join(name).with_extension(end).exists(),
+                    stays,
+                    "{name}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn cac_6_the_oldest_entries_go_as_a_whole_and_those_of_the_build_stay() {

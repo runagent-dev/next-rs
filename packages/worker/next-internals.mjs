@@ -235,6 +235,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
   class FetchCache {
     #local;
     #writeFile;
+    #isOnDisk;
     /** The `.meta` files of the pages that are written now, with what comes into them. */
     #metas = new Map();
     /** The page that was not found when this request asked, and whether another server has a page there. */
@@ -244,6 +245,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
       this.#isAsked = isOnDemand(ctx._requestHeaders);
       // A page of the build has no time but that of its file, and that can be when somebody copied the build.
       const stat = async (file) => ({ mtime: new Date(Math.min((await ctx.fs.stat(file)).mtime.getTime(), builtAt)) });
+      this.#isOnDisk = ctx.flushToDisk;
       this.#writeFile = (file, data) => ctx.fs.writeFile(file, data);
       const writeFile = async (file, data) => {
         const meta = this.#metas.get(file);
@@ -262,7 +264,8 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
      * its `.meta` file is empty until all others are there, and without that one `FileSystemCache.get` finds nothing.
      */
     async #save(key, data, ctx) {
-      const file = ['PAGES', 'APP_PAGE', 'APP_ROUTE'].includes(data?.kind) && this.#local.getFilePath(`${key}.meta`, data.kind);
+      // Without `isrFlushToDisk` Next.js writes nothing, and the files are those of the build.
+      const file = this.#isOnDisk && ['PAGES', 'APP_PAGE', 'APP_ROUTE'].includes(data?.kind) && this.#local.getFilePath(`${key}.meta`, data.kind);
       const old = FileSystemCache.memoryCache?.get(key);
       const meta = {};
       if (file) {
@@ -354,7 +357,7 @@ export function shareCache(require, { builtAt, maxMemoryCacheSize }, distDir, op
         const entry = FileSystemCache.memoryCache?.get(key);
         const mine = entry?.value === data ? entry : undefined;
         // Without memory the file has the time. With another one, the next visit would find its own page too old.
-        return [mine, mine ?? (data && !failure && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })))];
+        return [mine, mine ?? (data && this.#isOnDisk && !failure && (await this.#local.get(key, { ...ctx, kind: ctx.fetchCache ? 'FETCH' : ctx.kind })))];
       });
       const cacheControl = ctx.fetchCache ? undefined : ctx.cacheControl;
       const lastModified = written?.lastModified ?? Date.now();

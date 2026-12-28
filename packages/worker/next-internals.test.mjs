@@ -222,8 +222,9 @@ test('CAC-8 a version that is too large for the memory replaces the one that is 
   await cache.set('/e', page('small'), context);
   FileSystemCache.memoryCache.get('/e').lastModified -= 1000;
   times.clear();
+  const start = Date.now();
   await cache.set('/e', page(large), context);
-  assert.ok(times.get('page:/e') > Date.now() - 900, 'shared with the time of the old one');
+  assert.ok(times.get('page:/e') >= start - 1, 'shared with the time of the old one');
   assert.equal((await cache.get('/e', context)).value.html.length, large.length);
 
   const { DefaultCache } = handlers;
